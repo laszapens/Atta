@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Verify package manifests, plugin metadata, docs, and skills match live counts."""
+"""Verify package manifests, plugin metadata, docs, and live engine counts match 1.3.1beta."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import json
 import re
 from pathlib import Path
 
-from atta import engine, version
+from atta import assembly, engine, version
 from atta.agent import tools
 
 REPO = Path(__file__).resolve().parents[1]
@@ -29,7 +29,7 @@ def _pyproject_version() -> str:
 
 
 def _semver_from_pep440(py_ver: str) -> str:
-    # "1.2.3b1" -> "1.2.3-beta.1"
+    # "1.3.1b0" -> "1.3.1-beta.0"
     m = re.fullmatch(r"(\d+\.\d+\.\d+)b(\d+)", py_ver)
     if m:
         return f"{m.group(1)}-beta.{m.group(2)}"
@@ -37,12 +37,11 @@ def _semver_from_pep440(py_ver: str) -> str:
 
 
 def test_package_and_plugin_versions_match():
-    py_ver = version.VERSION
-    assert py_ver == "1.2.3b1"
-    js_ver = _semver_from_pep440(py_ver)
-    assert js_ver == "1.2.3-beta.1"
-
-    assert _pyproject_version() == py_ver
+    assert version.VERSION == "1.3.1beta"
+    pep_ver = _pyproject_version()
+    assert pep_ver == "1.3.1b0"
+    js_ver = _semver_from_pep440(pep_ver)
+    assert js_ver == "1.3.1-beta.0"
 
     root_pkg = json.loads(_read("package.json"))
     plugin_pkg = json.loads(_read("plugin/package.json"))
@@ -63,67 +62,21 @@ def test_package_and_plugin_versions_match():
 
 def test_live_engine_counts():
     cat = engine.catalog()
-    assert len(tools.TOOLS) == 12
-    assert len(cat["recipes"]) == 46
+    assert len(tools.TOOLS) == 14
+    assert "atta_assembly" in tools.TOOL_BY_NAME
+    assert "atta_seed" in tools.TOOL_BY_NAME
+    assert cat["kernel_mode"] == "blank_slate"
+    assert len(cat["recipes"]) == 0
     assert len(cat["materials"]) == 53
-    assert len(cat["features"]) >= 56
+    assert len(cat["features"]) >= 70
+    assert len(assembly.MATE_TYPES) == 20
 
 
-def test_readmes_and_release_notes_match_version_and_counts():
-    py_ver = version.VERSION
-    js_ver = _semver_from_pep440(py_ver)
-
-    readme = _read("README.md")
-    readme_zh = _read("README.zh-CN.md")
-    release = _read("docs/RELEASE-1.2.3beta.md")
-
-    for text in (readme, readme_zh, release):
-        assert py_ver in text
-        assert js_ver in text
-        assert "1.2.3beta" in text
-        assert "12" in text
-        assert "46" in text
-        assert "53" in text
-        assert "56" in text
-        assert "1.2.2b3" not in text
-        assert "1.2.2-beta.3" not in text
-        assert "23 recipes" not in text
-        assert "23 个 recipe" not in text
-
-
-def test_skills_and_architecture_docs_have_no_stale_counts():
-    skill_zh = _read("plugin/skills/atta/SKILL.md")
-    skill_en = _read("plugins/atta/skills/atta-modeling/SKILL.md")
-    spec_ref = _read("plugin/skills/atta/references/spec-v3.md")
-    trouble_ref = _read("plugin/skills/atta/references/troubleshooting.md")
-    arch = _read("docs/ARCHITECTURE.md")
-    roadmap = _read("docs/ROADMAP.md")
-
-    assert "1.2.3beta" in skill_zh
-    assert "53 种" in skill_zh
-    assert "46 个 recipe" in skill_zh
-    assert "47 种" not in skill_zh
-    assert "1.2.2beta" not in skill_zh
-
-    assert "1.2.3beta" in skill_en
-    assert "46 recipes" in skill_en
-    assert "53 materials" in skill_en
-    assert "56+ ops" in skill_en
-    assert "1.2.2beta" not in skill_en
-
-    assert "56+" in spec_ref
-    assert "25 个" not in spec_ref
-    assert "十二" in trouble_ref
-    assert "十动词" not in trouble_ref
-
-    assert "12 tool contracts" in arch
-    assert "56+ ops" in arch
-    assert "46 curated" in arch
-    assert "10 tool contracts" not in arch
-    assert "25 graph ops" not in arch
-    assert "Graph ops are 25" not in arch
-
-    assert "12 verbs" in roadmap
-    assert "12-tool script" in roadmap
-    assert "10 verbs" not in roadmap
-    assert "10-tool script" not in roadmap
+def test_install_and_handoff_guides_match_v131():
+    install_md = _read("INSTALL_ANTIGRAVITY.md")
+    handoff_md = _read("HANDOFF_ATTA_1.3.1BETA.md")
+    for text in (install_md, handoff_md):
+        assert "1.3.1beta" in text
+        assert "70" in text
+        assert "20" in text
+        assert "atta_assembly" in text

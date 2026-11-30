@@ -1,18 +1,18 @@
 {
   "name": "dev-atta-local",
-  "description": "Local development marketplace for the Atta 1.2.3beta modeling plugin.",
+  "description": "Local development marketplace for the Atta 1.3.1beta blank-slate CAD plugin.",
   "plugins": [
     {
       "name": "atta",
       "source": "./atta",
-      "version": "1.2.3-beta.1",
-      "description": "LLM-native parametric modeling with exact CAD, sampled NURBS, bounded fields, modular assemblies, bio morphology, 2D DXF/SVG drawings, measured facts, hard verify receipts and B-rep/STEP delivery.",
-      "displayName": "Atta 1.2.3beta",
+      "version": "1.3.1-beta.0",
+      "description": "Atta 1.3.1beta blank-slate parametric CAD kernel: 70 pure geometry ops, declarative vars/when/repeat/macros, 4-channel non-visual perception, RBF/SLSQP/NSGA-II solver, 20-mate sparse Lie SE(3) assembly, and 13 geometry tools.",
+      "displayName": "Atta 1.3.1beta",
       "displayName_i18n": {
-        "zh-CN": "Atta 1.2.3beta 建模引擎"
+        "zh-CN": "Atta 1.3.1beta 白板建模内核"
       },
       "description_i18n": {
-        "zh-CN": "面向 LLM 的参数化建模：精确 CAD、采样 NURBS、有界场、模块装配、生物形态、2D DXF/SVG 工程图、实测事实、三态 verify 回执与 STEP 交付。"
+        "zh-CN": "面向 LLM 的白板参数化 CAD 内核：70 纯几何算子、声明式图语言、四通道非视觉感知、多目标约束求解与 20 副闭环 SE(3) 装配。"
       },
       "category": "developer-tools"
     }

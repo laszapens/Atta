@@ -258,11 +258,32 @@ def _signature(views: dict, traits: dict) -> dict:
 
 # ---------------------------------------------------------------- public
 
+def _normalize_channels(channels) -> set[str]:
+    if not channels:
+        return set()
+    if isinstance(channels, str):
+        raw = [c.strip().lower() for c in channels.split(",") if c.strip()]
+    else:
+        raw = [str(c).strip().lower() for c in channels if str(c).strip()]
+    out: set[str] = set()
+    for c in raw:
+        if c == "all":
+            out.update({"sem_xray", "radar", "pheromone"})
+        elif c in ("sem", "xray", "sem_xray"):
+            out.add("sem_xray")
+        elif c in ("radar", "sonar", "tomography"):
+            out.add("radar")
+        elif c in ("pheromone", "skeleton", "reeb", "geodesic"):
+            out.add("pheromone")
+    return out
+
+
 def perceive(mesh: M.Mesh, record: dict | None = None, *,
              views=DEFAULT_VIEWS, res: int = 24,
              sections=DEFAULT_SECTIONS, wall: bool = False,
-             curvature: bool = False) -> dict:
-    """A cheap viewfinder: text + traits + ASCII silhouettes + sections."""
+             curvature: bool = False, channels=None,
+             braille: bool = False) -> dict:
+    """A cheap viewfinder: text + traits + ASCII silhouettes + sections + optional physical channels."""
     t0 = time.perf_counter()
     rec = dict(record or {})
     res = max(8, min(64, int(res)))
@@ -293,8 +314,34 @@ def perceive(mesh: M.Mesh, record: dict | None = None, *,
         "units": "mm",
         "exact": False,
         "method": METHOD,
-        "ms": _ms(t0),
     }
+
+    ch = _normalize_channels(channels)
+    if ch:
+        summaries = []
+        if "sem_xray" in ch:
+            from . import perception_xray
+            sx_width = max(32, min(64, res * 2))
+            sx = perception_xray.scan_sem_xray_views(
+                mesh, views=tuple(view_list), width=sx_width,
+                braille_edges=bool(braille),
+            )
+            pack["sem_xray"] = sx
+            summaries.append(sx["summary"])
+        if "radar" in ch:
+            from . import perception_radar
+            rd = perception_radar.radar_perceive(mesh)
+            pack["radar"] = rd
+            summaries.append(rd["summary"])
+        if "pheromone" in ch:
+            from . import perception_pheromone
+            ph = perception_pheromone.pheromone_perceive(mesh)
+            pack["pheromone"] = ph
+            summaries.append(ph["summary"])
+        pack["channels"] = sorted(ch)
+        pack["channel_summaries"] = summaries
+
+    pack["ms"] = _ms(t0)
     return _jsonable(pack)
 
 

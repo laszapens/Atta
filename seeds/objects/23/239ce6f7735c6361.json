@@ -1,0 +1,220 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "239ce6f7735c6361",
+  "seed_uri": "AS1:G0.C1.K1t.L3.S49x59x68.W3.8.T4.9.P6@239ce6f7735c6361~eNqFVEtu2zAQvYpAZGEXKiPZjhsEPUJvEBjGhB5LRPkR-MkHho_Rba_Qboqi2fQ0TXuMDCn5FzTISkPNzOPwzZvZMGGNDw6kCZ5dXbMQb3Dpio-Fq4p3RcU_sEXJVlZTALti1jVgpGAla9BEv3RRYUqjmM_SrCiiAxfIbUDjIZ57BN-iUuShANCUs2GNs3ehTdYK1xBVYFcVr2cl03CfzMmEzHRtxavLkoWHLkGulYV0QzSSEpiDIC3blsxVJ0jzAaauBpDZawhap3TfSYcnCFO-w7jgFwPIhL8BE6BDt8RExRHUhE8GqCnfParm0zff1DfjRVU7qH1Nb1QUnfEnEDW_HCAm-4fV_FWYHmC7za1DQ79MVIpODj0m0WySy1mBng7MK6BcL1rUQEcIAbhDITvkAXWnIOD5bZ1COhSpLm1XqJKxRqC7sp42DFyTqxbKeiQ216A8phJ6xZzhfUfEsOvrURYqHUe9nugQ2vGYPsL6EZll8XqIl6YPye3P_xfF2jr6FtIUShrfgcBRVRaZhhQBsSxms_Eiq0aAwl27z7K0E2N7EaQQFNRNs7x_OK5bSCcUjvoGl0U9H2eGZRohYWUaFNslNu8QO4I5ENKibNpwjLWv_VBhHojljQ3B6uPQTETN694f0hUvnBW_6KtuNOaVUM8PddGEDHXR1sBcVvbYmPQiTRf7JTK8ICcshgxSkzVse9gUjYOu_e9C6LdAGuj5fjDzNB5NVx6p3XxM-0MWOql722vXH4b7RI1JeOe30-yIWoOjzrBPtgEnQ6uleJ-uBFXsllZBTehCcUfeJCIwK2kaUhctthSV2Qdno1kVQL9V1JSUrExXgCZzog4X5P0Yg1TRJz73O_VoS_YlkPHn26-nL9__fX38-_ibjk8_fpKdSA2tNMthZIbx2D4DpOTf8w",
+  "template": {
+    "constraints": [
+      "tube_r < r0 * 0.7"
+    ],
+    "domain": "organic",
+    "genus_rules": [],
+    "kind": "part",
+    "name": "organic.seashell",
+    "params": {
+      "growth": {
+        "default": 0.14,
+        "max": 0.22,
+        "min": 0.08,
+        "type": "float",
+        "unit": "ratio"
+      },
+      "r0": {
+        "default": 6,
+        "max": 10,
+        "min": 4,
+        "type": "float",
+        "unit": "mm"
+      },
+      "spire": {
+        "default": 3.6,
+        "max": 5.5,
+        "min": 2.4,
+        "type": "float",
+        "unit": "mm"
+      },
+      "taper_end": {
+        "default": 2.2,
+        "max": 3.2,
+        "min": 1.3,
+        "type": "float",
+        "unit": "ratio"
+      },
+      "tube_r": {
+        "default": 3.2,
+        "max": 5,
+        "min": 2,
+        "type": "float",
+        "unit": "mm"
+      },
+      "turns": {
+        "default": 1.8,
+        "max": 2.5,
+        "min": 1.2,
+        "type": "float",
+        "unit": "turns"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "sla",
+    "schema": "atta.recipe.template/v1",
+    "spec": {
+      "model": {
+        "features": [
+          {
+            "args": {
+              "closed": false,
+              "path": {
+                "$expr": "[[(r0 * exp(growth * th)) * cos(th), (r0 * exp(growth * th)) * sin(th), spire * th] for th in linspace(0, turns * tau, 44)]"
+              },
+              "scale_end": {
+                "$param": "taper_end"
+              },
+              "section_xy": {
+                "$expr": "circle(tube_r, 16)"
+              }
+            },
+            "id": "coil",
+            "op": "sweep"
+          },
+          {
+            "args": {
+              "height": {
+                "$expr": "spire * turns * tau"
+              },
+              "r_bottom": {
+                "$expr": "r0 * 1.1"
+              },
+              "r_top": {
+                "$expr": "r0 * 0.5"
+              },
+              "segments": 16
+            },
+            "id": "core",
+            "op": "cone"
+          },
+          {
+            "id": "out",
+            "inputs": [
+              "coil",
+              "core"
+            ],
+            "op": "union"
+          }
+        ],
+        "kind": "graph",
+        "params": {
+          "growth": 0.14,
+          "r0": 6,
+          "spire": 3.6,
+          "taper_end": 2.2,
+          "tube_r": 3.2,
+          "turns": 1.8
+        },
+        "units": "mm"
+      },
+      "schema": "atta.spec/v3"
+    },
+    "summary": "Logarithmic-spiral seashell swept with expanding conical spire around a columella core",
+    "tags": [
+      "logarithmic",
+      "nautilus",
+      "organic",
+      "seashell",
+      "spiral",
+      "对数螺线",
+      "海螺"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "G0.C1.K1t.L3.S49x59x68.W3.8.T4.9.P6",
+    "vector": [
+      0.651,
+      0.6823,
+      0.7058,
+      0.8663,
+      0.7155,
+      0.1017,
+      0.4759,
+      0.2937,
+      0.0,
+      0.192,
+      1.0,
+      0.4945
+    ],
+    "metrics": {
+      "genus": 0,
+      "symmetry": "C1",
+      "cavity": "through_passage",
+      "cavity_code": "1t",
+      "max_layers": 3,
+      "hollow_ratio": 0.1442,
+      "size_mm": [
+        48.7,
+        58.96,
+        68.06
+      ],
+      "wall_min_mm": 3.78,
+      "tortuosity": 4.945,
+      "volume_mm3": 19876.77,
+      "area_mm2": 7457.051,
+      "components": 1,
+      "n_tris": 1550,
+      "n_params": 6,
+      "bbox_fill": 0.1017,
+      "sphericity": 0.4759,
+      "convexity": 0.2937
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:25:46",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "growth",
+      "r0",
+      "spire",
+      "taper_end",
+      "tube_r",
+      "turns"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "growth",
+          "r0",
+          "spire",
+          "taper_end",
+          "tube_r",
+          "turns"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "G0.C1.K1t.L3.S49x59x68.W3.8.T4.9.P6",
+        "wall_min_mm": 3.78
+      }
+    ],
+    "ms": 319.7
+  },
+  "signature": null
+}

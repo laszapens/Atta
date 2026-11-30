@@ -1,0 +1,12 @@
+{
+  "schema": "atta.seed.manifest/v1",
+  "protocol": "AS1",
+  "updated_at": "2026-11-30T05:29:27",
+  "count": 52,
+  "counts_by_kind": {
+    "part": 46,
+    "assembly": 2,
+    "macro": 4
+  },
+  "index_sha256": "b171b33721b6bd4c0627f83b7dc03430d5fb247f8acfcb4d3fad38a86bd3006c"
+}

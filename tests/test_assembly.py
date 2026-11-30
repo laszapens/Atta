@@ -318,15 +318,23 @@ def test_assembly_parameter_solve_hits_a_composite_target(home):
     raw = {
         "schema": "atta.spec/v3", "name": "one_part",
         "model": {"kind": "assembly", "parts": [
-            {"id": "block", "fixed": True, "recipe": "primitive.chamfer_box",
-             "params": {"length": 40, "width": 30, "height": 25}},
+            {"id": "block", "fixed": True,
+             "graph": {
+                 "params": {"length": 40.0, "width": 30.0, "height": 25.0},
+                 "features": [{
+                     "id": "b", "op": "box",
+                     "args": {"size": [{"$param": "length"}, {"$param": "width"}, {"$param": "height"}]},
+                 }],
+             }},
         ], "mates": []},
         "quality": "draft", "material": "steel",
     }
     built = engine.model(spec=raw)
     solved = engine.variant(
-        base=built["model_id"], targets={"bbox_z": 50.0},
-        strategy="compass", count=5, max_evaluations=60, tolerance=1e-4,
+        base=built["model_id"],
+        ranges={"block.height": [15.0, 80.0]},
+        targets={"bbox_z": 50.0},
+        strategy="compass", count=5, max_evaluations=60, tolerance=1e-5,
     )
     assert solved["status"] == "ok"
     assert solved["feasible"] is True

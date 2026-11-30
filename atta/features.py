@@ -26,8 +26,113 @@ from .mesh import Mesh
 __all__ = ["FEATURE_OPS", "evaluate", "register_op", "extra_ops"]
 
 _UNIT = {"mm": 1e-3, "cm": 1e-2, "m": 1.0, "in": 0.0254}
-_FUNCS = {"sqrt": math.sqrt, "sin": math.sin, "cos": math.cos, "tan": math.tan,
-          "pi": math.pi, "min": min, "max": max, "abs": abs, "round": round}
+_MAX_COMP_ITEMS = 2048
+
+
+def _safe_range(*args):
+    if len(args) not in (1, 2, 3):
+        raise ValueError("range expects 1..3 arguments")
+    iargs = [int(round(float(a))) for a in args]
+    r = range(*iargs)
+    if len(r) > _MAX_COMP_ITEMS:
+        raise ValueError("range exceeds limit %d" % _MAX_COMP_ITEMS)
+    return list(r)
+
+
+def _safe_linspace(a, b, n):
+    k = int(round(float(n)))
+    if k < 1 or k > _MAX_COMP_ITEMS:
+        raise ValueError("linspace count must be in 1..%d" % _MAX_COMP_ITEMS)
+    return [float(x) for x in np.linspace(float(a), float(b), k)]
+
+
+def _expr_circle(r, n=48, cx=0.0, cy=0.0):
+    k = max(3, min(_MAX_COMP_ITEMS, int(round(float(n)))))
+    ang = np.linspace(0.0, 2.0 * math.pi, k, endpoint=False)
+    rad = float(r)
+    return [[float(cx) + rad * float(math.cos(t)), float(cy) + rad * float(math.sin(t))] for t in ang]
+
+
+def _expr_rect(w, h, r=0.0, n=8, cx=0.0, cy=0.0):
+    from . import kit as _K
+    pts = _K.rounded_rect(float(w), float(h), max(0.0, float(r)), per_corner=max(2, min(64, int(round(float(n))))))
+    return [[float(p[0]) + float(cx), float(p[1]) + float(cy)] for p in pts]
+
+
+def _expr_regpoly(r, n, phase_deg=0.0, cx=0.0, cy=0.0):
+    k = max(3, min(_MAX_COMP_ITEMS, int(round(float(n)))))
+    ph = math.radians(float(phase_deg))
+    rad = float(r)
+    return [[float(cx) + rad * math.cos(ph + 2.0 * math.pi * i / k),
+             float(cy) + rad * math.sin(ph + 2.0 * math.pi * i / k)] for i in range(k)]
+
+
+def _expr_gear2d(teeth, module):
+    from . import kit as _K
+    z = int(round(float(teeth)))
+    m = float(module)
+    pts = _K.gear_loop(z, 0.5 * z * m, m)
+    return [[float(p[0]), float(p[1])] for p in pts]
+
+
+def _expr_catmull(pts, samples=12):
+    arr = np.asarray(pts, dtype=np.float64)
+    out = _C.catmull_rom(arr, max(2, min(128, int(round(float(samples))))))
+    return [[float(v) for v in row] for row in out]
+
+
+def _expr_bezier(pts, samples=32):
+    arr = np.asarray(pts, dtype=np.float64)
+    n = len(arr) - 1
+    k = max(2, min(_MAX_COMP_ITEMS, int(round(float(samples)))))
+    ts = np.linspace(0.0, 1.0, k)
+    out = []
+    for t in ts:
+        p = np.zeros(arr.shape[1], dtype=np.float64)
+        for i in range(n + 1):
+            b = math.comb(n, i) * ((1.0 - t) ** (n - i)) * (t ** i)
+            p += b * arr[i]
+        out.append([float(v) for v in p])
+    return out
+
+
+def _clamp(x, lo, hi):
+    return max(float(lo), min(float(hi), float(x)))
+
+
+def _lerp(a, b, t):
+    return float(a) + (float(b) - float(a)) * float(t)
+
+
+def _sign(x):
+    fx = float(x)
+    return 1.0 if fx > 0 else (-1.0 if fx < 0 else 0.0)
+
+
+def _step(edge, x):
+    return 0.0 if float(x) < float(edge) else 1.0
+
+
+def _smoothstep(e0, e1, x):
+    t = _clamp((float(x) - float(e0)) / max(float(e1) - float(e0), 1e-12), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+_FUNCS = {
+    "sqrt": math.sqrt, "sin": math.sin, "cos": math.cos, "tan": math.tan,
+    "asin": math.asin, "acos": math.acos, "atan": math.atan, "atan2": math.atan2,
+    "hypot": math.hypot, "sinh": math.sinh, "cosh": math.cosh, "tanh": math.tanh,
+    "exp": math.exp, "log": math.log, "log10": math.log10, "pow": math.pow,
+    "floor": math.floor, "ceil": math.ceil, "abs": abs, "min": min, "max": max,
+    "round": round, "sum": sum, "len": len, "int": int, "float": float,
+    "pi": math.pi, "tau": math.tau, "e": math.e,
+    "rad": math.radians, "deg": math.degrees,
+    "clamp": _clamp, "lerp": _lerp, "sign": _sign, "step": _step,
+    "smoothstep": _smoothstep,
+    "range": _safe_range, "linspace": _safe_linspace,
+    "circle": _expr_circle, "rect": _expr_rect, "regpoly": _expr_regpoly,
+    "gear2d": _expr_gear2d, "catmull": _expr_catmull, "bezier": _expr_bezier,
+}
 
 #: op name -> callable, for ops registered by family modules at import time
 _EXTRA_OPS: dict = {}
@@ -46,22 +151,22 @@ FEATURE_OPS = {
     "torus": {"required": ("major_radius", "minor_radius"),
               "optional": ("center", "axis", "seg_major", "seg_minor", "tags"), "arity": 0,
               "doc": "Torus."},
-    "revolve": {"required": (), "optional": ("profile_rz", "segments", "axis", "caps", "tags"),
-                "arity": 0, "doc": "Revolve [r,z] profile or sketch segments about the axis."},
+    "revolve": {"required": (), "optional": ("profile_rz", "segments", "sketch", "samples_per_arc", "axis", "caps", "tags"),
+                "arity": 0, "doc": "Revolve [r,z] profile, sketch segments, or constrained 2D sketch about the axis."},
     "loft": {"required": ("rings",), "optional": ("closed_ring", "caps"), "arity": 0,
              "doc": "Loft equally sized 3D rings."},
     "sweep": {"required": ("section_xy", "path"),
-              "optional": ("closed", "twist_deg", "scale_end"), "arity": 0,
-              "doc": "Sweep a 2D section along a 3D path."},
+              "optional": ("sketch", "samples_per_arc", "closed", "twist_deg", "scale_end"), "arity": 0,
+              "doc": "Sweep a 2D section (or constrained 2D sketch) along a 3D path."},
     "coons": {"required": ("edges",), "optional": ("u_samples", "v_samples", "flip"),
               "arity": 0, "doc": "Open Coons patch from (bottom,right,top,left)."},
     "gordon": {"required": ("u_curves", "v_curves"),
                "optional": ("u_samples", "v_samples", "flip"), "arity": 0,
                "doc": "Open Gordon patch from two curve families."},
     "extrude": {"required": ("height",),
-                "optional": ("loop_xy", "segments", "direction", "caps", "holes_xy", "tags"),
+                "optional": ("loop_xy", "segments", "sketch", "samples_per_arc", "direction", "caps", "holes_xy", "tags"),
                 "arity": 0,
-                "doc": "Extrude a closed 2D loop or sketch segments; holes_xy cuts inner loops."},
+                "doc": "Extrude a closed 2D loop, sketch segments, or constrained 2D sketch (auto-cutting inner hole loops)."},
     "thicken": {"required": ("thickness",), "optional": ("offset",), "arity": 1,
                 "doc": "Shell an open surface input."},
     "lobes": {"required": (), "optional": ("count", "amplitude", "phase_deg", "twist_deg"),
@@ -82,6 +187,9 @@ FEATURE_OPS = {
     "transform": {"required": (),
                   "optional": ("translate", "rotate_deg", "scale", "pivot"), "arity": 1,
                   "doc": "Translate/rotate/scale the input about a pivot."},
+    "macro": {"required": (),
+              "optional": ("name", "seed", "params"), "arity": 0,
+              "doc": "Instantiate a reusable sub-graph defined in spec.model.macros or a local ATTA-SEED macro."},
 }
 
 
@@ -115,17 +223,20 @@ _ARG_TYPES = {
               "center": "vec3", "axis": "enum:x|y|z",
               "seg_major": ("int", 3), "seg_minor": ("int", 3),
               "tags": "anything"},
-    "revolve": {"profile_rz": "mat2", "segments": "anything",
-                "axis": "enum:x|y|z", "caps": "bool", "tags": "anything"},
+    "revolve": {"profile_rz": "mat2", "segments": "anything", "sketch": "anything",
+                "samples_per_arc": ("int", 4), "axis": "enum:x|y|z", "caps": "bool",
+                "tags": "anything"},
     "loft": {"rings": "rings", "closed_ring": "bool", "caps": "bool"},
-    "sweep": {"section_xy": "mat2", "path": "mat3", "closed": "bool",
+    "sweep": {"section_xy": "mat2", "sketch": "anything", "samples_per_arc": ("int", 4),
+              "path": "mat3", "closed": "bool",
               "twist_deg": "number", "scale_end": "number"},
     "coons": {"edges": "curves4", "u_samples": ("int", 2),
               "v_samples": ("int", 2), "flip": "bool"},
     "gordon": {"u_curves": "curves", "v_curves": "curves",
                "u_samples": ("int", 2), "v_samples": ("int", 2),
                "flip": "bool"},
-    "extrude": {"loop_xy": "mat2", "segments": "anything", "height": "length",
+    "extrude": {"loop_xy": "mat2", "segments": "anything", "sketch": "anything",
+                "samples_per_arc": ("int", 4), "height": "length",
                 "direction": "vec3_free", "caps": "bool", "holes_xy": "loops",
                 "tags": "anything"},
     "thicken": {"thickness": "length", "offset": "number"},
@@ -218,43 +329,51 @@ def register_op(name, spec, fn):
 # ---------------------------------------------------------------- safe eval
 
 def _eval_expr(expr, scope, path, allow_bool=False):
+    if isinstance(expr, bool):
+        return bool(expr)
+    if isinstance(expr, (int, float)):
+        return float(expr)
     try:
         tree = ast.parse(str(expr), mode="eval")
     except SyntaxError as exc:
         raise AttaError("bad_arg", "expression %r is not valid arithmetic: %s" % (expr, exc),
-                        path=path, fix="use + - * / ** % and sqrt/sin/cos/tan/min/max/abs/round")
+                        path=path, fix="use valid arithmetic/math/conditional/comprehension syntax")
 
-    def ev(node):
+    def ev(node, local_scope, bool_ok):
         if isinstance(node, ast.Expression):
-            return ev(node.body)
+            return ev(node.body, local_scope, bool_ok)
         if isinstance(node, ast.Constant):
             if isinstance(node.value, bool):
+                if bool_ok:
+                    return bool(node.value)
                 raise AttaError("bad_arg", "expression has a boolean constant", path=path,
                                 fix="use numeric or string literals")
             if isinstance(node.value, str):
-                # enum params are first-class, so constraints must be able to
-                # compare them: mode != "mitre"
                 return node.value
             if not isinstance(node.value, (int, float)):
                 raise AttaError("bad_arg", "expression has a non-numeric constant", path=path,
                                 fix="use numeric or string literals")
             return float(node.value)
         if isinstance(node, ast.Name):
-            if node.id in scope:
-                return scope[node.id]
+            if node.id in local_scope:
+                return local_scope[node.id]
             if node.id in _FUNCS:
                 return _FUNCS[node.id]
+            if bool_ok and node.id in ("true", "True"):
+                return True
+            if bool_ok and node.id in ("false", "False"):
+                return False
             raise AttaError("bad_arg", "expression uses unknown name %r" % node.id, path=path,
-                            fix="use the feature params or pi")
+                            fix="use the feature params, vars, or math functions")
         if isinstance(node, ast.UnaryOp):
             if isinstance(node.op, ast.USub):
-                return -ev(node.operand)
+                return -ev(node.operand, local_scope, bool_ok)
             if isinstance(node.op, ast.UAdd):
-                return +ev(node.operand)
-            if allow_bool and isinstance(node.op, ast.Not):
-                return not ev(node.operand)
+                return +ev(node.operand, local_scope, bool_ok)
+            if isinstance(node.op, ast.Not):
+                return not ev(node.operand, local_scope, True)
         if isinstance(node, ast.BinOp):
-            a, b = ev(node.left), ev(node.right)
+            a, b = ev(node.left, local_scope, bool_ok), ev(node.right, local_scope, bool_ok)
             try:
                 if isinstance(node.op, ast.Add):
                     return a + b
@@ -264,20 +383,36 @@ def _eval_expr(expr, scope, path, allow_bool=False):
                     return a * b
                 if isinstance(node.op, ast.Div):
                     return a / b
+                if isinstance(node.op, ast.FloorDiv):
+                    return a // b
                 if isinstance(node.op, ast.Pow):
                     return a ** b
                 if isinstance(node.op, ast.Mod):
                     return a % b
-            except (ArithmeticError, ValueError) as exc:
+            except (ArithmeticError, ValueError, TypeError) as exc:
                 raise AttaError("bad_arg", "expression arithmetic failed: %s" % exc,
                                 path=path, fix="check divisors and exponents") from exc
-        if allow_bool and isinstance(node, ast.BoolOp):
-            vals = [bool(ev(v)) for v in node.values]
-            return all(vals) if isinstance(node.op, ast.And) else any(vals)
-        if allow_bool and isinstance(node, ast.Compare):
-            left = ev(node.left)
+        if isinstance(node, ast.BoolOp):
+            if isinstance(node.op, ast.And):
+                val = True
+                for v in node.values:
+                    val = ev(v, local_scope, True)
+                    if not val:
+                        return False
+                return True
+            val = False
+            for v in node.values:
+                val = ev(v, local_scope, True)
+                if val:
+                    return True
+            return False
+        if isinstance(node, ast.IfExp):
+            cond = bool(ev(node.test, local_scope, True))
+            return ev(node.body if cond else node.orelse, local_scope, bool_ok)
+        if isinstance(node, ast.Compare):
+            left = ev(node.left, local_scope, True)
             for op, comp in zip(node.ops, node.comparators):
-                right = ev(comp)
+                right = ev(comp, local_scope, True)
                 try:
                     if isinstance(op, ast.Lt):
                         ok = left < right
@@ -291,35 +426,80 @@ def _eval_expr(expr, scope, path, allow_bool=False):
                         ok = left == right
                     elif isinstance(op, ast.NotEq):
                         ok = left != right
+                    elif isinstance(op, ast.In):
+                        ok = left in right
+                    elif isinstance(op, ast.NotIn):
+                        ok = left not in right
                     else:
                         ok = False
                 except TypeError as exc:
                     raise AttaError("bad_arg", "expression comparison failed: %s" % exc,
-                                    path=path, fix="compare numbers only") from exc
+                                    path=path, fix="compare compatible types") from exc
                 if not ok:
                     return False
                 left = right
             return True
+        if isinstance(node, (ast.List, ast.Tuple)):
+            return [ev(el, local_scope, bool_ok) for el in node.elts]
+        if isinstance(node, ast.Subscript):
+            container = ev(node.value, local_scope, bool_ok)
+            if isinstance(node.slice, ast.Slice):
+                lo = None if node.slice.lower is None else int(round(float(ev(node.slice.lower, local_scope, False))))
+                hi = None if node.slice.upper is None else int(round(float(ev(node.slice.upper, local_scope, False))))
+                st = None if node.slice.step is None else int(round(float(ev(node.slice.step, local_scope, False))))
+                return container[slice(lo, hi, st)]
+            idx = ev(node.slice, local_scope, False)
+            if isinstance(idx, float) and idx.is_integer():
+                idx = int(idx)
+            try:
+                return container[idx]
+            except (IndexError, KeyError, TypeError) as exc:
+                raise AttaError("bad_arg", "expression indexing failed: %s" % exc,
+                                path=path, fix="check list bounds") from exc
+        if isinstance(node, ast.ListComp):
+            if len(node.generators) != 1:
+                raise AttaError("bad_arg", "only single-generator list comprehensions are supported",
+                                path=path, fix="use [expr for i in range(n)]")
+            gen = node.generators[0]
+            if not isinstance(gen.target, ast.Name):
+                raise AttaError("bad_arg", "comprehension target must be a simple variable name",
+                                path=path, fix="use for i in ...")
+            iterable = ev(gen.iter, local_scope, False)
+            if not isinstance(iterable, (list, tuple)):
+                raise AttaError("bad_arg", "comprehension iterable must be a list/range",
+                                path=path, fix="use range(n) or linspace(a, b, n)")
+            if len(iterable) > _MAX_COMP_ITEMS:
+                raise AttaError("bad_arg", "comprehension exceeds %d items" % _MAX_COMP_ITEMS,
+                                path=path, fix="keep loop counts <= %d" % _MAX_COMP_ITEMS)
+            out_list = []
+            var_name = gen.target.id
+            for item in iterable:
+                sub = dict(local_scope)
+                sub[var_name] = item
+                if all(bool(ev(cond, sub, True)) for cond in gen.ifs):
+                    out_list.append(ev(node.elt, sub, bool_ok))
+            return out_list
         if isinstance(node, ast.Call):
             if not isinstance(node.func, ast.Name) or node.func.id not in _FUNCS:
-                raise AttaError("bad_arg", "expression calls a disallowed function", path=path,
-                                fix="only sqrt/sin/cos/tan/min/max/abs/round are allowed")
+                raise AttaError("bad_arg", "expression calls a disallowed function %r"
+                                % (getattr(node.func, "id", "?"),), path=path,
+                                fix="use allowed math/curve functions in _FUNCS")
             if node.keywords:
                 raise AttaError("bad_arg", "expression calls cannot use keyword arguments",
                                 path=path, fix="pass positional arguments")
             fn = _FUNCS[node.func.id]
             if not callable(fn):
                 raise AttaError("bad_arg", "%s is a constant" % node.func.id, path=path,
-                                fix="write pi directly")
+                                fix="write %s directly" % node.func.id)
             try:
-                return fn(*[ev(a) for a in node.args])
+                return fn(*[ev(a, local_scope, bool_ok) for a in node.args])
             except (ArithmeticError, ValueError, TypeError) as exc:
                 raise AttaError("bad_arg", "expression function failed: %s" % exc,
                                 path=path, fix="check the function domain") from exc
         raise AttaError("bad_arg", "expression uses an unsupported operation", path=path,
-                        fix="use + - * / ** % and sqrt/sin/cos/tan/min/max/abs/round")
+                        fix="use arithmetic, math functions, conditionals, lists, or list comprehensions")
 
-    return ev(tree)
+    return ev(tree, dict(scope), bool(allow_bool))
 
 
 def _resolve(value, params, path):
@@ -445,12 +625,22 @@ def _prepare(op, args, meshes, scale, path):
                 "seg_minor": integer(opt("seg_minor", 32), "seg_minor", 3)}
     if op == "revolve":
         raw_segs = opt("segments")
-        has_sketch = isinstance(raw_segs, (list, tuple))
+        raw_sketch = opt("sketch")
+        has_segs = isinstance(raw_segs, (list, tuple))
+        has_sketch = raw_sketch is not None
         has_prof = opt("profile_rz") is not None
-        if has_sketch and has_prof:
-            raise AttaError("bad_arg", "revolve takes either profile_rz or sketch segments, not both",
-                            path=path + ".args", fix="omit profile_rz when passing sketch segments")
+        n_sources = int(has_segs) + int(has_sketch) + int(has_prof)
+        if n_sources > 1:
+            raise AttaError("bad_arg", "revolve takes only one of profile_rz, segments, or sketch",
+                            path=path + ".args", fix="pass exactly one profile source")
         if has_sketch:
+            from . import sketch2d as _S2
+            spa = integer(opt("samples_per_arc", 16), "samples_per_arc", 4)
+            outer_rz, _, _ = _S2.eval_sketch_profile(raw_sketch, samples_per_arc=spa,
+                                                     path=path + ".args.sketch")
+            prof = np.vstack([outer_rz, outer_rz[:1]]) * float(scale)
+            rev_segs = integer(opt("segments", 96), "segments", 3) if not has_segs else 96
+        elif has_segs:
             loop_rz, _ = _C.eval_sketch_segments(raw_segs)
             prof = np.vstack([loop_rz, loop_rz[:1]]) * float(scale)
             rev_segs = 96
@@ -471,8 +661,20 @@ def _prepare(op, args, meshes, scale, path):
                 "closed_ring": flag(opt("closed_ring", True)),
                 "caps": flag(opt("caps", True))}
     if op == "sweep":
-        return {"section_xy": _mat(req("section_xy"), "section_xy", 2,
-                                   path + ".args.section_xy", min_rows=3, scale=scale),
+        raw_sketch = opt("sketch")
+        if raw_sketch is not None and opt("section_xy") is not None:
+            raise AttaError("bad_arg", "sweep takes either section_xy or sketch, not both",
+                            path=path + ".args", fix="omit section_xy when passing sketch")
+        if raw_sketch is not None:
+            from . import sketch2d as _S2
+            spa = integer(opt("samples_per_arc", 16), "samples_per_arc", 4)
+            outer_xy, _, _ = _S2.eval_sketch_profile(raw_sketch, samples_per_arc=spa,
+                                                     path=path + ".args.sketch")
+            sec_xy = outer_xy * float(scale)
+        else:
+            sec_xy = _mat(req("section_xy"), "section_xy", 2,
+                          path + ".args.section_xy", min_rows=3, scale=scale)
+        return {"section_xy": sec_xy,
                 "path": _mat(req("path"), "path", 3, path + ".args.path",
                              min_rows=2, scale=scale),
                 "closed": flag(opt("closed", False)),
@@ -513,15 +715,26 @@ def _prepare(op, args, meshes, scale, path):
                       min_rows=3, scale=scale)
                  for i, hole in enumerate(raw_holes)]
         raw_segs = opt("segments")
+        raw_sketch = opt("sketch")
         has_segs = raw_segs is not None
+        has_sketch = raw_sketch is not None
         has_loop = opt("loop_xy") is not None
-        if has_segs and has_loop:
-            raise AttaError("bad_arg", "extrude takes either loop_xy or segments, not both",
-                            path=path + ".args", fix="omit loop_xy when passing sketch segments")
-        if not has_segs and not has_loop:
-            raise AttaError("bad_arg", "missing required loop_xy or segments for extrude",
-                            path=path + ".args", fix="add args.loop_xy or args.segments")
-        if has_segs:
+        n_sources = int(has_segs) + int(has_sketch) + int(has_loop)
+        if n_sources > 1:
+            raise AttaError("bad_arg", "extrude takes only one of loop_xy, segments, or sketch",
+                            path=path + ".args", fix="pass exactly one 2D profile source")
+        if n_sources == 0:
+            raise AttaError("bad_arg", "missing required loop_xy, segments, or sketch for extrude",
+                            path=path + ".args", fix="add args.loop_xy, args.segments, or args.sketch")
+        if has_sketch:
+            from . import sketch2d as _S2
+            spa = integer(opt("samples_per_arc", 16), "samples_per_arc", 4)
+            outer_xy, sketch_holes, _ = _S2.eval_sketch_profile(
+                raw_sketch, samples_per_arc=spa, path=path + ".args.sketch",
+            )
+            loop = outer_xy * float(scale)
+            holes.extend(h * float(scale) for h in sketch_holes)
+        elif has_segs:
             loop_xy, _ = _C.eval_sketch_segments(raw_segs)
             loop = loop_xy * float(scale)
         else:
@@ -625,9 +838,13 @@ def _prepare_extra(op, args, path, scale, meshes=()):
     lengths = set(spec.get("lengths") or ())
     vectors = set(spec.get("vectors") or ())
     ints = set(spec.get("ints") or ())
+    required = set(spec.get("required") or ())
     out = {}
     for key, value in args.items():
         where = path + ".args." + str(key)
+        if value is None and key not in required:
+            out[key] = None
+            continue
         if key in lengths:
             out[key] = _num(value, key, where) * scale
         elif key in vectors:
@@ -774,13 +991,152 @@ def _graph_closure(rows, index, output):
     return visited
 
 
-def evaluate(features, params=None, units="mm", output=None) -> Mesh:
-    """Evaluate a feature graph and return the output mesh in metres.
+def _eval_vars(raw_vars, base_scope: dict) -> dict:
+    """Evaluate derived variables into a new scope dict (dependency-order safe)."""
+    scope = dict(base_scope)
+    if not raw_vars:
+        return scope
+    if isinstance(raw_vars, Mapping):
+        items = [(str(k), v) for k, v in raw_vars.items()]
+    elif isinstance(raw_vars, (list, tuple)):
+        items = []
+        for idx, entry in enumerate(raw_vars):
+            if not isinstance(entry, Mapping) or "name" not in entry or "expr" not in entry:
+                raise AttaError("bad_arg", "vars[%d] must have name and expr" % idx,
+                                path="vars[%d]" % idx, fix='use {"name": "r", "expr": "d/2"}')
+            items.append((str(entry["name"]), entry["expr"]))
+    else:
+        raise AttaError("bad_arg", "vars must be a dict or list of {name, expr}",
+                        path="vars", fix='use {"r_in": "r_out - wall"}')
 
-    Rows are ``{"id", "op", "args", "inputs"}``; ids must be unique and inputs
-    may only reference other rows.  ``args`` values may be numbers, nested
-    lists, ``{"$param": "name"}`` or ``{"$expr": "w/2 + 4"}`` (safe arithmetic
-    over ``params``).  Lengths are converted from ``units`` to metres.
+    pending = list(items)
+    for _pass in range(len(items) + 1):
+        if not pending:
+            break
+        next_pending = []
+        progressed = False
+        last_err = None
+        for key, expr in pending:
+            where = "vars." + key
+            try:
+                if isinstance(expr, str):
+                    val = _eval_expr(expr, scope, where, allow_bool=True)
+                else:
+                    val = _resolve(expr, scope, where)
+                scope[key] = val
+                progressed = True
+            except AttaError as exc:
+                if exc.code == "bad_arg" and "unknown name" in exc.message:
+                    next_pending.append((key, expr))
+                    last_err = exc
+                else:
+                    raise
+        if not next_pending:
+            break
+        if not progressed:
+            raise last_err if last_err is not None else AttaError(
+                "cycle", "cyclic or unresolved graph vars: " + ", ".join(k for k, _ in next_pending),
+                path="vars", fix="check variable references and break any cycle")
+        pending = next_pending
+    return scope
+
+
+def _eval_when(cond, scope: dict, path: str) -> bool:
+    if cond is None:
+        return True
+    if isinstance(cond, bool):
+        return cond
+    if isinstance(cond, (int, float)):
+        return bool(cond)
+    if isinstance(cond, Mapping) and "$expr" in cond:
+        return bool(_eval_expr(cond["$expr"], scope, path, allow_bool=True))
+    if isinstance(cond, Mapping) and "$param" in cond:
+        return bool(_resolve(cond, scope, path))
+    if isinstance(cond, str):
+        return bool(_eval_expr(cond, scope, path, allow_bool=True))
+    return bool(cond)
+
+
+def _expand_repeat(rep, scope: dict, path: str) -> tuple[str, list, str]:
+    """Return ``(var_name, values_list, combine_mode)`` for a ``repeat`` block."""
+    if not isinstance(rep, Mapping):
+        raise AttaError("bad_arg", "repeat must be an object", path=path,
+                        fix='use {"var": "i", "count": 4, "combine": "union"}')
+    var_name = str(rep.get("var") or "i")
+    combine = str(rep.get("combine") or "union").strip().lower()
+    if combine not in ("union", "concat", "difference"):
+        raise AttaError("bad_arg", "repeat.combine must be union, concat, or difference",
+                        path=path + ".combine", fix="use 'union'")
+    if "values" in rep and rep["values"] is not None:
+        raw_vals = rep["values"]
+        if isinstance(raw_vals, str):
+            vals = _eval_expr(raw_vals, scope, path + ".values", allow_bool=True)
+        else:
+            vals = _resolve(raw_vals, scope, path + ".values")
+        if not isinstance(vals, (list, tuple)):
+            raise AttaError("bad_arg", "repeat.values must evaluate to a list",
+                            path=path + ".values", fix="pass a list or expression returning a list")
+        if len(vals) > _MAX_COMP_ITEMS:
+            raise AttaError("bad_arg", "repeat.values exceeds limit %d" % _MAX_COMP_ITEMS,
+                            path=path + ".values", fix="reduce iteration count")
+        return var_name, list(vals), combine
+    if "count" not in rep:
+        raise AttaError("bad_arg", "repeat needs 'count' or 'values'", path=path,
+                        fix='pass {"var": "i", "count": 4}')
+    raw_cnt = rep["count"]
+    cnt_val = _eval_expr(raw_cnt, scope, path + ".count", allow_bool=False) \
+        if isinstance(raw_cnt, str) else _resolve(raw_cnt, scope, path + ".count")
+    cnt = int(round(_num(cnt_val, "count", path + ".count")))
+    if cnt < 0 or cnt > _MAX_COMP_ITEMS:
+        raise AttaError("bad_arg", "repeat.count must be in 0..%d" % _MAX_COMP_ITEMS,
+                        path=path + ".count", fix="use a reasonable non-negative count")
+    raw_start = rep.get("start", 0)
+    raw_step = rep.get("step", 1)
+    start_val = _eval_expr(raw_start, scope, path + ".start") \
+        if isinstance(raw_start, str) else _resolve(raw_start, scope, path + ".start")
+    step_val = _eval_expr(raw_step, scope, path + ".step") \
+        if isinstance(raw_step, str) else _resolve(raw_step, scope, path + ".step")
+    start_f = _num(start_val, "start", path + ".start")
+    step_f = _num(step_val, "step", path + ".step")
+    vals = []
+    for k in range(cnt):
+        v = start_f + k * step_f
+        vals.append(int(round(v)) if abs(v - round(v)) < 1e-9 else float(v))
+    return var_name, vals, combine
+
+
+def _combine_meshes(meshes: list[Mesh], mode: str, base_mesh: Mesh | None = None) -> Mesh | None:
+    valid = [m for m in meshes if m is not None]
+    if mode == "difference":
+        if base_mesh is None:
+            return None
+        out = base_mesh
+        for cutter in valid:
+            out = _B.difference(out, cutter)
+        return out
+    if not valid:
+        return None
+    if len(valid) == 1:
+        return valid[0]
+    if mode == "concat":
+        from .mesh import concat as _concat
+        return _concat(valid)
+    out = valid[0]
+    for other in valid[1:]:
+        out = _B.union(out, other)
+    return out
+
+
+def evaluate(features, params=None, units="mm", output=None, *,
+             vars=None, macros=None, _prebound_meshes=None) -> Mesh:
+    """Evaluate a declarative feature DAG and return the output mesh in metres.
+
+    Supports:
+    * ``params`` — numeric/string/bool inputs referenced via ``{"$param": ...}`` or ``{"$expr": ...}``.
+    * ``vars`` — ordered derived variables evaluated sequentially over ``params``.
+    * ``macros`` — reusable parameterized sub-graph definitions invoked via ``op="macro"``.
+    * ``when`` — per-feature conditional guard (skips generators; passes through unary modifiers).
+    * ``repeat`` — declarative parametric loops (``var``, ``count``/``start``/``step`` or ``values``, ``combine``).
     """
     scale = _UNIT.get(str(units).lower())
     if scale is None:
@@ -803,12 +1159,17 @@ def evaluate(features, params=None, units="mm", output=None) -> Mesh:
                             path="features[%d].id" % i, fix="rename one of the duplicate ids")
         index[fid] = i
         rows.append(row)
-    params = dict(params or {})
-    # Exact CAD detail operations must share the *whole reachable graph* with
-    # STEP.  Reconstructing an analytic ancestor from an arbitrary mesh would
-    # silently discard edits; mixing mesh booleans after a fillet would produce
-    # a different model on STEP delivery.  Ordinary mesh graphs pay no OCCT cost.
-    if any(str(row.get("op", "")).lower() in ("fillet", "chamfer") for row in rows):
+
+    base_scope = _eval_vars(vars, dict(params or {}))
+    macros_map = dict(macros or {})
+
+    # Exact CAD detail operations (fillet/chamfer) route through OCCT when no
+    # dynamic control-flow features are active.
+    has_dynamic = bool(vars or macros_map or any(
+        ("when" in r or "repeat" in r or str(r.get("op", "")).lower() == "macro")
+        for r in rows
+    ))
+    if not has_dynamic and any(str(row.get("op", "")).lower() in ("fillet", "chamfer") for row in rows):
         out_id = rows[-1]["id"] if output is None else str(output)
         reachable = _graph_closure(rows, index, out_id)
         if any(str(rows[index[fid]].get("op", "")).lower() in ("fillet", "chamfer")
@@ -816,14 +1177,112 @@ def evaluate(features, params=None, units="mm", output=None) -> Mesh:
             from . import brep
             mesh = brep.mesh_graph(
                 [row for row in rows if row["id"] in reachable],
-                params=params, units=units, output=out_id)
+                params=base_scope, units=units, output=out_id)
             mesh.meta.update({"features": list(index), "output": out_id})
             return mesh
-    memo, state = {}, {}
+
+    memo: dict[str, Mesh | None] = dict(_prebound_meshes or {})
+    state: dict[str, int] = {k: 2 for k in memo}
+
+    def _run_single(op: str, row: dict, idx: int, meshes: list, scope: dict) -> Mesh | None:
+        if "when" in row and row["when"] is not None:
+            if not _eval_when(row["when"], scope, "features[%d].when" % idx):
+                # Unary modifiers pass their input mesh through unchanged when disabled
+                if len(meshes) == 1 and op not in ("union", "difference", "intersection"):
+                    return meshes[0]
+                return None
+
+        args = row.get("args", {})
+        if not isinstance(args, dict):
+            raise AttaError("bad_arg", "args must be an object",
+                            path="features[%d].args" % idx, fix="pass a dict of arguments")
+        resolved = _resolve(args, scope, "features[%d].args" % idx)
+
+        if op == "macro":
+            seed_ref = resolved.get("seed")
+            mname = str(resolved.get("name") or "")
+            if seed_ref:
+                from . import seeds as _seeds
+                mdef = _seeds.sprout(str(seed_ref))["macro"]
+            else:
+                if not mname or mname not in macros_map:
+                    raise AttaError("unknown_macro", "unknown macro %r" % mname,
+                                    path="features[%d].args.name" % idx,
+                                    fix="available macros: " + (", ".join(sorted(macros_map)) or "(none)"))
+                mdef = macros_map[mname]
+                if isinstance(mdef, Mapping) and "$seed" in mdef:
+                    from . import seeds as _seeds
+                    base_sp = _seeds.sprout(str(mdef["$seed"]), params=mdef.get("params"))
+                    mdef = base_sp["macro"]
+            m_params = dict(mdef.get("params") or {})
+            # Resolve default macro params in outer scope first, then override with call args.params
+            m_params = _resolve(m_params, scope, "macros.%s.params" % (mname or "seed"))
+            call_params = resolved.get("params") or {}
+            if not isinstance(call_params, Mapping):
+                raise AttaError("bad_arg", "macro args.params must be an object",
+                                path="features[%d].args.params" % idx, fix="pass a dict")
+            m_params.update(call_params)
+            prebound = {}
+            if len(meshes) == 1 and meshes[0] is not None:
+                prebound["$input"] = meshes[0]
+            sub_macros = dict(macros_map)
+            if isinstance(mdef.get("macros"), Mapping):
+                sub_macros.update(mdef["macros"])
+            return evaluate(
+                mdef.get("features") or [],
+                params=m_params,
+                units=mdef.get("units") or units,
+                output=mdef.get("output"),
+                vars=mdef.get("vars"),
+                macros=sub_macros,
+                _prebound_meshes=prebound,
+            )
+
+        # Graceful handling of skipped (`None`) inputs in booleans & unary ops
+        if op in ("union", "weld_union"):
+            valid = [m for m in meshes if m is not None]
+            if not valid:
+                return None
+            if len(valid) == 1:
+                return valid[0]
+            meshes = valid
+        elif op == "difference":
+            if not meshes or meshes[0] is None:
+                return None
+            cutters = [m for m in meshes[1:] if m is not None]
+            if not cutters:
+                return meshes[0]
+            meshes = [meshes[0]] + cutters
+        elif op == "intersection":
+            valid = [m for m in meshes if m is not None]
+            if not valid:
+                return None
+            if len(valid) == 1:
+                return valid[0]
+            meshes = valid
+        elif any(m is None for m in meshes):
+            return None
+
+        try:
+            prepared = _prepare(op, resolved, meshes, scale, "features[%d]" % idx)
+            return _apply(op, prepared)
+        except AttaError as exc:
+            if exc.path and exc.path.startswith("features["):
+                raise
+            raise AttaError(exc.code, exc.message,
+                            path="features[%d]" % idx + ("." + exc.path if exc.path else ""),
+                            fix=exc.fix, details=exc.details, severity=exc.severity)
 
     def ev(fid, stack):
         if fid in memo:
             return memo[fid]
+        # Support indexed reference to repeated feature: "rib[2]"
+        if "[" in fid and fid.endswith("]") and fid not in index:
+            base_id = fid[:fid.index("[")]
+            if base_id in index:
+                ev(base_id, stack)
+                if fid in memo:
+                    return memo[fid]
         if state.get(fid) == 1:
             cycle = stack[stack.index(fid):] + [fid]
             raise AttaError("cycle", "feature graph has a cycle: " + " -> ".join(cycle),
@@ -844,7 +1303,15 @@ def evaluate(features, params=None, units="mm", output=None) -> Mesh:
                             path="features[%d].inputs" % i, fix="pass a list of ids")
         arity = int(spec["arity"])
         min_inputs = spec.get("min_inputs")
-        if min_inputs is not None:
+        has_repeat_diff = (isinstance(row.get("repeat"), Mapping)
+                           and str(row["repeat"].get("combine") or "").lower() == "difference")
+        if op == "macro":
+            if len(inputs) > 1:
+                raise AttaError("bad_arg", "macro takes 0 or 1 input mesh",
+                                path="features[%d].inputs" % i, fix="pass [] or [\"base\"]")
+        elif has_repeat_diff and len(inputs) == 1 and arity == 0:
+            pass  # repeat with combine="difference" subtracts generated items from inputs[0]
+        elif min_inputs is not None:
             if len(inputs) < min_inputs:
                 raise AttaError("bad_arg", "%s needs at least %d input(s)" % (op, min_inputs),
                                 path="features[%d].inputs" % i,
@@ -860,25 +1327,49 @@ def evaluate(features, params=None, units="mm", output=None) -> Mesh:
                             path="features[%d].inputs" % i,
                             fix="pass inputs=[\"<id>\", \"<id>\"]")
         for j, name in enumerate(inputs):
-            if not isinstance(name, str) or name not in index:
+            if not isinstance(name, str):
+                raise AttaError("unknown_input", "feature %r has non-string input" % fid,
+                                path="features[%d].inputs[%d]" % (i, j), fix="pass feature id strings")
+            base_ref = name[:name.index("[")] if ("[" in name and name.endswith("]")) else name
+            if name not in index and name not in memo and base_ref not in index:
                 raise AttaError("unknown_input", "feature %r references unknown input %r"
                                 % (fid, name), path="features[%d].inputs[%d]" % (i, j),
                                 fix="available ids: " + ", ".join(index))
         meshes = [ev(str(name), stack + [fid]) for name in inputs]
-        args = row.get("args", {})
-        if not isinstance(args, dict):
-            raise AttaError("bad_arg", "args must be an object",
-                            path="features[%d].args" % i, fix="pass a dict of arguments")
-        resolved = _resolve(args, params, "features[%d].args" % i)
-        try:
-            prepared = _prepare(op, resolved, meshes, scale, "features[%d]" % i)
-            out = _apply(op, prepared)
-        except AttaError as exc:
-            if exc.path and exc.path.startswith("features["):
-                raise
-            raise AttaError(exc.code, exc.message,
-                            path="features[%d]" % i + ("." + exc.path if exc.path else ""),
-                            fix=exc.fix, details=exc.details, severity=exc.severity)
+
+        if "repeat" in row and row["repeat"] is not None:
+            var_name, vals, combine = _expand_repeat(row["repeat"], base_scope, "features[%d].repeat" % i)
+            base_mesh = meshes[0] if (combine == "difference" and len(meshes) == 1 and arity == 0) else None
+            iter_inputs = [] if base_mesh is not None else meshes
+            # Sequential modifier repeat (e.g. hole/slot_cut repeated on an input mesh)
+            is_seq_modifier = (arity == 1 and len(iter_inputs) == 1 and combine != "concat")
+            if is_seq_modifier:
+                acc = iter_inputs[0]
+                n_vals = len(vals)
+                for k, val in enumerate(vals):
+                    sub_scope = dict(base_scope)
+                    sub_scope[var_name] = val
+                    sub_scope[var_name + "_idx"] = k
+                    sub_scope[var_name + "_norm"] = (k / max(1, n_vals - 1)) if n_vals > 1 else 0.0
+                    acc = _run_single(op, row, i, [acc], sub_scope)
+                    memo[f"{fid}[{k}]"] = acc
+                out = acc
+            else:
+                produced = []
+                n_vals = len(vals)
+                for k, val in enumerate(vals):
+                    sub_scope = dict(base_scope)
+                    sub_scope[var_name] = val
+                    sub_scope[var_name + "_idx"] = k
+                    sub_scope[var_name + "_norm"] = (k / max(1, n_vals - 1)) if n_vals > 1 else 0.0
+                    item_mesh = _run_single(op, row, i, iter_inputs, sub_scope)
+                    memo[f"{fid}[{k}]"] = item_mesh
+                    if item_mesh is not None:
+                        produced.append(item_mesh)
+                out = _combine_meshes(produced, combine, base_mesh=base_mesh)
+        else:
+            out = _run_single(op, row, i, meshes, base_scope)
+
         state[fid] = 2
         memo[fid] = out
         return out
@@ -891,6 +1382,10 @@ def evaluate(features, params=None, units="mm", output=None) -> Mesh:
             raise AttaError("unknown_input", "output %r is not a feature id" % out_id,
                             path="output", fix="use one of: " + ", ".join(index))
     mesh = ev(out_id, [])
+    if mesh is None:
+        raise AttaError("empty_graph_output",
+                        "output feature %r evaluated to empty (disabled by when/repeat)" % out_id,
+                        path="output", fix="ensure output feature produces a non-empty mesh")
     mesh = Mesh(mesh.verts.copy(), mesh.faces.copy(), dict(mesh.meta))
     mesh.meta["features"] = list(index)
     mesh.meta["output"] = out_id

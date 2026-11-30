@@ -1,0 +1,291 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "09312d856dbcc243",
+  "seed_uri": "AS1:G0.C24.K1o.L4.S45x45x24.W1.7.T15.6.P8@09312d856dbcc243~eNqlVVtu2zAQvApB5CNpbUW27CA1cor-BoFAS2uJDSkRJBXbMHyKAv0p0GMUaC6UHqNLipKs5tEA_Uko7nI4O9wdH2hWV8Zqxitr6OqWbpkQ5IbUjQWdavKBxFGypBNqa5VaDJTAi9L6_QVuK26zctiekjZvSuZR7E6VGliOODekzfTn5vRuQvNa4qV05Qk0EjSmF1A1JtWNAMcFk-55lWOKYtpiuGIS3Jeu8yazkck0bNOMKceDaSbx0IEWmquUSeXWOWxYIyxdxVGcTKhkO7-8wqW7Gpcz5LhXDnUjauYuaSqOB6hmltf0OKFtZSO02XXASuYBaTZ_DUdKBxLkHKHM5wFlEXcoi7dRvIQjjCTqQJYB4x9ENF-bMYtFV8vV81qwKQaArG7w8zg86l8KfwpAs2jZ67t8m41vlnFBXTnROwty_fo_CEffO4CVrapGCPzSYMDNwsGFdJ2BMe5oLlOlW0FMVoJkuMmsZZGGjCuILEglmIXLh5lLUZA5WrLOwfPbALON9n19oEwX_hWG3jrzDYyQYcs9Fct5Y0bBro0waqCQ4Gd2cY2fPO_CeHmt3HPtBQ4PuOThQpwLwW2Twwi2HxkEal_5NOpbxj3Wlhub5lDgw3Y33leNFpDjnbxSTesgLYu7QEPUazAjDhnSxoTVbTyJJ9P53emIncFO6V6F3k4-ejsZaxIyO6OaEt8JI2WSq45nxh643b8ojY-bEoQIVjJUMlQXzndF5XyzAWyaDF6vzBUm2Zcayb2DdD_aveztjq8nQyuq0hf6oZ_Ek7Sh_OtBi1Thfdh_VTvwbjUihBNzPoviCTl_ZuRJFF-Qy9a-L_y8eMXaqztFUT6-G-TE-kZCnsobDnZS4ijWFT0OXl9opspXHL218a5dnA33xurcNIjoTbE1Ol9sb1feo4LnJJ11JMfWD0xvKePxdpN8-ZD4QCMl03uMfObrNeTE_wKRdW2tAILlkS23JYEdcqqYII442QikaAircsKrEHByZfi_F9GywgvVQgWl2r--Cb3pDL92_bmnrz-fvn_Dxe8fj0-Pv5yqtuRVGtyGrjZMGDj-AfA2jR0",
+  "template": {
+    "constraints": [
+      "wall < outer_r * 0.35",
+      "top_t < height * 0.4",
+      "pitch < height - top_t - 2.0",
+      "thread_r < pitch * 0.42"
+    ],
+    "domain": "consumer",
+    "genus_rules": [],
+    "kind": "part",
+    "name": "product.screw_cap",
+    "params": {
+      "grip_amp": {
+        "default": 0.03,
+        "max": 0.06,
+        "min": 0.01,
+        "type": "float",
+        "unit": "ratio"
+      },
+      "height": {
+        "default": 18,
+        "max": 32,
+        "min": 12,
+        "type": "float",
+        "unit": "mm"
+      },
+      "outer_r": {
+        "default": 22,
+        "max": 40,
+        "min": 14,
+        "type": "float",
+        "unit": "mm"
+      },
+      "pitch": {
+        "default": 3.2,
+        "max": 5,
+        "min": 2,
+        "type": "float",
+        "unit": "mm"
+      },
+      "ribs": {
+        "default": 24,
+        "max": 36,
+        "min": 12,
+        "type": "int",
+        "unit": "count"
+      },
+      "thread_r": {
+        "default": 0.9,
+        "max": 1.5,
+        "min": 0.5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "top_t": {
+        "default": 3,
+        "max": 5.5,
+        "min": 2,
+        "type": "float",
+        "unit": "mm"
+      },
+      "wall": {
+        "default": 3,
+        "max": 5.5,
+        "min": 2,
+        "type": "float",
+        "unit": "mm"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "fdm_print",
+    "schema": "atta.recipe.template/v1",
+    "spec": {
+      "model": {
+        "features": [
+          {
+            "args": {
+              "height": {
+                "$param": "height"
+              },
+              "radius": {
+                "$param": "outer_r"
+              },
+              "segments": 48
+            },
+            "id": "outer",
+            "op": "cylinder"
+          },
+          {
+            "args": {
+              "amplitude": {
+                "$param": "grip_amp"
+              },
+              "count": {
+                "$param": "ribs"
+              },
+              "twist_deg": 0
+            },
+            "id": "knurled",
+            "inputs": [
+              "outer"
+            ],
+            "op": "lobes"
+          },
+          {
+            "args": {
+              "center": [
+                0,
+                0,
+                -2
+              ],
+              "height": {
+                "$expr": "height - top_t + 2.0"
+              },
+              "radius": {
+                "$expr": "outer_r - wall"
+              },
+              "segments": 36
+            },
+            "id": "cavity",
+            "op": "cylinder"
+          },
+          {
+            "id": "shell_cap",
+            "inputs": [
+              "knurled",
+              "cavity"
+            ],
+            "op": "difference"
+          },
+          {
+            "args": {
+              "center": [
+                0,
+                0,
+                2
+              ],
+              "major_radius": {
+                "$expr": "outer_r - wall"
+              },
+              "pitch": {
+                "$param": "pitch"
+              },
+              "section_radius": {
+                "$param": "thread_r"
+              },
+              "section_segments": 8,
+              "segments_per_turn": 24,
+              "turns": {
+                "$expr": "max(1.0, (height - top_t - 3.0) / pitch)"
+              }
+            },
+            "id": "thread",
+            "op": "helix"
+          },
+          {
+            "id": "out",
+            "inputs": [
+              "shell_cap",
+              "thread"
+            ],
+            "op": "union"
+          }
+        ],
+        "kind": "graph",
+        "params": {
+          "grip_amp": 0.03,
+          "height": 18,
+          "outer_r": 22,
+          "pitch": 3.2,
+          "ribs": 24,
+          "thread_r": 0.9,
+          "top_t": 3,
+          "wall": 3
+        },
+        "units": "mm"
+      },
+      "schema": "atta.spec/v3"
+    },
+    "summary": "Ribbed screw bottle cap with external grip flutes and internal helical thread",
+    "tags": [
+      "bottle_cap",
+      "cap",
+      "knurl",
+      "screw_cap",
+      "thread",
+      "瓶盖",
+      "螺纹"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "G0.C24.K1o.L4.S45x45x24.W1.7.T15.6.P8",
+    "vector": [
+      0.6393,
+      0.6393,
+      0.5357,
+      1.0,
+      0.5271,
+      0.212,
+      0.2654,
+      0.2951,
+      0.0,
+      0.8914,
+      0.35,
+      1.0
+    ],
+    "metrics": {
+      "genus": 0,
+      "symmetry": "C24",
+      "cavity": "open_cavity",
+      "cavity_code": "1o",
+      "max_layers": 4,
+      "hollow_ratio": 0.6992,
+      "size_mm": [
+        45.32,
+        45.32,
+        23.89
+      ],
+      "wall_min_mm": 1.68,
+      "tortuosity": 15.62,
+      "volume_mm3": 10403.807,
+      "area_mm2": 8684.987,
+      "components": 1,
+      "n_tris": 1912,
+      "n_params": 8,
+      "bbox_fill": 0.212,
+      "sphericity": 0.2654,
+      "convexity": 0.2951
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:24:56",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "grip_amp",
+      "height",
+      "outer_r",
+      "pitch",
+      "ribs",
+      "thread_r",
+      "top_t",
+      "wall"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "grip_amp",
+          "height",
+          "outer_r",
+          "pitch",
+          "ribs",
+          "thread_r",
+          "top_t",
+          "wall"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "G0.C24.K1o.L4.S45x45x24.W1.7.T15.6.P8",
+        "wall_min_mm": 1.68
+      }
+    ],
+    "ms": 498.8
+  },
+  "signature": null
+}

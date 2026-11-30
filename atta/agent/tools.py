@@ -91,10 +91,10 @@ TOOLS: list[dict] = [
     {
         "name": "atta_catalog",
         "description": (
-            "能力目录。默认只返回**紧凑索引**（recipe id + 一行说明 + 类别），"
-            "体积小。要看某个 recipe 的完整参数 schema 就传 recipe=\"<id>\"（可传数组）；"
-            "verbose=true 返回全量（很大，仅在没有具体目标时偶然需要）。"
-            "不确定 recipe 或参数字段时先调它，不要猜。"
+            "能力目录（白板内核默认 0 内置配方，70 纯几何算子 + 20 装配副）。"
+            "默认返回紧凑索引（kernel_mode、全部算子名、求解/装配能力）；"
+            "查某个 graph 算子的完整参数 schema 用 feature=\"<op>\"；"
+            "查外部注册 recipe 用 recipe=\"<id>\"；verbose=true 返回全量。"
         ),
         "inputSchema": _obj({
             "recipe": {
@@ -117,14 +117,15 @@ TOOLS: list[dict] = [
             "Spec v3 入口：validate 校验/归一化（不建几何），propose 补可解释的"
             "设计默认值并返回 assumption_ledger，compile 生成可复查脚本，"
             "patch 对 recipe/graph/assembly 做 locate-then-infill 局部补丁，"
-            "preflight 做非构建前置体检（依赖/单位/端口/选择器/可补丁性），schema 返回能力表。"
+            "preflight 做非构建前置体检（依赖/单位/端口/选择器/可补丁性），"
+            "sketch 求解并诊断 2D 几何约束草图（输出坐标/DOF/冲突归因/闭环与 ASCII 预览），schema 返回能力表。"
         ),
         "inputSchema": _obj({
             "op": {
                 "type": "string",
-                "enum": ["validate", "propose", "compile", "schema", "patch", "preflight"],
+                "enum": ["validate", "propose", "compile", "schema", "patch", "preflight", "sketch"],
                 "default": "validate",
-                "description": "validate | propose | compile | schema | patch | preflight",
+                "description": "validate | propose | compile | schema | patch | preflight | sketch",
             },
             "spec": _SPEC,
             "patches": {**_JSON,
@@ -138,12 +139,12 @@ TOOLS: list[dict] = [
     {
         "name": "atta_model",
         "description": (
-            "建模：recipe + params、Spec v3 或 feature graph 构建；patches 支持 "
-            "recipe 参数及 graph/assembly 的 locate-then-infill 局部修改。返回 model_id + facts。"
-            "建完先 atta_describe 读事实，再 atta_verify 出判决。"
+            "建模：白板内核优先传 Spec v3（kind='graph' 或 'assembly'），也兼容外部注册的 recipe；"
+            "patches 支持 graph/assembly 的 locate-then-infill 局部修改。返回 model_id + facts。"
+            "建完先 atta_describe(perceive=true, channels='all') 读事实，再 atta_verify 出判决。"
         ),
         "inputSchema": _obj({
-            "recipe": {**_STR, "description": "recipe id，例如 product.mug；先查 atta_catalog"},
+            "recipe": {**_STR, "description": "外部注册的 recipe id（白板内核默认无内置配方，请优先传 spec）"},
             "spec": _SPEC,
             "params": {**_JSON, "description": "recipe 或 graph 参数覆盖（mm / deg）"},
             "patches": {**_JSON,
@@ -167,26 +168,29 @@ TOOLS: list[dict] = [
             "支持 Pareto。base 是参考模型 id。"
         ),
         "inputSchema": _obj({
-            "recipe": {**_STR, "description": "recipe id；与 base 二选一"},
-            "base": {**_STR, "description": "参考模型 id（fit：围绕它采样）"},
+            "spec": {**_JSON, "description": "Spec v3 graph 或 assembly 文档（白板内核直接求解，无需 recipe）"},
+            "recipe": {**_STR, "description": "外部注册的 recipe id（可选）"},
+            "base": {**_STR, "description": "参考模型 id（支持 graph / assembly / recipe）"},
             "count": {**_INT, "default": 6, "description": "初始采样数（默认 6）"},
             "ranges": {**_JSON,
                        "description": '参数区间：{"height":{"min":80,"max":120}} 或 {name:[min,max]}；求解时省略则用参数全界'},
             "strategy": {**_STR, "default": "lhs",
-                         "description": "lhs|auto|compass|nelder-mead|differential-evolution|local|pareto"},
+                         "description": "lhs|auto|hybrid|surrogate|compass|nelder-mead|differential-evolution|local|slsqp|cobyla|pareto|nsga2"},
             "seed": {**_INT, "default": 42, "description": "随机种子"},
             "objective": {**_JSON,
                           "description": '目标：{"volume_mm3":"min"} 或 [{metric,direction,weight}]'},
             "targets": {**_JSON,
-                        "description": '目标指标：{"bbox_z":100,"volume_mm3":[250000,320000],"min_wall_mm":{"min":2.5}}'},
+                        "description": '目标指标（含感知指标如 xray_hollow_ratio / bottleneck_radius_mm）'},
             "constraints": {**_JSON,
                             "description": "与 atta_verify 同口径的约束（求解时按语义转换）"},
+            "algebraic_constraints": {"type": "array", "items": _STR,
+                                      "description": "高速代数预求解约束表达式，如 ['wall <= r * 0.25']"},
             "max_evaluations": {**_INT,
                                 "description": "求解评估预算（默认 max(48,12*count)）"},
             "tolerance": {"type": "number", "default": 0.000001,
                           "description": "归一化可行性容差（默认 1e-6）"},
             "initial": {**_JSON, "description": "求解起点参数"},
-            "pareto": {**_BOOL, "description": "true 时返回 Pareto 前沿"},
+            "pareto": {**_BOOL, "description": "true 时返回 NSGA-II Pareto 前沿与 knee 点"},
             "free": {"type": "array", "items": _STR,
                      "description": "只求解这些参数（省略=全部数值参数）"},
             "fixed": {"type": "array", "items": _STR,
@@ -217,6 +221,9 @@ TOOLS: list[dict] = [
                          "description": "Z 截面比例：0.5 或 [0.25,0.5,0.75]（默认 0.5）"},
             "compare_to": {**_STR, "description": "对照模型 id；返回轮廓 IoU 与 ASCII +/- 差异"},
             "trace": {**_BOOL, "description": "true 时返回 recipe/graph 的构造步骤与逐步体积"},
+            "channels": {**_JSON,
+                         "description": "增强非图性感知通道：\"sem_xray\"/\"radar\"/\"pheromone\"/\"all\" 或数组"},
+            "braille": {**_BOOL, "description": "true 时在 sem_xray 通道额外输出 2x4 Unicode 盲文高分辨率边缘图"},
         }),
     },
     {
@@ -325,12 +332,8 @@ TOOLS: list[dict] = [
     {
         "name": "atta_conjure",
         "description": (
-            "无数据虚构建模。给一个语义标签（中英文均可，如 "
-            "'rifle magazine' / '一颗星球' / 'fantasy sword'），按内置原型表 + 比例规则 + "
-            "种子，直接发明一套可信的参数与构建方案，不需要上网查真实尺寸。"
-            "每个数值都标注 provenance：measured（你给的）/ archetype（原型比例）/ "
-            "invented（按种子生成）。build=true 时直接建模并返回 model_id。"
-            "虚构/幻想题材优先用它，而不是去搜索不存在的参数。"
+            "语义尺寸与外部原型插槽：白板内核默认无内置原型/风格预设；支持尺寸解析、"
+            "provenance 标注，以及通过 atta.conjure 外部注册的自定义原型与风格。"
         ),
         "inputSchema": _obj({
             "label": {**_STR, "description": "语义标签，如 'a battered rifle magazine'、'一颗星球'"},
@@ -375,6 +378,125 @@ TOOLS: list[dict] = [
             "readability_threshold": {**{"type": "number"}, "default": 0.90},
         }),
     },
+    {
+        "name": "atta_assembly",
+        "description": (
+            "高级装配分析与修复：对已有装配 model_id 或内联 assembly Spec v3 执行 "
+            "mass_properties（四面体精确质量/质心/3x3惯量/抗倾覆稳定裕度）、"
+            "sweep_motion（热启动闭环运动扫掠与动态碰撞/包络检查）、"
+            "tolerance_stack（WC/RSS 3σ/Monte-Carlo 公差堆栈）、"
+            "seat_contact（两零件沿轴精确贴合）与 resolve_collisions（碰撞自动退让修复，"
+            "commit=true 可落盘为新 model_id）。"
+        ),
+        "inputSchema": _obj({
+            "op": {
+                "type": "string",
+                "enum": ["mass_properties", "sweep_motion", "tolerance_stack",
+                         "seat_contact", "resolve_collisions"],
+                "default": "mass_properties",
+                "description": "mass_properties | sweep_motion | tolerance_stack | seat_contact | resolve_collisions",
+            },
+            "model_id": {**_STR, "description": "已有装配体 model_id；省略且未传 spec 时取当前模型"},
+            "spec": _SPEC,
+            "quality": {"type": "string", "enum": ["draft", "review", "deliver"],
+                        "description": "构建质量档（默认继承模型或 draft）"},
+            "densities": {**_JSON, "description": "mass_properties: 按零件覆盖密度 g/cm^3，如 {\"base\": 7.85}"},
+            "gravity_axis": {"type": "array", "items": {"type": "number"},
+                             "minItems": 3, "maxItems": 3,
+                             "description": "mass_properties: 重力方向向量（默认 [0, 0, -1]）"},
+            "support_band_mm": {"type": "number", "default": 1.0,
+                                "description": "mass_properties: 接地接触带高度 mm（默认 1.0）"},
+            "driver": {**_JSON,
+                       "description": "sweep_motion: 驱动器 {\"mate_id\",\"field\",\"values\"} 或 {\"part\",\"kind\",\"axis\",\"values\"}"},
+            "check_collision": {**_BOOL, "default": True,
+                                "description": "sweep_motion: 每帧做精确布尔碰撞检查"},
+            "check_clearance": {**_BOOL, "default": True,
+                                "description": "sweep_motion: 每帧采样最小间隙"},
+            "clearance_threshold_mm": {"type": "number", "default": 5.0,
+                                       "description": "sweep_motion: 间隙采样阈值 mm"},
+            "max_nfev": {**_INT, "default": 200, "description": "sweep_motion: 单帧最大求解步数"},
+            "tol_mm": {"type": "number", "default": 0.02,
+                       "description": "sweep_motion/seat_contact: 求解或贴合精度 mm"},
+            "tolerances": {"type": "array", "items": _JSON,
+                           "description": "tolerance_stack: 公差项数组 [{\"id\",\"mate_id\"|\"part\",\"field\"|\"param\",\"tol_mm\"}]"},
+            "measurement": {**_JSON,
+                            "description": "tolerance_stack: 测量项 {\"kind\":\"port_distance\"|\"clearance\"|\"bbox\", ...}"},
+            "monte_carlo": {**_INT, "default": 0,
+                            "description": "tolerance_stack: Monte-Carlo 抽样次数（0 表示跳过）"},
+            "seed": {**_INT, "default": 42, "description": "tolerance_stack: 随机种子"},
+            "fixed_part": {**_STR, "description": "seat_contact: 固定参考零件 id"},
+            "moving_part": {**_STR, "description": "seat_contact: 沿轴滑动贴合的零件 id"},
+            "axis": {"type": "array", "items": {"type": "number"},
+                     "minItems": 3, "maxItems": 3,
+                     "description": "seat_contact: 移动零件滑动方向（默认 [0, 0, -1]）"},
+            "target_gap_mm": {"type": "number", "default": 0.0,
+                              "description": "seat_contact: 贴合后保留的目标间隙 mm"},
+            "max_travel_mm": {"type": "number", "default": 200.0,
+                              "description": "seat_contact: 最大搜索行程 mm"},
+            "target_clearance_mm": {"type": "number", "default": 0.2,
+                                    "description": "resolve_collisions: 修复后保留的目标间隙 mm"},
+            "max_iters": {**_INT, "default": 8,
+                          "description": "resolve_collisions: 最大迭代次数"},
+            "commit": {**_BOOL, "default": False,
+                       "description": "seat_contact/resolve_collisions: true 时将修复后装配提交为新 model_id"},
+        }),
+    },
+    {
+        "name": "atta_seed",
+        "description": (
+            "ATTA-SEED v1 本地去中心化几何种子库：支持 part（单件）、assembly（装配）与 "
+            "macro（可复用局部特征基因）。op=search 按语义标签+四通道表型密码子+以形搜形"
+            "两阶段检索（仅返精简卡片）；inspect 查完整参数与质量回执；sprout 萌发为 Spec/"
+            "直接构建 model_id；eject 破壳拆回可读 Spec 供魔改；distill/gate 将白板作品"
+            "提炼并过统一四关铁血质量门禁（安全/敏感度/LHS压测/四通道重算）后落盘入库。"
+        ),
+        "inputSchema": _obj({
+            "op": {
+                "type": "string",
+                "enum": ["search", "inspect", "sprout", "eject", "distill",
+                         "gate", "delete", "stats", "rebuild_index"],
+                "default": "search",
+                "description": "search | inspect | sprout | eject | distill | gate | delete | stats | rebuild_index",
+            },
+            "query": {**_STR, "description": "search: 中英文自然语言关键词"},
+            "seed": {**_STR, "description": "inspect/sprout/eject/delete: 种子 16位哈希、名称或完整 AS1:... URI"},
+            "kind": {"type": "string", "enum": ["part", "assembly", "macro"],
+                     "description": "过滤或指定种子类型：part | assembly | macro"},
+            "domain": {**_STR, "description": "工程领域：enclosure/bracket/transmission/fastener/fluid/robotics/optics/architecture/furniture/surface/lattice/organic/consumer/general"},
+            "process": {**_STR, "description": "制造工艺：fdm_print/sla/cnc_3axis/injection/sheet_metal/any"},
+            "tags": {"type": "array", "items": _STR, "description": "多标签过滤（search）或标注（distill）"},
+            "genus": {**_INT, "description": "search: 精确拓扑亏格过滤"},
+            "genus_min": {**_INT, "description": "search: 最小亏格"},
+            "genus_max": {**_INT, "description": "search: 最大亏格"},
+            "symmetry": {**_STR, "description": "search: 旋转对称阶，如 Cinf / C4 / C20"},
+            "cavity": {**_STR, "description": "search: 空腔类型 solid_core(0) | open_cavity(1o) | sealed_cavity(1s) | through_passage(1t)"},
+            "wall_min_mm": {"type": "number", "description": "search: 最小壁厚下限 mm"},
+            "wall_max_mm": {"type": "number", "description": "search: 最小壁厚上限 mm"},
+            "similar_to": {"type": ["string", "array", "object"],
+                           "description": "search: 以形搜形目标（model_id、种子名/哈希或 12D 表型向量）"},
+            "limit": {**_INT, "default": 8, "description": "search: 返回卡片上限（默认 8）"},
+            "params": {**_JSON, "description": "sprout/eject: 参数覆盖字典；或 distill 时的参数表"},
+            "preset": {**_STR, "description": "sprout/eject: 使用种子内置 preset 名称"},
+            "build": {**_BOOL, "default": True, "description": "sprout: true 时直接建模落盘返回 model_id"},
+            "register": {**_BOOL, "default": False, "description": "sprout: true 时同时注册到当前会话动态配方表"},
+            "quality": {"type": "string", "enum": ["draft", "review", "deliver"], "default": "draft"},
+            "name": {**_STR, "description": "distill/gate/sprout: 种子名称或构建产物名"},
+            "spec": _SPEC,
+            "macro": {**_JSON, "description": "distill/gate: macro 基因定义对象（含 arity/params/features）"},
+            "model_id": {**_STR, "description": "distill/gate: 直接从已有工作区 model_id 提炼"},
+            "params_schema": {**_JSON, "description": "distill/gate: 显式参数范围 schema {k: {type,default,min,max}}"},
+            "summary": {**_STR, "description": "distill/gate: 一句话用途摘要"},
+            "constraints": {"type": "array", "items": _STR, "description": "distill/gate: 合法参数约束表达式数组"},
+            "presets": {**_JSON, "description": "distill/gate: 精选参数预设字典"},
+            "parent": {**_STR, "description": "distill/gate: 父种子 16 位哈希（进化谱系指针）"},
+            "genus_rules": {"type": "array", "items": _JSON, "description": "distill/gate: 合法变拓扑规则"},
+            "thin_feature": {**_BOOL, "default": False, "description": "distill/gate: 允许小于 0.35mm 的微细薄壁"},
+            "dry_run": {**_BOOL, "default": False, "description": "distill: true 时只验货不入库"},
+            "check_sensitivity": {**_BOOL, "default": True, "description": "distill/gate: 是否执行参数敏感度检测"},
+            "n_lhs": {**_INT, "default": 6, "description": "distill/gate: 拉丁超立方压测样本数"},
+            "hub_root": {**_STR, "description": "可选覆盖种子库目录（默认工作区 .atta/seeds）"},
+        }),
+    },
 ]
 
 _VERSION_TAG = "[Atta v%s] " % VERSION
@@ -395,6 +517,8 @@ DEFAULT_TIMEOUTS: dict[str, float] = {
     "atta_preview": 3600.0,
     "atta_deliver": 600.0,
     "atta_run": 1800.0,
+    "atta_assembly": 600.0,
+    "atta_seed": 300.0,
 }
 
 _KNOWN_LIST = ", ".join(TOOL_NAMES)
@@ -596,6 +720,10 @@ def _catalog_index(full: dict, limit: int = _CATALOG_PAGE) -> dict:
     out: dict = {}
     if "version" in full:
         out["version"] = full["version"]
+    if "kernel_mode" in full:
+        out["kernel_mode"] = full["kernel_mode"]
+    if "graph_control_flow" in full:
+        out["graph_control_flow"] = full["graph_control_flow"]
 
     recipes = [r for r in (full.get("recipes") or []) if isinstance(r, dict)]
     page = recipes[:max(0, int(limit))]
@@ -637,7 +765,7 @@ def _catalog_index(full: dict, limit: int = _CATALOG_PAGE) -> dict:
     # Small declarative blocks are folded into one container.  They are cheap
     # individually but every top-level key costs the model a scan.
     caps = {}
-    for key in ("assembly", "perception", "views", "formats", "units",
+    for key in ("assembly", "sketch_2d", "perception", "views", "formats", "units",
                 "qualities", "quality_profiles", "finish", "verbs", "loops"):
         if key in full:
             caps[key] = full[key]
@@ -756,7 +884,7 @@ def _catalog(engine, args: dict) -> Any:
 
 def _spec(engine, args: dict) -> Any:
     op = str(args.get("op") or "validate").strip().lower()
-    allowed = {"validate", "propose", "compile", "schema", "patch", "preflight"}
+    allowed = {"validate", "propose", "compile", "schema", "patch", "preflight", "sketch"}
     if op not in allowed:
         raise AttaError(
             "bad_arguments",
@@ -813,6 +941,8 @@ def _variant(engine, args: dict) -> Any:
         free=args.get("free"),
         fixed=args.get("fixed"),
         solve=bool(args.get("solve", False)),
+        spec=args.get("spec"),
+        algebraic_constraints=args.get("algebraic_constraints"),
     )
 
 
@@ -831,6 +961,8 @@ def _describe(engine, args: dict) -> Any:
         sections=args.get("sections"),
         compare_to=args.get("compare_to"),
         trace=bool(args.get("trace", False)),
+        channels=args.get("channels"),
+        braille=bool(args.get("braille", False)),
     )
 
 
@@ -961,6 +1093,59 @@ def _design(engine, args: dict) -> Any:
     )
 
 
+def _assembly(engine, args: dict) -> Any:
+    op = str(args.get("op") or "mass_properties").strip().lower()
+    allowed = {"mass_properties", "sweep_motion", "tolerance_stack",
+               "seat_contact", "resolve_collisions"}
+    if op not in allowed:
+        raise AttaError("bad_arguments", "unknown assembly op: %r" % op,
+                        path="op", fix="use one of: %s" % ", ".join(sorted(allowed)))
+    kwargs: dict[str, Any] = {
+        "op": op,
+        "model_id": args.get("model_id"),
+        "spec": args.get("spec"),
+        "quality": args.get("quality"),
+    }
+    for key in ("densities", "gravity_axis", "driver", "tolerances",
+                "measurement", "fixed_part", "moving_part", "axis"):
+        if key in args:
+            kwargs[key] = args[key]
+    for key in ("support_band_mm", "clearance_threshold_mm", "tol_mm",
+                "target_gap_mm", "max_travel_mm", "target_clearance_mm"):
+        if key in args:
+            kwargs[key] = float(args[key])
+    for key in ("max_nfev", "monte_carlo", "seed", "max_iters"):
+        if key in args:
+            kwargs[key] = int(args[key])
+    for key in ("check_collision", "check_clearance", "commit"):
+        if key in args:
+            kwargs[key] = bool(args[key])
+    return engine.assembly(**kwargs)
+
+
+def _seed(engine, args: dict) -> dict:
+    kwargs: dict[str, Any] = {"op": args.get("op", "search")}
+    for key in (
+        "query", "seed", "kind", "domain", "process", "tags",
+        "symmetry", "cavity", "similar_to", "params", "preset",
+        "quality", "name", "spec", "macro", "model_id", "params_schema",
+        "summary", "constraints", "presets", "parent", "genus_rules",
+        "hub_root",
+    ):
+        if key in args:
+            kwargs[key] = args[key]
+    for key in ("genus", "genus_min", "genus_max", "limit", "n_lhs"):
+        if key in args:
+            kwargs[key] = int(args[key])
+    for key in ("wall_min_mm", "wall_max_mm"):
+        if key in args:
+            kwargs[key] = float(args[key])
+    for key in ("build", "register", "thin_feature", "dry_run", "check_sensitivity"):
+        if key in args:
+            kwargs[key] = bool(args[key])
+    return engine.seed(**kwargs)
+
+
 _HANDLERS = {
     "atta_doctor": _doctor,
     "atta_catalog": _catalog,
@@ -974,6 +1159,8 @@ _HANDLERS = {
     "atta_run": _run,
     "atta_conjure": _conjure,
     "atta_design": _design,
+    "atta_assembly": _assembly,
+    "atta_seed": _seed,
 }
 
 
@@ -1041,7 +1228,7 @@ def _compact(value: Any, depth: int = 0, key: str | None = None) -> Any:
         # stay plain lists.  ``steps``/``checks``/``issues`` stay lists too, but
         # their *contents* are still compacted: a run step can embed a whole spec
         # (rings, profile point lists) and would otherwise bypass truncation.
-        if key in ("images", "files"):
+        if key in ("images", "files", "features"):
             return list(value)
         if key in ("steps", "checks", "issues"):
             return [_compact(v, depth + 1, None) for v in value]

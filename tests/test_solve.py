@@ -105,9 +105,27 @@ def test_variable_screening_drops_irrelevant_parameters():
     assert out["diagnostics"]["variables"] == ["y"]
 
 
-def test_engine_variant_solves_real_recipe_and_verifies(home):
+def _solve_cup_spec() -> dict:
+    return {
+        "schema": "atta.spec/v3",
+        "name": "solve-cup",
+        "model": {
+            "kind": "graph",
+            "params": {"outer_r": 35.0, "height": 85.0, "wall": 4.0},
+            "vars": {"inner_r": "outer_r - wall"},
+            "features": [
+                {"id": "o", "op": "cylinder", "args": {"radius": {"$param": "outer_r"}, "height": {"$param": "height"}}},
+                {"id": "i", "op": "cylinder", "args": {"radius": {"$expr": "inner_r"}, "height": {"$expr": "height + 4"}}},
+                {"id": "out", "op": "difference", "inputs": ["o", "i"]},
+            ],
+        },
+    }
+
+
+def test_engine_variant_solves_real_graph_and_verifies(home):
     out = engine.variant(
-        "product.mug", count=6, strategy="compass",
+        spec=_solve_cup_spec(), count=6, strategy="compass",
+        ranges={"height": [60.0, 140.0], "wall": [2.5, 8.0]},
         targets={"bbox_z": 100.0},
         constraints={"min_wall_mm": 2.5},
         max_evaluations=120, tolerance=1e-4,
@@ -122,7 +140,8 @@ def test_engine_variant_solves_real_recipe_and_verifies(home):
 
 def test_engine_variant_infeasible_does_not_commit_a_model(home):
     out = engine.variant(
-        "product.mug", count=4, strategy="compass",
+        spec=_solve_cup_spec(), count=4, strategy="compass",
+        ranges={"height": [60.0, 140.0]},
         targets={"bbox_z": 999.0},
         max_evaluations=50, tolerance=1e-5,
     )
@@ -136,7 +155,8 @@ def test_engine_default_strategy_refines_lhs_into_a_solution(home):
     """The tool/CLI default is strategy=lhs; in solve mode that must not stop
     at sampling, or an exactly reachable target is reported infeasible."""
     out = engine.variant(
-        "product.mug", count=6, max_evaluations=120,
+        spec=_solve_cup_spec(), count=6, max_evaluations=120,
+        ranges={"height": [60.0, 140.0], "wall": [2.5, 8.0]},
         targets={"bbox_z": 100.0},
         constraints={"min_wall_mm": 2.5},
     )

@@ -1,0 +1,246 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "10ecf1878281a3ea",
+  "seed_uri": "AS1:G1.C24.K1o.L5.S52x52x12.W2.9.T3.8.P7@10ecf1878281a3ea~eNqFVM1unDAQfhXL6ikhLAu7abXqC_TUQ49RhBwYwAoYZJvsbldIfYQe-g695VxVjfI0TZu36NgYWNpVemLwzHzz980caFILpSXjQiu6uaI3tYRYknNyC_s4xW_or8lbogF0Qc5IVadtCSgE_iqiHjVWW9Q7tzOy9CN67dG0rhCSbihCC1VxpXgt0D4H0apYIoaJhoa3XKRo1jCpUS1YBfhXQVIwwRNW-jkw6XNxV5etBrRAQ1ah78FlaqQUMtaWmm4uPVqxHd0sVyiY8JFH9b4xkFlZMxOhFVybCBXtPJqxBOLtDGIZOozwjcNYv4xRQMl3cQr5DCYYUAKHcmGk0zjGt-tbmc5AhlSGapYvZ2JnMQNYOYChlPBlgH64p1Pw10MS_n8aYqkyBxnyWA2JLKdMkHgTQlK3-Nt1ds6A4ka0ZYl_EhQYgh6MStYJKGXMRRJHbMcVIqikgIrhI9Oa-RIS3oCvoWpKpmFxtzQmDSQmMawTSiNkwHQrLRUPlMn8iFcs5a39fWUZh7iOb3-PfNRPr7NWjnr3dNyhUde_GFXBk1thqztSO56avnCzLWYpsJ66cXKs6hIVnTdVkWD3ALfjKsDHV7Br5FjCuNwX09oGfrS2_oNpH5IsSEg7XFPFP4Lt0phTz7buX3QD9voU1jlZ-QGiDVUgwpbthzpu6p11sqq6NaTgomn7q-QKdh7XziXlWQZIkwRsju6U5JI1xclLcTltvCHg0RiDcf3CcY9W0xTDcWbhquvJqka-z4lnOLa4i6yirSom96h59-E9WUdkOGNENa1cmPB44YipjWw5nleTJ2EiJchezUTelqhRBcs0GXulWX7cEQdimzXeSK7qdTS1y6NP3z7__PHp1_fH54fH3w_3-PL85f7p64PpJDJOxG4R6CZjpYLuDw_9-q0",
+  "template": {
+    "constraints": [
+      "bore_r + key_d + 2.5 < teeth * module * 0.43",
+      "key_w < bore_r * 1.3"
+    ],
+    "domain": "transmission",
+    "genus_rules": [],
+    "kind": "part",
+    "name": "mechanical.gear.involute",
+    "params": {
+      "bore_r": {
+        "default": 6,
+        "max": 14,
+        "min": 3,
+        "type": "float",
+        "unit": "mm"
+      },
+      "face_w": {
+        "default": 12,
+        "max": 28,
+        "min": 5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "helix_deg": {
+        "default": 0,
+        "max": 20,
+        "min": -20,
+        "type": "float",
+        "unit": "deg"
+      },
+      "key_d": {
+        "default": 2,
+        "max": 4,
+        "min": 1,
+        "type": "float",
+        "unit": "mm"
+      },
+      "key_w": {
+        "default": 4,
+        "max": 8,
+        "min": 2,
+        "type": "float",
+        "unit": "mm"
+      },
+      "module": {
+        "default": 2,
+        "max": 4.5,
+        "min": 1.5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "teeth": {
+        "default": 24,
+        "max": 48,
+        "min": 12,
+        "type": "int",
+        "unit": "count"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "cnc_3axis",
+    "schema": "atta.recipe.template/v1",
+    "spec": {
+      "model": {
+        "features": [
+          {
+            "args": {
+              "bore_radius": {
+                "$param": "bore_r"
+              },
+              "helix_deg": {
+                "$param": "helix_deg"
+              },
+              "module": {
+                "$param": "module"
+              },
+              "teeth": {
+                "$param": "teeth"
+              },
+              "thickness": {
+                "$param": "face_w"
+              }
+            },
+            "id": "gear",
+            "op": "gear_solid"
+          },
+          {
+            "args": {
+              "center": [
+                0,
+                {
+                  "$expr": "bore_r + key_d - bore_r * 0.35"
+                },
+                {
+                  "$expr": "face_w / 2"
+                }
+              ],
+              "size": [
+                {
+                  "$param": "key_w"
+                },
+                {
+                  "$expr": "bore_r * 0.7"
+                },
+                {
+                  "$expr": "face_w + 4.0"
+                }
+              ]
+            },
+            "id": "keyway",
+            "op": "box"
+          },
+          {
+            "id": "out",
+            "inputs": [
+              "gear",
+              "keyway"
+            ],
+            "op": "difference"
+          }
+        ],
+        "kind": "graph",
+        "params": {
+          "bore_r": 6,
+          "face_w": 12,
+          "helix_deg": 0,
+          "key_d": 2,
+          "key_w": 4,
+          "module": 2,
+          "teeth": 24
+        },
+        "units": "mm"
+      },
+      "schema": "atta.spec/v3"
+    },
+    "summary": "ISO 53 involute spur/helical gear with bore and rectangular shaft keyway",
+    "tags": [
+      "gear",
+      "helical",
+      "involute",
+      "iso53",
+      "keyway",
+      "渐开线齿轮",
+      "键槽"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "G1.C24.K1o.L5.S52x52x12.W2.9.T3.8.P7",
+    "vector": [
+      0.6616,
+      0.6616,
+      0.4275,
+      1.0,
+      0.231,
+      0.5976,
+      0.4516,
+      0.7626,
+      0.1,
+      0.8914,
+      0.35,
+      0.3831
+    ],
+    "metrics": {
+      "genus": 1,
+      "symmetry": "C24",
+      "cavity": "open_cavity",
+      "cavity_code": "1o",
+      "max_layers": 5,
+      "hollow_ratio": 0.648,
+      "size_mm": [
+        51.95,
+        51.95,
+        12.0
+      ],
+      "wall_min_mm": 2.88,
+      "tortuosity": 3.831,
+      "volume_mm3": 19356.723,
+      "area_mm2": 7720.402,
+      "components": 1,
+      "n_tris": 592,
+      "n_params": 7,
+      "bbox_fill": 0.5976,
+      "sphericity": 0.4516,
+      "convexity": 0.7626
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:24:59",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "bore_r",
+      "face_w",
+      "helix_deg",
+      "key_d",
+      "key_w",
+      "module",
+      "teeth"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "bore_r",
+          "face_w",
+          "helix_deg",
+          "key_d",
+          "key_w",
+          "module",
+          "teeth"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "G1.C24.K1o.L5.S52x52x12.W2.9.T3.8.P7",
+        "wall_min_mm": 2.88
+      }
+    ],
+    "ms": 873.6
+  },
+  "signature": null
+}

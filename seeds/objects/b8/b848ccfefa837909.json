@@ -1,0 +1,368 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "b848ccfefa837909",
+  "seed_uri": "AS1:G2.C1.K1t.L4.S45x43x22.W2.5.T4.8.P7@b848ccfefa837909~eNrNVktu2zAQvYpAdNGktizJHwRGr9FVEAi0NJbYUJRAUo5dw0C2XXXTm7TbHqdAeosOKdK2EsdJ201XIqnRm3kzw3nakqwWSkvKhFZkfk0aJlIZvAsyDlRSkQGuk3AavA9KYEWpg1GQkMEZM9ynHERwGUThZEpuBiSvK4QncyLrRa1ZpvD7AkSrUtlyMF7R6JaJHE0aKjW-FrQC3FGloFrwTYhuVkyl6NX4Ro8VfrYlC6rAODPrHJa05ZrM46sBqeiazMczXBjHcTQgetMYxCWvqXHQCoampKrIbkD2JHo4UTieOqQovHJQURhPz4M5_j2oZOaAJh4nnr2MonsYHiJOHMQ4fCGSrmD9QBIfSOQDmZwHsYXuYUwchKeSnAdQvNbpXb9CHmLso7g6h7GzJQeBe9FyjjsJCky7bs0rWWegcEMykaVjumamv1RWQkVNC2lNQwkZayDUUDWcahitYmPSQGbCquocuFksgepW2obcEioL22IZ-gVMwHU02JI3sG5wTYa-8UYJUjycdxk3h9jRkuasRYzE1EmxT2Bx39juRds7luuy-9of7du5d-rKuLtBsix3Zhh_3dgr1Yoc8nRRr-1XT8I-CvptV4pRgnfV9tcoueiF71oXDYZBHEavoHaKWNe6PQr-TpznZa3-gthTWv8bK_kcK2vRppv61lSUiabtprArsc9Ih3HjQPBq1KKXFNv0c7JG05P9ejyTp9MTGbBT_TgHB4Mnk95cal0ik6Ikcy1b8EwNC2QmIe9xcfR89GXN4cXgj7vWXhQMYBZGF6dL-wpeh1noDY5gDaMj4r6U3egzIwyKCqw-JhNPtpMiyyjbcBQvkP_ACltz_Kg1_5ybFYTnCniJvT87QyYtgeYnGVmLutW9ovZq7WTZgzzq04O4F5I25TMCblT7SIc78d1rqRFQJ4mzA2GjZk6fJgehiQ0tIx-q048BWVFpvXUj1w8M88eCaXEXe_dYM4w8jFZjm7K2qqjc4JsPQ1XSBvKg-yEJTBqCO4aVzGSt1DCXjHN8jaAqoCIPTEIO5l2iNC1sDrtDPPhY498XPjHpt7SAfUbdWPj55fPD_Tdc_Pp6__Dju8mvLpG20ysyX1KuYPcbrZca5g",
+  "template": {
+    "constraints": [
+      "pin_r + clearance + 2.5 < height / 2",
+      "pin_r + clearance + 2.5 < ear_len * 0.45"
+    ],
+    "domain": "robotics",
+    "genus_rules": [],
+    "kind": "part",
+    "name": "assembly.clevis_pin",
+    "params": {
+      "base_len": {
+        "default": 18,
+        "max": 36,
+        "min": 10,
+        "type": "float",
+        "unit": "mm"
+      },
+      "clearance": {
+        "default": 0.35,
+        "max": 0.8,
+        "min": 0.15,
+        "type": "float",
+        "unit": "mm"
+      },
+      "ear_len": {
+        "default": 26,
+        "max": 48,
+        "min": 16,
+        "type": "float",
+        "unit": "mm"
+      },
+      "ear_t": {
+        "default": 6,
+        "max": 12,
+        "min": 3.5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "height": {
+        "default": 22,
+        "max": 40,
+        "min": 14,
+        "type": "float",
+        "unit": "mm"
+      },
+      "pin_r": {
+        "default": 4,
+        "max": 8,
+        "min": 2,
+        "type": "float",
+        "unit": "mm"
+      },
+      "slot_w": {
+        "default": 14,
+        "max": 30,
+        "min": 8,
+        "type": "float",
+        "unit": "mm"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "cnc_3axis",
+    "schema": "atta.recipe.template/v1",
+    "spec": {
+      "model": {
+        "features": [
+          {
+            "args": {
+              "center": [
+                0,
+                {
+                  "$expr": "-base_len/2"
+                },
+                {
+                  "$expr": "height/2"
+                }
+              ],
+              "radius": 2.5,
+              "size": [
+                {
+                  "$param": "width"
+                },
+                {
+                  "$param": "base_len"
+                },
+                {
+                  "$param": "height"
+                }
+              ]
+            },
+            "id": "base",
+            "op": "rounded_box"
+          },
+          {
+            "args": {
+              "center": [
+                {
+                  "$expr": "-(slot_w/2 + ear_t/2)"
+                },
+                {
+                  "$expr": "ear_len/2 - 1.0"
+                },
+                {
+                  "$expr": "height/2"
+                }
+              ],
+              "radius": 2,
+              "size": [
+                {
+                  "$param": "ear_t"
+                },
+                {
+                  "$param": "ear_len"
+                },
+                {
+                  "$param": "height"
+                }
+              ]
+            },
+            "id": "ear_l",
+            "op": "rounded_box"
+          },
+          {
+            "args": {
+              "center": [
+                {
+                  "$expr": "slot_w/2 + ear_t/2"
+                },
+                {
+                  "$expr": "ear_len/2 - 1.0"
+                },
+                {
+                  "$expr": "height/2"
+                }
+              ],
+              "radius": 2,
+              "size": [
+                {
+                  "$param": "ear_t"
+                },
+                {
+                  "$param": "ear_len"
+                },
+                {
+                  "$param": "height"
+                }
+              ]
+            },
+            "id": "ear_r",
+            "op": "rounded_box"
+          },
+          {
+            "id": "u_yoke",
+            "inputs": [
+              "base",
+              "ear_l",
+              "ear_r"
+            ],
+            "op": "union"
+          },
+          {
+            "args": {
+              "axis": "x",
+              "center": [
+                0,
+                {
+                  "$expr": "ear_len * 0.55"
+                },
+                {
+                  "$expr": "height / 2"
+                }
+              ],
+              "radius": {
+                "$expr": "pin_r + clearance"
+              },
+              "through": true
+            },
+            "id": "yoke_bored",
+            "inputs": [
+              "u_yoke"
+            ],
+            "op": "hole"
+          },
+          {
+            "args": {
+              "axis": "x",
+              "center": [
+                {
+                  "$expr": "-(width + 6.0)/2"
+                },
+                {
+                  "$expr": "ear_len * 0.55"
+                },
+                {
+                  "$expr": "height / 2"
+                }
+              ],
+              "height": {
+                "$expr": "width + 6.0"
+              },
+              "radius": {
+                "$param": "pin_r"
+              },
+              "segments": 24
+            },
+            "id": "pin",
+            "op": "cylinder"
+          },
+          {
+            "args": {
+              "axis": "x",
+              "center": [
+                {
+                  "$expr": "-(width + 6.0)/2 - 3.0"
+                },
+                {
+                  "$expr": "ear_len * 0.55"
+                },
+                {
+                  "$expr": "height / 2"
+                }
+              ],
+              "height": 3.5,
+              "radius": {
+                "$expr": "pin_r * 1.6"
+              },
+              "segments": 24
+            },
+            "id": "pin_head",
+            "op": "cylinder"
+          },
+          {
+            "id": "out",
+            "inputs": [
+              "yoke_bored",
+              "pin",
+              "pin_head"
+            ],
+            "op": "union"
+          }
+        ],
+        "kind": "graph",
+        "params": {
+          "base_len": 18,
+          "clearance": 0.35,
+          "ear_len": 26,
+          "ear_t": 6,
+          "height": 22,
+          "pin_r": 4,
+          "slot_w": 14
+        },
+        "units": "mm",
+        "vars": {
+          "width": "slot_w + 2 * ear_t"
+        }
+      },
+      "schema": "atta.spec/v3"
+    },
+    "summary": "U-shaped clevis yoke with cross-drilled ears and headed clevis pin",
+    "tags": [
+      "clevis",
+      "joint",
+      "linkage",
+      "pin",
+      "yoke",
+      "叉耳",
+      "销轴"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "G2.C1.K1t.L4.S45x43x22.W2.5.T4.8.P7",
+    "vector": [
+      0.6381,
+      0.6307,
+      0.5226,
+      0.9556,
+      0.4889,
+      0.4197,
+      0.4882,
+      0.557,
+      0.2,
+      0.192,
+      1.0,
+      0.4752
+    ],
+    "metrics": {
+      "genus": 2,
+      "symmetry": "C1",
+      "cavity": "through_passage",
+      "cavity_code": "1t",
+      "max_layers": 4,
+      "hollow_ratio": 0.5184,
+      "size_mm": [
+        45.0,
+        43.0,
+        22.0
+      ],
+      "wall_min_mm": 2.5,
+      "tortuosity": 4.752,
+      "volume_mm3": 17866.419,
+      "area_mm2": 6769.236,
+      "components": 2,
+      "n_tris": 1248,
+      "n_params": 7,
+      "bbox_fill": 0.4197,
+      "sphericity": 0.4882,
+      "convexity": 0.557
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:25:03",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "base_len",
+      "clearance",
+      "ear_len",
+      "ear_t",
+      "height",
+      "pin_r",
+      "slot_w"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "base_len",
+          "clearance",
+          "ear_len",
+          "ear_t",
+          "height",
+          "pin_r",
+          "slot_w"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "G2.C1.K1t.L4.S45x43x22.W2.5.T4.8.P7",
+        "wall_min_mm": 2.5
+      }
+    ],
+    "ms": 723.0
+  },
+  "signature": null
+}

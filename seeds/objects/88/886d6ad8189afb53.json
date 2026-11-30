@@ -1,0 +1,217 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "886d6ad8189afb53",
+  "seed_uri": "AS1:G0.C8.K0.L4.S72x72x16.W4.T2.4.P5@886d6ad8189afb53~eNqdVM2O0zAQfhXL4tCUbJqkP1QVz8GlqiJvMk2tdWxjO91dqt6QOK7gJXgDDvA8SOxbMHbSvxUUiVPGmZlv_r8dLZW0zjAunaWLJb0FVhWGvCWqdWBQGpI0yekqppVq0IouqDI1k7ykMa1BtrYwrQDvizZ3XFZooZlxqJasgZN9ojePQijHHrhFJdqwBt129JZZKJyXKlizVqA4iWnDHuhijl8fM0-mMXWP2sOthWIevZUcLWnT0H3cp32BMU7yHmXqvQNOlsyv42CRUGwucLK0h8knPcrkOoYsfDb2MplZDzI7gGSnTLD3J4xStfhEmH4Af4E5VJTn15LZhz4DAi5kKwS-DFjwk955lVElWOtdq6bQpsvDlhtoGP5kzrHEQMk1JA4aLZiD0TbzJhpKn1ejKhBeWANzrQlbsKPM1KF4hF9zAYX54F-v4EFjMXS5TGOSrmKy7At8-erWYbUir8ny8Hc4yMgNcdFBi7puUkPL5UDzoRvl0YqslSGOcEkEl1azEgYYK4vJPFr5jlqoGwh7Pknxyf2qVtz6TVYaZQNbJbaApqciSnQAE-o6VDA4P435DD_2vXGDAces0mQakRHpVyCKUFkqOzCsQvWQZOM3yTSdR1GI8Z-AvuTrgC-a1Pto7xAa-e8oI5IjJF40BuKtPR9gzxAIlSazaXAeTy_Qsgss33lcLd_O2fkMsuMMcHGNX8p-DFZvwAC-DGjcqzAF1dxy6Zccl1tJ1HVn4tMKRIKaw9kh6pb5RLnf_10XAjuMTlzqtqO5fuyHyKs-dIe-PzFZbZje_JGtJifSCUxzYA5PF0cG8Pd6vOPxbN8dpz1SxeWt-bMabcdB0TYNM4-oeadqEKRWogJ5w2QtAGfYTZ1UUEfkjFbDvMk9dxtiNTdM3OAR3EFFTh12rA4NWPNbJVlZck_jAbwI4H4IR36_ZGzbSsS5x2uI6c-nbz-_P6Hw_OPj86fPv75-8T10Gy6LngvoYs2Ehf1vNUEDMA",
+  "template": {
+    "constraints": [
+      "bead_r < outer_r * 0.2"
+    ],
+    "domain": "organic",
+    "genus_rules": [],
+    "kind": "part",
+    "name": "organic.phyllotaxis",
+    "params": {
+      "base_t": {
+        "default": 4,
+        "max": 8,
+        "min": 2.5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "bead_r": {
+        "default": 3.2,
+        "max": 5.5,
+        "min": 1.8,
+        "type": "float",
+        "unit": "mm"
+      },
+      "dome_h": {
+        "default": 10,
+        "max": 24,
+        "min": 4,
+        "type": "float",
+        "unit": "mm"
+      },
+      "n_beads": {
+        "default": 36,
+        "max": 64,
+        "min": 18,
+        "type": "int",
+        "unit": "count"
+      },
+      "outer_r": {
+        "default": 36,
+        "max": 65,
+        "min": 22,
+        "type": "float",
+        "unit": "mm"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "fdm_print",
+    "schema": "atta.recipe.template/v1",
+    "spec": {
+      "model": {
+        "features": [
+          {
+            "args": {
+              "profile_rz": {
+                "$expr": "[[0, 0], [outer_r, 0], [outer_r, base_t]] + [[outer_r*(1 - t), base_t + dome_h*sin(pi*t/2)] for t in linspace(0, 1, 8)]"
+              },
+              "segments": 40
+            },
+            "id": "disc",
+            "op": "revolve"
+          },
+          {
+            "args": {
+              "center": [
+                {
+                  "$expr": "(outer_r * 0.86 * sqrt((i + 0.5) / n_beads)) * cos(rad(i * 137.508))"
+                },
+                {
+                  "$expr": "(outer_r * 0.86 * sqrt((i + 0.5) / n_beads)) * sin(rad(i * 137.508))"
+                },
+                {
+                  "$expr": "base_t + dome_h * sin(pi * (1 - 0.86 * sqrt((i + 0.5) / n_beads)) / 2)"
+                }
+              ],
+              "radius": {
+                "$expr": "bead_r * (0.65 + 0.35 * sqrt((i + 1) / n_beads))"
+              },
+              "rings": 6,
+              "segments": 10
+            },
+            "id": "florets",
+            "op": "sphere",
+            "repeat": {
+              "combine": "union",
+              "count": {
+                "$param": "n_beads"
+              },
+              "var": "i"
+            }
+          },
+          {
+            "id": "out",
+            "inputs": [
+              "disc",
+              "florets"
+            ],
+            "op": "union"
+          }
+        ],
+        "kind": "graph",
+        "params": {
+          "base_t": 4,
+          "bead_r": 3.2,
+          "dome_h": 10,
+          "n_beads": 36,
+          "outer_r": 36
+        },
+        "units": "mm"
+      },
+      "schema": "atta.spec/v3"
+    },
+    "summary": "Vogel golden-angle (137.508 deg) phyllotaxis dome with spiral-packed florets",
+    "tags": [
+      "fibonacci",
+      "golden_angle",
+      "organic",
+      "phyllotaxis",
+      "sunflower",
+      "叶序",
+      "黄金角"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "G0.C8.K0.L4.S72x72x16.W4.T2.4.P5",
+    "vector": [
+      0.7151,
+      0.7151,
+      0.4736,
+      1.0,
+      0.2242,
+      0.4362,
+      0.5203,
+      0.8248,
+      0.0,
+      0.6085,
+      0.0,
+      0.2351
+    ],
+    "metrics": {
+      "genus": 0,
+      "symmetry": "C8",
+      "cavity": "solid_core",
+      "cavity_code": "0",
+      "max_layers": 4,
+      "hollow_ratio": 0.2,
+      "size_mm": [
+        72.0,
+        72.0,
+        16.14
+      ],
+      "wall_min_mm": 4.0,
+      "tortuosity": 2.351,
+      "volume_mm3": 36493.993,
+      "area_mm2": 10225.72,
+      "components": 1,
+      "n_tris": 4552,
+      "n_params": 5,
+      "bbox_fill": 0.4362,
+      "sphericity": 0.5203,
+      "convexity": 0.8248
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:25:44",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "base_t",
+      "bead_r",
+      "dome_h",
+      "n_beads",
+      "outer_r"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "base_t",
+          "bead_r",
+          "dome_h",
+          "n_beads",
+          "outer_r"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "G0.C8.K0.L4.S72x72x16.W4.T2.4.P5",
+        "wall_min_mm": 4.0
+      }
+    ],
+    "ms": 4271.4
+  },
+  "signature": null
+}

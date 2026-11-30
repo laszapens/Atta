@@ -1,0 +1,237 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "512286f49bf26043",
+  "seed_uri": "AS1:G1.C20.K1t.L5.S55x55x16.W3.1.T3.4.P6@512286f49bf26043~eNqNVM2O0zAQfpXI2hNE3bbb9hDtW3BcVZGbTBOzsR35Z9uq6gvwClw4cuLEkRUvAwLeghnHSRsWUZQcbH_2N59nvvGRFVpZZ7hQzrLsgW20gdwkr5Pab_Idb5rkPnEArk5eJVKXvgEcTCeLOVunrNQSD7KMIYGyUlgrtGIpq0B5mxvcTJy48VGoEre13DiEFZeAMwlFzZWwclIBN7iOMJd44hhV0KiELfeNY9kqZZLvWTZb4ICCzifLlLlDS1TbRnNi9ko4YpbslLItLyDfjUhm08gy71kW_-agLMDeXVFynYMyOSJZ9iTT_71Ol_0RSTgTaJaRZXaNJdRyTNLnZDHvSaYDB9rizFBoj9PTKVQKcJgp3zQ4M2CB7HMkyOgCrKX4pcxb0zHYogbJcZE7xycGCtHCxIFsG-7g9mlGW1ooSBjeE0KutsCdN8FCR8ZNdeEMXgofpjfBM8gbHTPK0wDGpcvrD1i3QlAtikcVpF_A0UR0aVGGOOUBxeoWx2Tb3OoGgVN6lliDqOpgmRvYt2YgiU1FdkK2izvEXS9aj7ZZqCSE3ryb9xoQ7yUUhwZbC0wQEMC3WigoEReq9X1PB810bB3PYUWxUy9VFxgFebKHaYrfeiTwZZJdbbSvMJPOeOh1ae9GcaOUPmatqQbn16AyvK3_2varc_OSF4cmXF020_Jc6q53utLOp6fOsHbw_Nh85LPbp7sAeCm5OSDypvUmoXomO4FvHb6HFkoqRLLR1iZclQklyPAmIZGo2vEqXDK-XV1Nhict-NmbPKJ_vI_fvnz4_u4jDn68__zr-Sv-P58_UZ7QgyqPvmfZljcWTr8Ba6TaOg",
+  "template": {
+    "constraints": [
+      "bore_r + hub_wall < teeth * module * 0.42"
+    ],
+    "domain": "transmission",
+    "genus_rules": [],
+    "kind": "part",
+    "name": "mechanism.gear",
+    "params": {
+      "bore_r": {
+        "default": 6,
+        "max": 14,
+        "min": 2.5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "face_w": {
+        "default": 10,
+        "max": 24,
+        "min": 4,
+        "type": "float",
+        "unit": "mm"
+      },
+      "hub_ext": {
+        "default": 6,
+        "max": 14,
+        "min": 2,
+        "type": "float",
+        "unit": "mm"
+      },
+      "hub_wall": {
+        "default": 5,
+        "max": 10,
+        "min": 2.5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "module": {
+        "default": 2.5,
+        "max": 5,
+        "min": 1.5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "teeth": {
+        "default": 20,
+        "max": 42,
+        "min": 10,
+        "type": "int",
+        "unit": "count"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "fdm_print",
+    "schema": "atta.recipe.template/v1",
+    "spec": {
+      "model": {
+        "features": [
+          {
+            "args": {
+              "bore_radius": {
+                "$param": "bore_r"
+              },
+              "module": {
+                "$param": "module"
+              },
+              "teeth": {
+                "$param": "teeth"
+              },
+              "thickness": {
+                "$param": "face_w"
+              }
+            },
+            "id": "body",
+            "op": "gear_solid"
+          },
+          {
+            "args": {
+              "height": {
+                "$expr": "face_w + hub_ext"
+              },
+              "radius": {
+                "$expr": "bore_r + hub_wall"
+              },
+              "segments": 32
+            },
+            "id": "hub",
+            "op": "cylinder"
+          },
+          {
+            "id": "joined",
+            "inputs": [
+              "body",
+              "hub"
+            ],
+            "op": "union"
+          },
+          {
+            "args": {
+              "center": [
+                0,
+                0,
+                0
+              ],
+              "radius": {
+                "$param": "bore_r"
+              },
+              "through": true
+            },
+            "id": "out",
+            "inputs": [
+              "joined"
+            ],
+            "op": "hole"
+          }
+        ],
+        "kind": "graph",
+        "params": {
+          "bore_r": 6,
+          "face_w": 10,
+          "hub_ext": 6,
+          "hub_wall": 5,
+          "module": 2.5,
+          "teeth": 20
+        },
+        "units": "mm"
+      },
+      "schema": "atta.spec/v3"
+    },
+    "summary": "Spur gear with raised hub boss and central bore",
+    "tags": [
+      "gear",
+      "hub",
+      "mechanism",
+      "spur_gear",
+      "transmission",
+      "传动",
+      "直齿齿轮"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "G1.C20.K1t.L5.S55x55x16.W3.1.T3.4.P6",
+    "vector": [
+      0.6707,
+      0.6707,
+      0.4722,
+      1.0,
+      0.2913,
+      0.3956,
+      0.4331,
+      0.6162,
+      0.1,
+      0.8431,
+      1.0,
+      0.3411
+    ],
+    "metrics": {
+      "genus": 1,
+      "symmetry": "C20",
+      "cavity": "through_passage",
+      "cavity_code": "1t",
+      "max_layers": 5,
+      "hollow_ratio": 0.6154,
+      "size_mm": [
+        54.93,
+        54.93,
+        16.0
+      ],
+      "wall_min_mm": 3.06,
+      "tortuosity": 3.411,
+      "volume_mm3": 19099.645,
+      "area_mm2": 7978.584,
+      "components": 1,
+      "n_tris": 768,
+      "n_params": 6,
+      "bbox_fill": 0.3956,
+      "sphericity": 0.4331,
+      "convexity": 0.6162
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:24:58",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "bore_r",
+      "face_w",
+      "hub_ext",
+      "hub_wall",
+      "module",
+      "teeth"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "bore_r",
+          "face_w",
+          "hub_ext",
+          "hub_wall",
+          "module",
+          "teeth"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "G1.C20.K1t.L5.S55x55x16.W3.1.T3.4.P6",
+        "wall_min_mm": 3.06
+      }
+    ],
+    "ms": 588.2
+  },
+  "signature": null
+}

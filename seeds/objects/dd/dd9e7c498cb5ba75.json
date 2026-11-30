@@ -1,0 +1,338 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "dd9e7c498cb5ba75",
+  "seed_uri": "AS1:G0.C2.K1t.L7.S58x36x36.W2.1.T2.4.P4@dd9e7c498cb5ba75~eNq9Vttu00AQ_ZXVqkhpcR0nvVAinuhH8FBF0WYzjZfYa2u9bhOiPEDFP8BLBR9BJSR-hwB_wcz6kjhNoRWXl8TrmT0-c2ZmZ-dcJjqzRihtM9474_ic24Fhe0wnIxhkUkSAi65_xJ4xCVHE-x4fJTFu4D0eCWuVBO7xMeg8G5g8AoJBn4nSI_RIhbFo1iKGlb9ffMXBeeQiYtw15-4F_o_gXOSR5b1u1-OxmPLewTE-0Cc7hx63s5TAzqNEEHauFbryOOYL_FDNugHU8Q-OSqiO_6TC8oOju9CMsCpxgNMmo4pQhVEDoIKr7TLJcYnbSz2bGH6N4tdx-b8MbOFkAsTs6TyKcGUgA0rZnEwmkZDhgmeRwI2ZDCEWuES5hW9AqhR8C3GK-kP7okMuKUgiFaNeTvNzEDY3LntzLsy4TIi2YNyrHZim-MRbrQl7xLq7bJ8F_tEu1obL2sJrurTb23wCLIwQ1Di0hL7jMk9qFVYUfaTyrGGq9CMpYRyDK9NOF5eKymsoTDZ4hfEkKeHMIqw6JIxQkGJALoYkHipNuqKeiUZbkZweCn4hiO-E9F0FLaaKpJyS5-3494ksw-huhfw7VSpRKts_0WL6T7SYbdfiHlHfIdd_0WL2d7WQUZIBgp-LKAPqRxs6SmVMZ2cbcuwRfY9tdkP5GluBnQX47zkJ2l1at1od9CphbuGUNge2YaTffr9QQ-LJpQfT2To5qYyMoLU63QP_qcc6wa47WpxkIyUwzlKx7BIg_UO5qnoJvGAt9at66DcSW5q3zR9XAkoT7Ekj3YcV9zAf1szTEAzwrUweeIrVibtXZx82qvnBkR03IguqyGRiNJhsI7p7JeZkIzEOz80UxNZpXgz8-gStj4-6d6qKKNStmPRLKsXX7jo4CwprDYtzlKozFRLj3dLlVcBJ3uTnCFffxJ7DTOoBtjNgaIvVPWNsRBpuuUzQDWL9TlBcBGiod9eGM07kRTFvs_om0RyiNC_bFwfOkMexMNhe_AWOU2Pp2GLPT08fy3yoJHOgrLzpuIJgwyiRE3apbMhcAhVyYS9z7TrVlQPJbEltyoiUuFpdrWKwIqYvKUHXJYdP7ibPaNvy4-vl9c3y_c3ywxdcfnvz-ce7T9-vrr--vSLdbKj0oBzu5dm1-Als8BxE",
+  "template": {
+    "constraints": [
+      "strut_r * node_scale * 2.5 < cell"
+    ],
+    "domain": "lattice",
+    "genus_rules": [],
+    "kind": "part",
+    "name": "lattice.strut_cell",
+    "params": {
+      "cell": {
+        "default": 22,
+        "max": 36,
+        "min": 14,
+        "type": "float",
+        "unit": "mm"
+      },
+      "node_scale": {
+        "default": 1.35,
+        "max": 1.7,
+        "min": 1.05,
+        "type": "float",
+        "unit": "ratio"
+      },
+      "nx": {
+        "default": 2,
+        "max": 3,
+        "min": 1,
+        "type": "int",
+        "unit": "count"
+      },
+      "strut_r": {
+        "default": 2.2,
+        "max": 3.6,
+        "min": 1.4,
+        "type": "float",
+        "unit": "mm"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "sla",
+    "schema": "atta.recipe.template/v1",
+    "spec": {
+      "model": {
+        "features": [
+          {
+            "args": {
+              "center": [
+                {
+                  "$expr": "((k % 2) - 0.5) * cell"
+                },
+                {
+                  "$expr": "((k // 2) - 0.5) * cell"
+                },
+                0
+              ],
+              "height": {
+                "$param": "cell"
+              },
+              "radius": {
+                "$param": "strut_r"
+              },
+              "segments": 12
+            },
+            "id": "bars_z",
+            "op": "cylinder",
+            "repeat": {
+              "combine": "union",
+              "count": 4,
+              "var": "k"
+            }
+          },
+          {
+            "args": {
+              "axis": "x",
+              "center": [
+                {
+                  "$expr": "-cell / 2"
+                },
+                {
+                  "$expr": "((k % 2) - 0.5) * cell"
+                },
+                {
+                  "$expr": "(k // 2) * cell"
+                }
+              ],
+              "height": {
+                "$param": "cell"
+              },
+              "radius": {
+                "$param": "strut_r"
+              },
+              "segments": 12
+            },
+            "id": "bars_x",
+            "op": "cylinder",
+            "repeat": {
+              "combine": "union",
+              "count": 4,
+              "var": "k"
+            }
+          },
+          {
+            "args": {
+              "axis": "y",
+              "center": [
+                {
+                  "$expr": "((k % 2) - 0.5) * cell"
+                },
+                {
+                  "$expr": "-cell / 2"
+                },
+                {
+                  "$expr": "(k // 2) * cell"
+                }
+              ],
+              "height": {
+                "$param": "cell"
+              },
+              "radius": {
+                "$param": "strut_r"
+              },
+              "segments": 12
+            },
+            "id": "bars_y",
+            "op": "cylinder",
+            "repeat": {
+              "combine": "union",
+              "count": 4,
+              "var": "k"
+            }
+          },
+          {
+            "args": {
+              "closed": false,
+              "path": {
+                "$expr": "[[((k % 2) - 0.5)*cell, ((k // 2) - 0.5)*cell, 0], [0, 0, cell/2], [((1 - (k % 2)) - 0.5)*cell, ((1 - (k // 2)) - 0.5)*cell, cell]]"
+              },
+              "section_xy": {
+                "$expr": "circle(strut_r * 0.9, 10)"
+              }
+            },
+            "id": "diags",
+            "op": "sweep",
+            "repeat": {
+              "combine": "union",
+              "count": 4,
+              "var": "k"
+            }
+          },
+          {
+            "args": {
+              "center": [
+                0,
+                0,
+                {
+                  "$expr": "cell / 2"
+                }
+              ],
+              "radius": {
+                "$expr": "strut_r * node_scale"
+              },
+              "rings": 8,
+              "segments": 14
+            },
+            "id": "hub",
+            "op": "sphere"
+          },
+          {
+            "args": {
+              "center": [
+                {
+                  "$expr": "((k % 2) - 0.5) * cell"
+                },
+                {
+                  "$expr": "(((k // 2) % 2) - 0.5) * cell"
+                },
+                {
+                  "$expr": "(k // 4) * cell"
+                }
+              ],
+              "radius": {
+                "$expr": "strut_r * node_scale"
+              },
+              "rings": 6,
+              "segments": 10
+            },
+            "id": "corners",
+            "op": "sphere",
+            "repeat": {
+              "combine": "union",
+              "count": 8,
+              "var": "k"
+            }
+          },
+          {
+            "id": "unit",
+            "inputs": [
+              "bars_z",
+              "bars_x",
+              "bars_y",
+              "diags",
+              "hub",
+              "corners"
+            ],
+            "op": "union"
+          },
+          {
+            "args": {
+              "axis": "x",
+              "count": {
+                "$param": "nx"
+              },
+              "spacing": {
+                "$param": "cell"
+              }
+            },
+            "id": "out",
+            "inputs": [
+              "unit"
+            ],
+            "op": "pattern_linear"
+          }
+        ],
+        "kind": "graph",
+        "params": {
+          "cell": 22,
+          "node_scale": 1.35,
+          "nx": 2,
+          "strut_r": 2.2
+        },
+        "units": "mm"
+      },
+      "schema": "atta.spec/v3"
+    },
+    "summary": "Watertight BCC+cubic strut lattice cell block with spherical junction nodes",
+    "tags": [
+      "bcc",
+      "lattice",
+      "metamaterial",
+      "strut",
+      "truss",
+      "桁架晶格",
+      "点阵胞元"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "G0.C2.K1t.L7.S58x36x36.W2.1.T2.4.P4",
+    "vector": [
+      0.6795,
+      0.601,
+      0.6017,
+      0.6205,
+      0.618,
+      0.1373,
+      0.2284,
+      0.1489,
+      0.0,
+      0.3042,
+      1.0,
+      0.242
+    ],
+    "metrics": {
+      "genus": 0,
+      "symmetry": "C2",
+      "cavity": "through_passage",
+      "cavity_code": "1t",
+      "max_layers": 7,
+      "hollow_ratio": 1.0,
+      "size_mm": [
+        57.97,
+        35.83,
+        35.97
+      ],
+      "wall_min_mm": 2.15,
+      "tortuosity": 2.42,
+      "volume_mm3": 10254.535,
+      "area_mm2": 9995.041,
+      "components": 2,
+      "n_tris": 8984,
+      "n_params": 4,
+      "bbox_fill": 0.1373,
+      "sphericity": 0.2284,
+      "convexity": 0.1489
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:28:23",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "cell",
+      "node_scale",
+      "nx",
+      "strut_r"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "cell",
+          "node_scale",
+          "nx",
+          "strut_r"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "G0.C2.K1t.L7.S58x36x36.W2.1.T2.4.P4",
+        "wall_min_mm": 2.15
+      }
+    ],
+    "ms": 1560.8
+  },
+  "signature": null
+}

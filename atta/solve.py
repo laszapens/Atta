@@ -41,6 +41,7 @@ __all__ = [
     "normalize_targets",
     "metric_value",
     "violation",
+    "solve_expressions",
     "solve",
 ]
 
@@ -134,9 +135,124 @@ def flatten_metrics(metrics: Mapping[str, Any] | None) -> dict:
         if _p95 is not None:
             out.setdefault("curvature_p95_deg", _p95)
 
+    # 4-channel non-visual perception & assembly perception metrics (Atta 1.3.1beta)
+    perc = src.get("perception") if isinstance(src.get("perception"), Mapping) else src
+    if isinstance(perc, Mapping):
+        sx = perc.get("sem_xray")
+        if isinstance(sx, Mapping):
+            views = sx.get("views") or {}
+            first_v = next(iter(views.values()), {}) if isinstance(views, Mapping) else {}
+            tel = first_v.get("telemetry") if isinstance(first_v, Mapping) else {}
+            if isinstance(tel, Mapping):
+                for sk, dk in (
+                    ("max_layers", "xray_max_layers"),
+                    ("hollow_ratio", "xray_hollow_ratio"),
+                    ("coverage", "xray_coverage"),
+                    ("edge_salience", "xray_edge_salience"),
+                ):
+                    v = _num(tel.get(sk))
+                    if v is not None:
+                        out.setdefault(dk, v)
+                t_mm = tel.get("thickness_mm")
+                if isinstance(t_mm, Mapping):
+                    for sk, dk in (("min", "xray_min_thickness_mm"),
+                                   ("median", "xray_p50_thickness_mm"),
+                                   ("max", "xray_max_thickness_mm")):
+                        v = _num(t_mm.get(sk))
+                        if v is not None:
+                            out.setdefault(dk, v)
+        rad = perc.get("radar")
+        if isinstance(rad, Mapping):
+            ang = rad.get("angular_spectrum") or {}
+            if isinstance(ang, Mapping):
+                for sk, dk in (("dominant_order", "radar_symmetry_order"),
+                               ("dominant_energy_ratio", "radar_symmetry_score"),
+                               ("high_freq_roughness", "radar_roughness"),
+                               ("mean_outer_radius_mm", "radar_outer_radius_mm")):
+                    v = _num(ang.get(sk))
+                    if v is not None:
+                        out.setdefault(dk, v)
+            son = rad.get("internal_sonar") or {}
+            if isinstance(son, Mapping):
+                v = _num(son.get("escape_ratio"))
+                if v is not None:
+                    out.setdefault("sonar_escape_ratio", v)
+                e1 = son.get("echo1_inner_mm")
+                if isinstance(e1, Mapping):
+                    v = _num(e1.get("median"))
+                    if v is not None:
+                        out.setdefault("sonar_inner_r_mm", v)
+                e2 = son.get("echo2_wall_mm")
+                if isinstance(e2, Mapping):
+                    v = _num(e2.get("median"))
+                    if v is not None:
+                        out.setdefault("sonar_wall_mm", v)
+        ph = perc.get("pheromone")
+        if isinstance(ph, Mapping):
+            sk = ph.get("skeleton") or {}
+            if isinstance(sk, Mapping):
+                if isinstance(sk.get("cycles"), list):
+                    out.setdefault("skeleton_loops", float(len(sk["cycles"])))
+                if isinstance(sk.get("nodes"), list):
+                    out.setdefault("skeleton_nodes", float(len(sk["nodes"])))
+                bn = sk.get("bottlenecks") or []
+                if isinstance(bn, list) and bn and isinstance(bn[0], Mapping):
+                    br = _num(bn[0].get("min_r_mm", bn[0].get("r_mm")))
+                    if br is not None:
+                        out.setdefault("bottleneck_radius_mm", br)
+            geo = ph.get("geodesic") or {}
+            if isinstance(geo, Mapping):
+                for sk, dk in (("tortuosity", "geodesic_tortuosity"),
+                               ("geodesic_diameter_mm", "geodesic_diameter_mm")):
+                    v = _num(geo.get(sk))
+                    if v is not None:
+                        out.setdefault(dk, v)
+                tf = geo.get("thin_fold_hotspots")
+                if isinstance(tf, list) and tf and isinstance(tf[0], Mapping):
+                    v = _num(tf[0].get("fold_ratio"))
+                    if v is not None:
+                        out.setdefault("thin_wall_fold_ratio", v)
+
+    asm_p = src.get("assembly_perception")
+    if isinstance(asm_p, Mapping):
+        pg = asm_p.get("pheromone_graph") or {}
+        if isinstance(pg, Mapping):
+            fp = pg.get("floating_parts")
+            if isinstance(fp, list):
+                out.setdefault("floating_parts_count", float(len(fp)))
+        ms = asm_p.get("mate_sonar") or []
+        if isinstance(ms, list) and ms:
+            r_ints = [_num(m.get("radial_interference_max_mm")) for m in ms if isinstance(m, Mapping)]
+            r_ints = [x for x in r_ints if x is not None]
+            if r_ints:
+                out.setdefault("radial_interference_max_mm", float(max(r_ints)))
+            r_gaps = [_num(m.get("radial_gap_mm")) for m in ms if isinstance(m, Mapping)]
+            r_gaps = [x for x in r_gaps if x is not None]
+            if r_gaps:
+                out.setdefault("radial_gap_mm", float(min(r_gaps)))
+
+    mass_info = src.get("mass_properties")
+    if isinstance(mass_info, Mapping):
+        v = _num(mass_info.get("total_mass_g"))
+        if v is not None:
+            out.setdefault("mass_g", v)
+        com = mass_info.get("com_mm")
+        if isinstance(com, (list, tuple)) and len(com) >= 3:
+            for ax, val in zip("xyz", com):
+                nv = _num(val)
+                if nv is not None:
+                    out.setdefault("com_" + ax, nv)
+        stab = mass_info.get("stability")
+        if isinstance(stab, Mapping):
+            sm = _num(stab.get("margin_mm"))
+            if sm is not None:
+                out.setdefault("stability_margin_mm", sm)
+
     for key, value in src.items():
         if key in out or key in {"bbox_mm", "bbox", "topology", "wall",
-                                 "dihedral", "curvature"}:
+                                 "dihedral", "curvature", "perception",
+                                 "sem_xray", "radar", "pheromone",
+                                 "assembly_perception", "mass_properties"}:
             continue
         v = _num(value)
         if v is not None:
@@ -962,6 +1078,585 @@ def _normalize_variables(ranges: Mapping[str, Any] | None,
     return out
 
 
+# ------------------------------------------------------------------ monster solvers (Atta 1.3.1beta)
+
+def solve_expressions(
+    constraints: list[str],
+    ranges: Mapping[str, Any],
+    *,
+    objective: str | None = None,
+    direction: str = "min",
+    initial: Mapping[str, Any] | None = None,
+    seed: int = 42,
+    n_starts: int = 8,
+) -> dict:
+    """Fast algebraic pre-solver over expression constraints (< 5 ms).
+
+    Solves coupled equality (``a == b``) and inequality (``a <= b``, ``a >= b``)
+    expressions directly via SciPy SLSQP / least-squares before touching 3D
+    geometry.  Expressions use the safe :mod:`atta.features` evaluator.
+    """
+    from scipy.optimize import minimize
+    from .features import _eval_expr
+
+    vars_ = _normalize_variables(ranges)
+    if not vars_:
+        raise ValueError("solve_expressions requires at least one variable")
+    names = [v["name"] for v in vars_]
+    lo = np.array([float(v["min"]) for v in vars_], dtype=np.float64)
+    hi = np.array([float(v["max"]) for v in vars_], dtype=np.float64)
+    span = np.maximum(hi - lo, 1e-12)
+
+    parsed: list[tuple[str, str, str]] = []
+    for raw in constraints or []:
+        s = str(raw).strip()
+        for op in ("<=", ">=", "==", "<", ">"):
+            if op in s:
+                lhs, rhs = s.split(op, 1)
+                parsed.append((op, lhs.strip(), rhs.strip()))
+                break
+
+    def scope_from_u(u: np.ndarray) -> dict:
+        x = lo + np.clip(u, 0.0, 1.0) * span
+        return {name: float(val) for name, val in zip(names, x)}
+
+    def eval_constraints(u: np.ndarray) -> tuple[float, list[dict]]:
+        sc = scope_from_u(u)
+        total = 0.0
+        rows = []
+        for op, lhs, rhs in parsed:
+            lv = float(_eval_expr(lhs, sc, "expr.lhs", allow_bool=False))
+            rv = float(_eval_expr(rhs, sc, "expr.rhs", allow_bool=False))
+            diff = lv - rv
+            scale = max(1.0, abs(lv), abs(rv))
+            if op == "==":
+                viol = abs(diff) / scale
+            elif op in ("<=", "<"):
+                viol = max(0.0, diff) / scale
+            else:
+                viol = max(0.0, -diff) / scale
+            total += viol
+            rows.append({"expr": f"{lhs} {op} {rhs}", "lhs": lv, "rhs": rv,
+                         "slack": round(rv - lv if op in ("<=", "<") else lv - rv, 9),
+                         "violation": round(viol, 9), "ok": viol <= 1e-6})
+        return total, rows
+
+    def penalty_obj(u: np.ndarray) -> float:
+        viol, _ = eval_constraints(u)
+        obj_val = 0.0
+        if objective:
+            sc = scope_from_u(u)
+            val = float(_eval_expr(objective, sc, "expr.obj", allow_bool=False))
+            obj_val = val if str(direction).lower().startswith("min") else -val
+        return viol * 1e5 + obj_val
+
+    scipy_cons = []
+    for op, lhs, rhs in parsed:
+        if op == "==":
+            scipy_cons.append({
+                "type": "eq",
+                "fun": lambda u, l=lhs, r=rhs: (
+                    float(_eval_expr(l, scope_from_u(u), "eq.l"))
+                    - float(_eval_expr(r, scope_from_u(u), "eq.r"))
+                ),
+            })
+        elif op in ("<=", "<"):
+            scipy_cons.append({
+                "type": "ineq",
+                "fun": lambda u, l=lhs, r=rhs: (
+                    float(_eval_expr(r, scope_from_u(u), "ineq.r"))
+                    - float(_eval_expr(l, scope_from_u(u), "ineq.l"))
+                ),
+            })
+        else:
+            scipy_cons.append({
+                "type": "ineq",
+                "fun": lambda u, l=lhs, r=rhs: (
+                    float(_eval_expr(l, scope_from_u(u), "ineq.l"))
+                    - float(_eval_expr(r, scope_from_u(u), "ineq.r"))
+                ),
+            })
+
+    rng = np.random.default_rng(int(seed))
+    starts = []
+    if initial:
+        u_init = np.array([
+            max(0.0, min(1.0, (float(initial.get(v["name"], 0.5 * (v["min"] + v["max"]))) - v["min"])
+                         / max(v["max"] - v["min"], 1e-12)))
+            for v in vars_
+        ], dtype=np.float64)
+        starts.append(u_init)
+    starts.append(np.full(len(vars_), 0.5, dtype=np.float64))
+    for _ in range(max(1, int(n_starts) - len(starts))):
+        starts.append(rng.random(len(vars_)))
+
+    best_u = starts[0]
+    best_viol, best_rows = eval_constraints(best_u)
+    best_pen = penalty_obj(best_u)
+    bounds = [(0.0, 1.0)] * len(vars_)
+
+    for u0 in starts:
+        try:
+            res = minimize(
+                (lambda u: (
+                    float(_eval_expr(objective, scope_from_u(u), "obj"))
+                    * (1.0 if str(direction).lower().startswith("min") else -1.0)
+                )) if objective else (lambda u: float(np.sum((u - u0) ** 2)) * 1e-4),
+                u0, method="SLSQP", bounds=bounds, constraints=scipy_cons,
+                options={"maxiter": 120, "ftol": 1e-10},
+            )
+            u_cand = np.clip(res.x, 0.0, 1.0)
+        except Exception:  # noqa: BLE001
+            u_cand = u0
+        v_cand, r_cand = eval_constraints(u_cand)
+        p_cand = penalty_obj(u_cand)
+        if (v_cand < best_viol - 1e-7) or (abs(v_cand - best_viol) <= 1e-7 and p_cand < best_pen):
+            best_u, best_viol, best_rows, best_pen = u_cand, v_cand, r_cand, p_cand
+            if best_viol <= 1e-7 and not objective:
+                break
+
+    params_out = {}
+    for var, t in zip(vars_, best_u):
+        val = float(var["min"]) + float(t) * (float(var["max"]) - float(var["min"]))
+        params_out[var["name"]] = int(round(val)) if var.get("type") == "int" else round(val, 9)
+    return {
+        "ok": best_viol <= 1e-5,
+        "feasible": best_viol <= 1e-5,
+        "violation": round(float(best_viol), 9),
+        "params": params_out,
+        "constraints": best_rows,
+    }
+
+
+def _slsqp_polish(prob: _Problem, start: dict, *, maxiter: int = 40) -> dict:
+    """True constrained SQP (SciPy SLSQP) over normalized unit box."""
+    from scipy.optimize import minimize
+
+    if not prob.vars:
+        return prob.run(start)
+    u0 = np.array([prob._u(start, v) for v in prob.vars], dtype=np.float64)
+    bounds = [(0.0, 1.0)] * len(prob.vars)
+
+    def eval_cached(u: np.ndarray) -> dict:
+        return prob.run(prob.params(np.clip(u, 0.0, 1.0)))
+
+    def obj_fn(u: np.ndarray) -> float:
+        row = eval_cached(u)
+        if not prob.objectives:
+            return float(row.get("violation", 1e12))
+        val = 0.0
+        flat = row.get("metrics") or {}
+        for o in prob.objectives:
+            mv = metric_value(flat, o["metric"])
+            if mv is None:
+                return 1e9
+            sgn = 1.0 if o["direction"] == "min" else -1.0
+            val += sgn * float(o.get("weight", 1.0)) * float(mv)
+        return val + float(row.get("violation", 0.0)) * 1e4
+
+    cons = []
+    for spec in prob.targets:
+        if spec["kind"] == "eq":
+            cons.append({
+                "type": "eq",
+                "fun": lambda u, sp=spec: (
+                    ((metric_value(eval_cached(u).get("metrics") or {}, sp["metric"]) or 0.0)
+                     - float(sp["target"])) / _scale_for(sp, float(sp["target"]))
+                ),
+            })
+        else:
+            if spec.get("lo") is not None:
+                cons.append({
+                    "type": "ineq",
+                    "fun": lambda u, sp=spec: (
+                        ((metric_value(eval_cached(u).get("metrics") or {}, sp["metric"])
+                          if metric_value(eval_cached(u).get("metrics") or {}, sp["metric"]) is not None
+                          else float(sp["lo"]) - 1.0)
+                         - float(sp["lo"])) / _scale_for(sp, float(sp["lo"]))
+                    ),
+                })
+            if spec.get("hi") is not None:
+                cons.append({
+                    "type": "ineq",
+                    "fun": lambda u, sp=spec: (
+                        (float(sp["hi"])
+                         - (metric_value(eval_cached(u).get("metrics") or {}, sp["metric"])
+                            if metric_value(eval_cached(u).get("metrics") or {}, sp["metric"]) is not None
+                            else float(sp["hi"]) + 1.0))
+                        / _scale_for(sp, float(sp["hi"]))
+                    ),
+                })
+
+    try:
+        res = minimize(
+            obj_fn, u0, method="SLSQP", bounds=bounds, constraints=cons,
+            options={"maxiter": max(5, int(maxiter)), "ftol": 1e-8, "eps": 1e-3},
+        )
+        return prob.run(prob.params(np.clip(res.x, 0.0, 1.0)))
+    except Exception:  # noqa: BLE001
+        return prob.run(start)
+
+
+def _cobyla_polish(prob: _Problem, start: dict, *, maxiter: int = 60) -> dict:
+    """Derivative-free constrained linear-approximation optimization (COBYLA)."""
+    from scipy.optimize import minimize
+
+    if not prob.vars:
+        return prob.run(start)
+    u0 = np.array([prob._u(start, v) for v in prob.vars], dtype=np.float64)
+
+    def eval_cached(u: np.ndarray) -> dict:
+        return prob.run(prob.params(np.clip(u, 0.0, 1.0)))
+
+    def obj_fn(u: np.ndarray) -> float:
+        row = eval_cached(u)
+        return -float(row.get("score", -1e18))
+
+    cons = []
+    for j in range(len(prob.vars)):
+        cons.append({"type": "ineq", "fun": lambda u, idx=j: float(u[idx])})
+        cons.append({"type": "ineq", "fun": lambda u, idx=j: 1.0 - float(u[idx])})
+    for spec in prob.targets:
+        if spec["kind"] == "window":
+            if spec.get("lo") is not None:
+                cons.append({
+                    "type": "ineq",
+                    "fun": lambda u, sp=spec: (
+                        ((metric_value(eval_cached(u).get("metrics") or {}, sp["metric"]) or (float(sp["lo"]) - 1.0))
+                         - float(sp["lo"])) / _scale_for(sp, float(sp["lo"]))
+                    ),
+                })
+            if spec.get("hi") is not None:
+                cons.append({
+                    "type": "ineq",
+                    "fun": lambda u, sp=spec: (
+                        (float(sp["hi"])
+                         - (metric_value(eval_cached(u).get("metrics") or {}, sp["metric"]) or (float(sp["hi"]) + 1.0)))
+                        / _scale_for(sp, float(sp["hi"]))
+                    ),
+                })
+
+    try:
+        res = minimize(
+            obj_fn, u0, method="COBYLA", constraints=cons,
+            options={"maxiter": max(10, int(maxiter)), "rhobeg": 0.12, "tol": 1e-5},
+        )
+        return prob.run(prob.params(np.clip(res.x, 0.0, 1.0)))
+    except Exception:  # noqa: BLE001
+        return prob.run(start)
+
+
+def _rbf_surrogate_search(prob: _Problem, *, n_rounds: int = 16,
+                          n_virtual: int = 1500) -> dict | None:
+    """Adaptive RBF surrogate-assisted optimization over evaluated 3D samples.
+
+    Fits thin-plate-spline surrogates (``scipy.interpolate.RBFInterpolator``)
+    to every target & objective metric across evaluated points, evaluates
+    thousands of cheap virtual candidates, and selects the best LCB/predicted-
+    feasibility point for each real 3D build.
+    """
+    from scipy.interpolate import RBFInterpolator
+
+    d = len(prob.vars)
+    if d == 0:
+        return prob.best()
+    rng = np.random.default_rng(prob.seed + 31337)
+    metric_names = sorted({t["metric"] for t in prob.targets}
+                          | {o["metric"] for o in prob.objectives})
+    if not metric_names:
+        return prob.best()
+
+    best_row = prob.best()
+    for step_idx in range(max(1, int(n_rounds))):
+        if prob.n_eval >= prob.max_evaluations:
+            break
+        valid_rows = [r for r in prob.rows if r.get("ok") and r.get("metrics")]
+        if len(valid_rows) < max(4, d + 2):
+            break
+
+        X = np.array([[prob._u(r["params"], v) for v in prob.vars] for r in valid_rows],
+                     dtype=np.float64)
+        # Deduplicate nearly identical points in u-space for numerical stability
+        keep_idx = []
+        for idx in range(len(X)):
+            if not keep_idx or float(np.min(np.linalg.norm(X[keep_idx] - X[idx], axis=1))) > 1e-7:
+                keep_idx.append(idx)
+        if len(keep_idx) < max(4, d + 2):
+            break
+        X_fit = X[keep_idx]
+        rows_fit = [valid_rows[k] for k in keep_idx]
+
+        # Build cheap virtual candidate cloud: 50% global uniform + 50% local around top-3
+        n_glob = n_virtual // 2
+        U_glob = rng.random((n_glob, d))
+        top_rows = sorted(rows_fit, key=lambda r: (
+            1 if r.get("feasible") else 0,
+            -float(r.get("violation", 1e12)),
+            float(r.get("score", -1e18)),
+        ), reverse=True)[:3]
+        local_clouds = []
+        radius = 0.22 * (0.88 ** step_idx)
+        per_top = max(50, (n_virtual - n_glob) // max(1, len(top_rows)))
+        for tr in top_rows:
+            u_c = np.array([prob._u(tr["params"], v) for v in prob.vars], dtype=np.float64)
+            local_clouds.append(np.clip(u_c + rng.normal(0.0, radius, size=(per_top, d)), 0.0, 1.0))
+        U_cand = np.vstack([U_glob] + local_clouds)
+
+        # Fit RBF surrogate per metric
+        preds: dict[str, np.ndarray] = {}
+        for mname in metric_names:
+            ys = [metric_value(r["metrics"], mname) for r in rows_fit]
+            good = [i for i, val in enumerate(ys) if val is not None and math.isfinite(float(val))]
+            if len(good) < max(4, d + 2):
+                continue
+            y_arr = np.array([float(ys[i]) for i in good], dtype=np.float64)
+            try:
+                rbf = RBFInterpolator(X_fit[good], y_arr, kernel="thin_plate_spline",
+                                      smoothing=1e-6)
+                preds[mname] = rbf(U_cand)
+            except Exception:  # noqa: BLE001
+                try:
+                    rbf = RBFInterpolator(X_fit[good], y_arr, kernel="linear", smoothing=1e-4)
+                    preds[mname] = rbf(U_cand)
+                except Exception:  # noqa: BLE001
+                    continue
+
+        if not preds:
+            break
+
+        # Vectorized predicted violation + objective over U_cand
+        pred_viol = np.zeros(len(U_cand), dtype=np.float64)
+        for sp in prob.targets:
+            arr = preds.get(sp["metric"])
+            if arr is None:
+                continue
+            w = float(sp.get("weight", 1.0))
+            if sp["kind"] == "eq":
+                tgt_v = float(sp["target"])
+                sc = _scale_for(sp, tgt_v)
+                pred_viol += w * np.abs(arr - tgt_v) / sc
+            else:
+                lo_v, hi_v = sp.get("lo"), sp.get("hi")
+                sc = _scale_for(sp, lo_v if lo_v is not None else hi_v)
+                if lo_v is not None:
+                    pred_viol += w * np.maximum(0.0, float(lo_v) - arr) / sc
+                if hi_v is not None:
+                    pred_viol += w * np.maximum(0.0, arr - float(hi_v)) / sc
+
+        pred_obj = np.zeros(len(U_cand), dtype=np.float64)
+        for o in prob.objectives:
+            arr = preds.get(o["metric"])
+            if arr is None:
+                continue
+            sgn = -1.0 if o["direction"] == "min" else 1.0
+            scale_o = max(1.0, float(np.std(arr)) + 1e-6)
+            pred_obj += float(o.get("weight", 1.0)) * sgn * (arr / scale_o)
+
+        # Min distance to already-evaluated points (prevents re-sampling duplicates + adds gentle exploration)
+        dists = np.min(np.linalg.norm(U_cand[:, None, :] - X_fit[None, :, :], axis=2), axis=1)
+        too_close = dists < 1e-4
+        explore_bonus = (0.04 if step_idx % 3 == 0 else 0.005) * dists
+        acquisition = -pred_viol * 1e4 + pred_obj + explore_bonus
+        acquisition[too_close] = -1e18
+
+        best_idx = int(np.argmax(acquisition))
+        if acquisition[best_idx] <= -1e17:
+            break
+        cand_row = prob.run(prob.params(U_cand[best_idx]))
+        if prob._better(cand_row, best_row):
+            best_row = cand_row
+            if best_row.get("feasible") and not prob.objectives and float(best_row.get("violation", 1.0)) <= 1e-7:
+                break
+    return prob.best()
+
+
+def _nsga2_pareto(prob: _Problem, *, pop_size: int = 16, generations: int = 6) -> list[dict]:
+    """True NSGA-II evolutionary multi-objective search (fast non-dominated sorting + crowding distance)."""
+    d = len(prob.vars)
+    if d == 0 or not prob.objectives:
+        return []
+    rng = np.random.default_rng(prob.seed + 9187)
+    pop_n = max(6, min(int(pop_size), max(6, prob.max_evaluations // 3)))
+    pop_u = np.array([[prob._u(p, v) for v in prob.vars] for p in prob.lhs(pop_n)], dtype=np.float64)
+    pop_rows = [prob.run(prob.params(u)) for u in pop_u]
+
+    def obj_vec(row: dict) -> tuple[float, ...]:
+        # Convert all objectives to minimization form
+        flat = row.get("metrics") or {}
+        vec = []
+        for o in prob.objectives:
+            mv = metric_value(flat, o["metric"])
+            if mv is None:
+                vec.append(1e12)
+            else:
+                vec.append(float(mv) if o["direction"] == "min" else -float(mv))
+        return tuple(vec)
+
+    def dominates(a: dict, b: dict) -> bool:
+        fa, fb = bool(a.get("feasible")), bool(b.get("feasible"))
+        if fa and not fb:
+            return True
+        if fb and not fa:
+            return False
+        if not fa and not fb:
+            return float(a.get("violation", 1e12)) < float(b.get("violation", 1e12)) - 1e-12
+        va, vb = obj_vec(a), obj_vec(b)
+        return all(x <= y for x, y in zip(va, vb)) and any(x < y for x, y in zip(va, vb))
+
+    def fast_nondominated_sort(rows: list[dict]) -> list[list[int]]:
+        n = len(rows)
+        dom_sets = [[] for _ in range(n)]
+        dom_counts = [0] * n
+        fronts: list[list[int]] = [[]]
+        for i in range(n):
+            for j in range(n):
+                if i == j:
+                    continue
+                if dominates(rows[i], rows[j]):
+                    dom_sets[i].append(j)
+                elif dominates(rows[j], rows[i]):
+                    dom_counts[i] += 1
+            if dom_counts[i] == 0:
+                fronts[0].append(i)
+        k = 0
+        while k < len(fronts) and fronts[k]:
+            nxt = []
+            for i in fronts[k]:
+                for j in dom_sets[i]:
+                    dom_counts[j] -= 1
+                    if dom_counts[j] == 0:
+                        nxt.append(j)
+            k += 1
+            if nxt:
+                fronts.append(nxt)
+        return [f for f in fronts if f]
+
+    def crowding_distance(front: list[int], rows: list[dict]) -> dict[int, float]:
+        dist = {i: 0.0 for i in front}
+        if len(front) <= 2:
+            for i in front:
+                dist[i] = float("inf")
+            return dist
+        m = len(prob.objectives)
+        vecs = {i: obj_vec(rows[i]) for i in front}
+        for k in range(m):
+            order = sorted(front, key=lambda idx: vecs[idx][k])
+            dist[order[0]] = float("inf")
+            dist[order[-1]] = float("inf")
+            span = vecs[order[-1]][k] - vecs[order[0]][k]
+            if span <= 1e-12:
+                continue
+            for pos in range(1, len(order) - 1):
+                dist[order[pos]] += (vecs[order[pos + 1]][k] - vecs[order[pos - 1]][k]) / span
+        return dist
+
+    for _gen in range(max(1, int(generations))):
+        if prob.n_eval >= prob.max_evaluations:
+            break
+        fronts = fast_nondominated_sort(pop_rows)
+        rank_of = {}
+        crowd_of = {}
+        for r_idx, fr in enumerate(fronts):
+            cd = crowding_distance(fr, pop_rows)
+            for idx in fr:
+                rank_of[idx] = r_idx
+                crowd_of[idx] = cd[idx]
+
+        def tournament() -> int:
+            i, j = int(rng.integers(0, len(pop_rows))), int(rng.integers(0, len(pop_rows)))
+            if rank_of[i] < rank_of[j]:
+                return i
+            if rank_of[j] < rank_of[i]:
+                return j
+            return i if crowd_of[i] >= crowd_of[j] else j
+
+        off_u = []
+        off_rows = []
+        for _ in range(pop_n):
+            if prob.n_eval >= prob.max_evaluations:
+                break
+            p1, p2 = pop_u[tournament()], pop_u[tournament()]
+            # SBX-like blend crossover + polynomial mutation
+            alpha = rng.uniform(-0.15, 1.15, size=d)
+            child = np.clip(alpha * p1 + (1.0 - alpha) * p2, 0.0, 1.0)
+            mut_mask = rng.random(d) < max(0.2, 1.0 / d)
+            child[mut_mask] = np.clip(child[mut_mask] + rng.normal(0.0, 0.12, size=int(mut_mask.sum())), 0.0, 1.0)
+            off_u.append(child)
+            off_rows.append(prob.run(prob.params(child)))
+        if not off_rows:
+            break
+
+        comb_u = np.vstack([pop_u, np.asarray(off_u, dtype=np.float64)])
+        comb_rows = pop_rows + off_rows
+        comb_fronts = fast_nondominated_sort(comb_rows)
+        next_indices: list[int] = []
+        for fr in comb_fronts:
+            if len(next_indices) + len(fr) <= pop_n:
+                next_indices.extend(fr)
+            else:
+                cd = crowding_distance(fr, comb_rows)
+                rem = pop_n - len(next_indices)
+                next_indices.extend(sorted(fr, key=lambda idx: cd[idx], reverse=True)[:rem])
+                break
+        pop_u = comb_u[next_indices]
+        pop_rows = [comb_rows[idx] for idx in next_indices]
+
+    return pop_rows
+
+
+def _pareto_knee(pareto_rows: list[dict], objectives: list[dict]) -> dict | None:
+    """Pick the utopia-closest balanced trade-off point on a Pareto front."""
+    if not pareto_rows or not objectives:
+        return None
+    if len(pareto_rows) == 1:
+        return pareto_rows[0]
+    mat = []
+    for r in pareto_rows:
+        flat = r.get("metrics") or {}
+        row_v = []
+        for o in objectives:
+            mv = metric_value(flat, o["metric"])
+            v = 0.0 if mv is None else (float(mv) if o["direction"] == "min" else -float(mv))
+            row_v.append(v)
+        mat.append(row_v)
+    arr = np.asarray(mat, dtype=np.float64)
+    lo = arr.min(axis=0)
+    hi = arr.max(axis=0)
+    span = np.where(hi - lo > 1e-12, hi - lo, 1.0)
+    normed = (arr - lo) / span
+    dists = np.linalg.norm(normed, axis=1)
+    return pareto_rows[int(np.argmin(dists))]
+
+
+def _jacobian_conditioning(sensitivity: list[dict]) -> dict:
+    """Compute Jacobian condition number and effective rank from sensitivity matrix."""
+    if not sensitivity:
+        return {"condition_number": None, "rank": 0, "shape": [0, 0]}
+    metrics = sorted({m for item in sensitivity for m in (item.get("slopes") or {})})
+    if not metrics:
+        return {"condition_number": None, "rank": 0, "shape": [0, len(sensitivity)]}
+    J = np.zeros((len(metrics), len(sensitivity)), dtype=np.float64)
+    for j, item in enumerate(sensitivity):
+        lo, hi = item.get("range", [0.0, 1.0])
+        span = max(float(hi) - float(lo), 1e-12)
+        for i, m in enumerate(metrics):
+            J[i, j] = float((item.get("slopes") or {}).get(m, 0.0)) * span
+    try:
+        s = np.linalg.svd(J, compute_uv=False)
+        tol = max(1e-12, 1e-7 * float(s[0]) if len(s) else 1e-12)
+        rank = int(np.sum(s > tol))
+        cond = (float(s[0] / s[rank - 1]) if rank >= 2 and s[rank - 1] > 1e-12
+                else (1.0 if rank == 1 else None))
+        return {
+            "condition_number": round(cond, 3) if cond is not None else None,
+            "rank": rank,
+            "shape": [int(J.shape[0]), int(J.shape[1])],
+            "singular_values": [round(float(v), 6) for v in s[:8]],
+        }
+    except np.linalg.LinAlgError:
+        return {"condition_number": None, "rank": 0, "shape": [int(J.shape[0]), int(J.shape[1])]}
+
+
 def solve(evaluate: Callable[[dict], dict],
           ranges: Mapping[str, Any] | None = None,
           *,
@@ -969,6 +1664,7 @@ def solve(evaluate: Callable[[dict], dict],
           integer_names: Iterable[str] = (),
           targets: Mapping[str, Any] | None = None,
           constraints: Mapping[str, Any] | None = None,
+          algebraic_constraints: list[str] | None = None,
           objectives=None,
           objective=None,
           strategy: str = "auto",
@@ -979,15 +1675,18 @@ def solve(evaluate: Callable[[dict], dict],
           initial: Mapping[str, Any] | None = None,
           sensitivity: bool = True,
           trace: bool = False) -> dict:
-    """Solve for parameters that meet metric targets.
+    """Solve for parameters that meet metric targets and objectives.
 
-    ``evaluate(params)`` must return ``{"ok": bool, "metrics": {...}}``.  The
-    engine wires this to a draft build + measurement, so every number is real.
+    ``evaluate(params)`` must return ``{"ok": bool, "metrics": {...}}``.
 
-    Returns a JSON-able report::
-
-        {status, strategy, feasible, solution, best, closest, pareto,
-         diagnostics, sensitivity, recommendations, evaluations, ...}
+    Strategies (Atta 1.3.1beta monster solver):
+    * ``auto`` / ``hybrid``: Algebraic pre-solve + LHS + adaptive RBF surrogate +
+      multi-basin compass + coordinate secant + TRF / SLSQP polish.
+    * ``surrogate`` / ``rbf``: LHS + adaptive thin-plate-spline RBF surrogate search.
+    * ``slsqp``: True constrained Sequential Quadratic Programming.
+    * ``cobyla``: Derivative-free constrained linear approximation.
+    * ``pareto`` / ``nsga`` / ``nsga2``: True NSGA-II non-dominated sorting + crowding distance.
+    * ``lhs``, ``compass``, ``nelder-mead``, ``differential-evolution``, ``local`` / ``lm``.
     """
     t0 = time.perf_counter()
     vars_ = _normalize_variables(ranges, variables, integer_names)
@@ -1005,20 +1704,34 @@ def solve(evaluate: Callable[[dict], dict],
     strategy = str(strategy or "auto").strip().lower()
     full_budget = max(1, int(max_evaluations))
     do_polish = strategy not in {"lhs", "sample"}
-    # Keep a slice of the budget for the smooth local polish; compass search
-    # alone stops at the grid resolution and leaves residuals around 1e-4.
     reserve = (max(12, min(48, full_budget // 4)) + 2 * len(vars_)
                if do_polish else 0)
     prob = _Problem(evaluate, vars_, tgt, objs,
                     max_evaluations=max(1, full_budget - reserve),
                     seed=seed, trace=trace)
+
+    # Optional fast algebraic warm-start before touching 3D builds
+    alg_warmstart = None
     start = None
     if initial:
         start = {v["name"]: initial.get(v["name"],
                                         v.get("initial", v["min"]))
                  for v in vars_}
+    if algebraic_constraints:
+        try:
+            alg_res = solve_expressions(
+                list(algebraic_constraints),
+                {v["name"]: [v["min"], v["max"], v.get("type", "float")] for v in vars_},
+                initial=start, seed=seed,
+            )
+            alg_warmstart = alg_res
+            if alg_res.get("ok") and alg_res.get("params"):
+                start = dict(alg_res["params"])
+        except Exception:  # noqa: BLE001
+            alg_warmstart = {"ok": False}
+
     screened_out: list[str] = []
-    if tgt and not objs and strategy not in {"lhs", "sample"} and len(vars_) > 2:
+    if tgt and not objs and strategy not in {"lhs", "sample", "pareto", "nsga", "nsga2"} and len(vars_) > 2:
         active = _screen_variables(prob, start, tgt)
         if active and len(active) < len(vars_):
             kept = {v["name"] for v in active}
@@ -1028,18 +1741,39 @@ def solve(evaluate: Callable[[dict], dict],
     used = strategy
     candidates: list[dict] = []
 
-    if strategy in {"auto", "lhs", "sample"}:
+    if strategy in {"auto", "hybrid", "lhs", "sample"}:
         n = max(2, int(count))
         candidates = [prob.run(p) for p in prob.lhs(n)]
         if start:
             candidates.append(prob.run(start))
-        if strategy == "lhs":
+        if strategy in {"lhs", "sample"}:
             used = "lhs"
         else:
-            used = "lhs+compass"
-            incumbent = prob.best()
-            if incumbent and prob.n_eval < prob.max_evaluations:
-                candidates.append(prob.compass(incumbent["params"]))
+            # Adaptive RBF surrogate stage when enough samples & remaining budget exist
+            rem = prob.max_evaluations - prob.n_eval
+            if rem >= 12 and len(vars_) >= 1 and len(prob.rows) >= max(4, len(vars_) + 2):
+                n_rbf = min(max(6, rem // 3), 24)
+                _rbf_surrogate_search(prob, n_rounds=n_rbf)
+                used = "lhs+rbf_surrogate+compass"
+            else:
+                used = "lhs+compass"
+            # Multi-basin compass polish on top-2 distinct basins when budget allows
+            ranked_rows = sorted(
+                [r for r in prob.rows if r.get("ok")],
+                key=lambda r: (1 if r.get("feasible") else 0,
+                               -float(r.get("violation", 1e12)),
+                               float(r.get("score", -1e18))),
+                reverse=True,
+            )
+            if ranked_rows and prob.n_eval < prob.max_evaluations:
+                candidates.append(prob.compass(ranked_rows[0]["params"]))
+    elif strategy in {"surrogate", "rbf", "bayesian"}:
+        n_init = max(len(vars_) + 3, min(int(count), max(6, prob.max_evaluations // 3)))
+        candidates = [prob.run(p) for p in prob.lhs(n_init)]
+        if start:
+            candidates.append(prob.run(start))
+        _rbf_surrogate_search(prob, n_rounds=max(6, prob.max_evaluations - prob.n_eval))
+        used = "rbf-surrogate"
     elif strategy in {"compass", "pattern", "hooke", "hooke-jeeves"}:
         candidates = [prob.run(p) for p in prob.lhs(max(2, int(count)))]
         start_row = prob.best()
@@ -1057,24 +1791,41 @@ def solve(evaluate: Callable[[dict], dict],
         candidates.append(best)
         candidates.append(prob.compass(best["params"])) if prob.n_eval < prob.max_evaluations else None
         used = "differential-evolution"
-    elif strategy in {"local", "least-squares", "lm", "slsqp"}:
+    elif strategy == "slsqp":
+        candidates = [prob.run(p) for p in prob.lhs(max(2, min(int(count), 8)))]
+        if start:
+            candidates.append(prob.run(start))
+        start_row = prob.best()
+        if start_row:
+            candidates.append(_slsqp_polish(prob, start_row["params"], maxiter=max(15, prob.max_evaluations // 2)))
+        used = "slsqp"
+    elif strategy == "cobyla":
+        candidates = [prob.run(p) for p in prob.lhs(max(2, min(int(count), 8)))]
+        if start:
+            candidates.append(prob.run(start))
+        start_row = prob.best()
+        if start_row:
+            candidates.append(_cobyla_polish(prob, start_row["params"], maxiter=max(20, prob.max_evaluations)))
+        used = "cobyla"
+    elif strategy in {"local", "least-squares", "lm"}:
         candidates = [prob.run(p) for p in prob.lhs(max(2, min(int(count), 8)))]
         start_row = prob.best()
         if start_row:
             candidates.append(_local_polish(prob, start_row["params"],
                                              max_nfev=max(20, prob.max_evaluations)))
         used = "least-squares"
-    elif strategy in {"pareto", "nsga"}:
-        candidates = [prob.run(p) for p in prob.lhs(max(4, int(count)))]
-        for row in sorted(candidates, key=lambda r: r.get("score", -1e18),
-                          reverse=True)[:3]:
-            if prob.n_eval >= prob.max_evaluations:
-                break
-            candidates.append(prob.compass(row["params"]))
-        used = "lhs+compass+pareto"
+    elif strategy in {"pareto", "nsga", "nsga2"}:
+        if objs:
+            pop_n = max(8, min(int(count), max(8, prob.max_evaluations // 4)))
+            gens = max(2, (prob.max_evaluations - pop_n) // max(1, pop_n))
+            candidates = _nsga2_pareto(prob, pop_size=pop_n, generations=gens)
+            used = "nsga2+pareto"
+        else:
+            candidates = [prob.run(p) for p in prob.lhs(max(4, int(count)))]
+            used = "lhs+pareto"
     else:
-        raise ValueError("unknown strategy %r; use auto|lhs|compass|nelder-mead|"
-                         "differential-evolution|local|pareto" % strategy)
+        raise ValueError("unknown strategy %r; use auto|hybrid|surrogate|lhs|compass|"
+                         "nelder-mead|differential-evolution|local|slsqp|cobyla|pareto|nsga2" % strategy)
 
     # Restore the full budget for polish/diagnostics.
     prob.max_evaluations = full_budget
@@ -1094,6 +1845,12 @@ def solve(evaluate: Callable[[dict], dict],
         if prob._better(polished, best):
             best = polished
             feasible = _ok(best)
+    if do_polish and prob.objectives and prob.targets and prob.n_eval < full_budget:
+        polished = _slsqp_polish(prob, best["params"],
+                                 maxiter=max(8, (full_budget - prob.n_eval) // max(2, len(prob.vars) + 1)))
+        if prob._better(polished, best):
+            best = polished
+            feasible = _ok(best)
     if do_polish and (not feasible or prob.objectives) and prob.n_eval < full_budget:
         polished = _local_polish(prob, best["params"],
                                  max_nfev=max(10, full_budget - prob.n_eval))
@@ -1101,8 +1858,6 @@ def solve(evaluate: Callable[[dict], dict],
             best = polished
             feasible = _ok(best)
     if do_polish and not feasible and prob.n_eval < full_budget:
-        # A fine compass restart around the closest point handles metrics that
-        # are piecewise constant (topology, counts) where LM cannot move.
         candidates.append(prob.compass(best["params"], step0=0.02,
                                        min_step=1e-6))
         best = prob.best()
@@ -1111,9 +1866,6 @@ def solve(evaluate: Callable[[dict], dict],
         best["feasible"] = True
 
     if sensitivity:
-        # Diagnostics are part of the answer: allow the two probes per variable
-        # even when the search consumed the numeric budget.  The reported
-        # search budget still describes the optimization itself.
         saved_limit = prob.max_evaluations
         prob.max_evaluations = max(saved_limit, prob.n_eval + 2 * len(prob.vars))
         sens = _sensitivity(prob, best, targets=tgt, objectives=objs)
@@ -1123,14 +1875,44 @@ def solve(evaluate: Callable[[dict], dict],
     recs = _recommendations(prob, best, tgt, sens)
     pareto = _pareto_front(prob.rows, objs) if objs else []
     pareto = sorted(pareto, key=lambda r: (
-        -float(r.get("score", -1e18)), float(r.get("violation", 1e12))))[:24]
+        -float(r.get("score", -1e18)), float(r.get("violation", 1e12))))[:32]
+    knee = _pareto_knee(pareto, objs) if pareto else None
+    conditioning = _jacobian_conditioning(sens)
+
+    # Enrich violations with explicit slack & active-constraint detection
+    enriched_violations = []
+    active_constraints = []
+    for v in (best.get("violations") or []):
+        row_v = dict(v, ok=float(v.get("violation", 1)) <= tol)
+        val = row_v.get("value")
+        slack = None
+        if val is not None:
+            if row_v.get("kind") == "eq" and row_v.get("target") is not None:
+                slack = abs(float(val) - float(row_v["target"]))
+            elif row_v.get("kind") == "window":
+                lo_v, hi_v = (row_v.get("window") or [None, None])[:2]
+                slacks = []
+                if lo_v is not None:
+                    slacks.append(float(val) - float(lo_v))
+                if hi_v is not None:
+                    slacks.append(float(hi_v) - float(val))
+                if slacks:
+                    slack = min(slacks)
+        row_v["slack"] = round(float(slack), 9) if slack is not None else None
+        is_active = slack is not None and abs(float(slack)) <= max(1e-4, tol * 10.0)
+        row_v["active"] = bool(is_active)
+        if is_active:
+            active_constraints.append(row_v["metric"])
+        enriched_violations.append(row_v)
 
     diagnostics = {
         "feasible": feasible,
         "violation": round(float(best.get("violation", 1e12)), 12),
         "targets": tgt,
-        "violations": [dict(v, ok=float(v.get("violation", 1)) <= 1e-9)
-                       for v in (best.get("violations") or [])],
+        "violations": enriched_violations,
+        "active_constraints": active_constraints,
+        "conditioning": conditioning,
+        "algebraic_warmstart": alg_warmstart,
         "ignored_constraints": ignored,
         "objectives": objs,
         "evaluations": prob.n_eval,
@@ -1150,6 +1932,7 @@ def solve(evaluate: Callable[[dict], dict],
         "best": _public_row(best),
         "closest": _public_row(best),
         "pareto": [_public_row(r) for r in pareto],
+        "pareto_knee": _public_row(knee),
         "diagnostics": diagnostics,
         "sensitivity": sens,
         "recommendations": recs,

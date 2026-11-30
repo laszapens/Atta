@@ -11,9 +11,9 @@ from atta.agent import install
 
 def test_mcp_entry_uses_absolute_paths():
     entry = install.mcp_entry()
-    assert entry["command"].startswith("/")
-    assert entry["cwd"].startswith("/")
-    assert entry["env"]["ATTA_ROOT"].startswith("/")
+    assert Path(entry["command"]).is_absolute()
+    assert Path(entry["cwd"]).is_absolute()
+    assert Path(entry["env"]["ATTA_ROOT"]).is_absolute()
     assert entry["args"] == ["-m", "atta.agent.mcp"]
 
 
@@ -22,10 +22,10 @@ def test_zcode_plugin_dry_run_reports_real_paths():
     assert out["ok"] is True
     assert out["dry_run"] is True
     assert out["marketplace_exists"] is True
-    assert out["marketplace"].endswith("plugins/marketplace.json")
+    assert Path(out["marketplace"]).as_posix().endswith("plugins/marketplace.json")
     server = out["config"]["mcpServers"]["atta"]
-    assert server["command"].startswith("/")
-    assert server["cwd"].startswith("/")
+    assert Path(server["command"]).is_absolute()
+    assert Path(server["cwd"]).is_absolute()
     assert server["args"] == ["-m", "atta.agent.mcp"]
 
 
@@ -47,11 +47,11 @@ def test_antigravity_dry_run_does_not_write(tmp_path):
     assert not target.exists()
 
     assert out["plugin"]["name"] == "atta"
-    assert out["plugin"]["version"] == "1.2.3-beta.1"
+    assert out["plugin"]["version"] == "1.3.1-beta.0"
     server = out["config"]["mcpServers"]["atta"]
-    assert server["command"].startswith("/")
+    assert Path(server["command"]).is_absolute()
     assert server["args"] == ["-m", "atta.agent.mcp"]
-    assert server["env"]["ATTA_ROOT"].startswith("/")
+    assert Path(server["env"]["ATTA_ROOT"]).is_absolute()
     assert server["env"]["PYTHONPATH"] == server["env"]["ATTA_ROOT"]
     assert server["env"]["PYTHONUNBUFFERED"] == "1"
 
@@ -81,7 +81,7 @@ def test_antigravity_install_writes_layout_and_preserves_workspace(tmp_path):
 
     plugin_json = json.loads((target / "plugin.json").read_text(encoding="utf-8"))
     assert plugin_json["name"] == "atta"
-    assert plugin_json["version"] == "1.2.3-beta.1"
+    assert plugin_json["version"] == "1.3.1-beta.0"
     assert plugin_json["logo"] == "assets/logo.svg"
 
     mcp_cfg = json.loads((target / "mcp_config.json").read_text(encoding="utf-8"))

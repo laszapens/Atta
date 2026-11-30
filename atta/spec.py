@@ -47,6 +47,8 @@ MATE_TYPES = (
     "coincident", "concentric", "axis", "plane", "distance", "angle",
     "tangent", "gear", "insert", "parallel", "perpendicular", "lock",
     "point_on_plane",
+    "hinge", "slider", "ball_joint", "cylindrical", "slot", "screw",
+    "rack_pinion",
 )
 
 QUALITY = ("draft", "review", "deliver")
@@ -102,9 +104,10 @@ _ID_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
 _MAX_LIST_ROWS = {"clearance", "interference", "interfaces", "holes"}
 
 #: Keys that may sit either in a feature's ``args`` or at its top level.
-_TOP_LEVEL_FEATURE_KEYS = {"id", "op", "args", "inputs", "tags"}
+_TOP_LEVEL_FEATURE_KEYS = {"id", "op", "args", "inputs", "tags", "when", "repeat"}
 
 _SKETCH_OPS = frozenset({"extrude", "revolve"})
+_CONSTRAINT_SKETCH_OPS = frozenset({"extrude", "revolve", "sweep"})
 _TAGGABLE_OPS = frozenset({
     "extrude", "revolve", "box", "cylinder", "sphere", "cone", "torus",
 })
@@ -857,6 +860,9 @@ def _validate_feature_args(op: str, args: Mapping, base: str,
     allowed = set(required) | set(optional)
     if op in _SKETCH_OPS:
         allowed.add("segments")
+    if op in _CONSTRAINT_SKETCH_OPS:
+        allowed.add("sketch")
+        allowed.add("samples_per_arc")
     if op in _TAGGABLE_OPS:
         allowed.add("tags")
 
@@ -880,6 +886,12 @@ def _validate_feature_args(op: str, args: Mapping, base: str,
                 norm_segs = _validate_segments(args[key], "%s.args.segments" % base, errors)
                 if isinstance(args, dict):
                     args["segments"] = norm_segs
+        elif key == "sketch" and op in _CONSTRAINT_SKETCH_OPS and args[key] is not None:
+            sk = args[key]
+            if not isinstance(sk, Mapping) or not isinstance(sk.get("entities"), (list, tuple)) or not sk.get("entities"):
+                _err(errors, "bad_arg", "%s.args.sketch" % base,
+                     "sketch must be an object with a non-empty entities array",
+                     'Use {"entities": [...], "constraints": [...]}; test with atta_spec(op="sketch").')
         elif op in ("fillet", "chamfer") and key == "edges":
             _validate_edge_selector(args[key], "%s.args.edges" % base, errors)
 
@@ -932,12 +944,33 @@ def _validate_graph(model: dict, errors: list[dict]) -> None:
                  "invalid param name %r" % (name,),
                  "Use letters/digits/underscore, not starting with a digit.")
             continue
+        if isinstance(value, bool):
+            params[name] = value
+            continue
         if not _is_num(value) or not math.isfinite(float(value)):
             _err(errors, "bad_param", "$.model.params.%s" % name,
-                 "param must be a finite number", "Use a number in mm/degrees.")
+                 "param must be a finite number or bool",
+                 "Use a number in mm/degrees or a boolean flag.")
             continue
         params[name] = value
     model["params"] = params
+
+    raw_vars = model.get("vars")
+    if raw_vars is not None and not isinstance(raw_vars, (Mapping, list, tuple)):
+        _err(errors, "bad_vars", "$.model.vars",
+             "graph.vars must be an object or list of {name, expr}",
+             'Use {"r_in": "r_out - wall"}.')
+    elif raw_vars is not None:
+        model["vars"] = copy.deepcopy(raw_vars)
+
+    raw_macros = model.get("macros")
+    if raw_macros is not None:
+        if not isinstance(raw_macros, Mapping):
+            _err(errors, "bad_macros", "$.model.macros",
+                 "graph.macros must be an object mapping macro names to sub-graph specs",
+                 'Use {"boss_ear": {"params": {...}, "features": [...]}}.')
+        else:
+            model["macros"] = copy.deepcopy(dict(raw_macros))
 
     units = model.get("units", "mm")
     if units != "mm":
@@ -1008,9 +1041,15 @@ def _validate_graph(model: dict, errors: list[dict]) -> None:
             for key in required:
                 if key in {"id", "op"}:
                     continue
-                if op == "extrude" and key == "loop_xy" and isinstance(args_map.get("segments"), (list, tuple)):
+                if op == "extrude" and key == "loop_xy" and (
+                        isinstance(args_map.get("segments"), (list, tuple))
+                        or isinstance(args_map.get("sketch"), Mapping)):
                     continue
-                if op == "revolve" and key == "profile_rz" and isinstance(args_map.get("segments"), (list, tuple)):
+                if op == "revolve" and key == "profile_rz" and (
+                        isinstance(args_map.get("segments"), (list, tuple))
+                        or isinstance(args_map.get("sketch"), Mapping)):
+                    continue
+                if op == "sweep" and key == "section_xy" and isinstance(args_map.get("sketch"), Mapping):
                     continue
                 if key in _TOP_LEVEL_FEATURE_KEYS:
                     if key not in feat:
@@ -1056,7 +1095,9 @@ def _validate_graph(model: dict, errors: list[dict]) -> None:
                 _err(errors, "bad_arg", "%s.inputs[%d]" % (base, j),
                      "input reference must be a feature id string",
                      "Use an existing feature id.")
-            elif ref not in known:
+            elif ref not in known and not (
+                "[" in ref and ref.endswith("]") and ref[:ref.index("[")] in known
+            ):
                 _err(errors, "unknown_input", "%s.inputs[%d]" % (base, j),
                      "input refers to unknown feature %r" % (ref,),
                      "Known ids: %s." % (", ".join(sorted(known)) or "(none)"))
@@ -1230,13 +1271,13 @@ def _validate_ports(raw: Any, path: str, errors: list[dict]) -> list[dict]:
 
 
 def _validate_part_source(part: dict, base: str, errors: list[dict]) -> None:
-    sources = [k for k in ("recipe", "graph", "spec", "model_id")
+    sources = [k for k in ("recipe", "graph", "spec", "model_id", "subassembly")
                if part.get(k) is not None]
     if len(sources) != 1:
         _err(errors, "bad_part_source", base,
-             "part needs exactly one of recipe/graph/spec/model_id; got %s"
+             "part needs exactly one of recipe/graph/spec/model_id/subassembly; got %s"
              % (", ".join(sources) or "none"),
-             "Use recipe+params, an inline graph, an inline spec, or model_id.")
+             "Use an inline graph, subassembly, spec, model_id, or external recipe.")
         return
     src = sources[0]
     if src == "recipe":
@@ -1278,7 +1319,9 @@ def _validate_part_source(part: dict, base: str, errors: list[dict]) -> None:
                "units": graph.get("units", "mm"),
                "segments": graph.get("segments", 64),
                "output": graph.get("output"),
-               "params": part.get("params", graph.get("params", {}))}
+               "params": part.get("params", graph.get("params", {})),
+               "vars": copy.deepcopy(graph.get("vars")) if graph.get("vars") is not None else None,
+               "macros": copy.deepcopy(graph.get("macros")) if graph.get("macros") is not None else None}
         before = len(errors)
         _validate_graph(sub, errors)
         for err in errors[before:]:
@@ -1290,7 +1333,24 @@ def _validate_part_source(part: dict, base: str, errors: list[dict]) -> None:
             "segments": sub.get("segments"),
             "output": sub.get("output"),
             "params": sub.get("params") or {},
+            **({"vars": sub.get("vars")} if sub.get("vars") is not None else {}),
+            **({"macros": sub.get("macros")} if sub.get("macros") is not None else {}),
         }
+    elif src == "subassembly":
+        sub_asm = part.get("subassembly")
+        if not isinstance(sub_asm, Mapping):
+            _err(errors, "bad_subassembly", base + ".subassembly",
+                 "subassembly must be an assembly model object with parts",
+                 'Use {"parts": [...], "mates": [...]}.')
+            return
+        sub_doc = copy.deepcopy(dict(sub_asm))
+        if "model" not in sub_doc:
+            sub_doc = {"schema": SCHEMA, "model": {**sub_doc, "kind": KIND_ASSEMBLY}}
+        res = validate_spec(sub_doc)
+        if not res["ok"]:
+            errors.extend(_prefix_errors(res["errors"], base + ".subassembly"))
+        else:
+            part["subassembly"] = res["spec"]["model"]
         if "params" in part:
             part["params"] = sub.get("params") or {}
     elif src == "spec":
@@ -2044,6 +2104,8 @@ def compile_spec(spec: Any) -> dict:
             # in public units, so they are passed through unchanged.
             "params_display": dict(model.get("params") or {}),
             "params_m": dict(model.get("params") or {}),
+            "vars": copy.deepcopy(model.get("vars")) if model.get("vars") is not None else None,
+            "macros": copy.deepcopy(model.get("macros")) if model.get("macros") is not None else None,
             "preset": None,
         })
     else:

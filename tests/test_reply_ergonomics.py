@@ -28,8 +28,44 @@ from atta.agent import tools
 #: figure is ~9.6 KB; 12 KB leaves room for a recipe or two of growth without
 #: letting the payload silently double.
 CATALOG_MAX_BYTES = 12000
-#: Total recipes in the shipped catalogue (used to prove paging is lossless).
-EXPECTED_RECIPES = 46
+#: Number of ephemeral external recipes registered for paging/lookup tests.
+SYNTH_RECIPES = 18
+
+
+def _register_ephemeral_recipes(count: int = SYNTH_RECIPES) -> list[str]:
+    from atta import features, recipes
+
+    ids: list[str] = []
+    for i in range(count):
+        rid = f"ext.page_demo_{i:02d}"
+        rec = recipes.Recipe(
+            id=rid,
+            name=f"Demo {i}",
+            description=f"Synthetic external recipe {i} for catalog paging tests.",
+            material="steel",
+            expected_genus=0,
+            params={
+                "height": recipes.ParamSpec("float", 50.0, min=10.0, max=200.0, unit="mm"),
+            },
+            presets={"safe": {}, "nominal": {}, "hero": {}},
+            constraints=[],
+            build=lambda v, q: (features.evaluate([{"id": "b", "op": "box", "args": {"size": [20, 20, v["height"] * 1000.0]}}]), {"material": "steel"}),
+        )
+        recipes.register(rec)
+        ids.append(rid)
+    return ids
+
+
+@pytest.fixture()
+def external_recipes():
+    from atta import recipes
+
+    ids = _register_ephemeral_recipes(SYNTH_RECIPES)
+    try:
+        yield ids
+    finally:
+        for rid in ids:
+            recipes.unregister(rid)
 
 
 def _size(value) -> int:
@@ -88,26 +124,24 @@ def test_catalog_default_payload_stays_small(home):
 
 def test_catalog_default_is_explicitly_truncated(home):
     data = tools.call_tool("atta_catalog", {})["data"]
+    assert data["kernel_mode"] == "blank_slate"
     assert data["truncated"] is True
-    assert data["total_recipes"] == EXPECTED_RECIPES
-    assert data["returned_recipes"] == len(data["recipes"])
-    assert data["returned_recipes"] < data["total_recipes"]
-    # Nothing may be dropped silently: the reply says what is missing and how
-    # to get it back.
+    assert data["total_recipes"] == 0
+    assert data["returned_recipes"] == 0
     assert data["omitted"]
     assert data["hint"]
-    assert data["next_offset"] == data["returned_recipes"]
+    assert "next_offset" not in data
 
 
-def test_catalog_paging_reaches_every_recipe(home):
+def test_catalog_paging_reaches_every_recipe(home, external_recipes):
     seen: list[str] = []
     offset = 0
-    for _ in range(EXPECTED_RECIPES + 5):  # hard stop if the loop never ends
+    for _ in range(SYNTH_RECIPES + 5):  # hard stop if the loop never ends
         args = {} if offset == 0 else {"offset": offset}
         out = tools.call_tool("atta_catalog", args)
         assert out["ok"] is True, out
         data = out["data"]
-        assert data["total_recipes"] == EXPECTED_RECIPES
+        assert data["total_recipes"] == SYNTH_RECIPES
         page = [r["id"] for r in data["recipes"]]
         assert page, "page at offset %d is empty" % offset
         seen.extend(page)
@@ -122,29 +156,29 @@ def test_catalog_paging_reaches_every_recipe(home):
         pytest.fail("paging did not terminate")
 
     assert len(seen) == len(set(seen)), "a recipe was returned twice"
-    assert len(seen) == EXPECTED_RECIPES, (
-        "paging reached %d of %d recipes" % (len(seen), EXPECTED_RECIPES)
+    assert len(seen) == SYNTH_RECIPES, (
+        "paging reached %d of %d recipes" % (len(seen), SYNTH_RECIPES)
     )
 
 
-def test_catalog_recipe_lookup_returns_full_schema(home):
-    out = tools.call_tool("atta_catalog", {"recipe": "product.mug"})
+def test_catalog_recipe_lookup_returns_full_schema(home, external_recipes):
+    rid = external_recipes[0]
+    out = tools.call_tool("atta_catalog", {"recipe": rid})
     assert out["ok"] is True, out
-    recipes = out["data"]["recipes"]
-    assert len(recipes) == 1
-    mug = recipes[0]
-    assert mug["id"] == "product.mug"
-    # The index omits params; this path is the one that must contain them.
-    assert isinstance(mug["params"], dict) and mug["params"]
-    assert "height" in mug["params"]
+    recs = out["data"]["recipes"]
+    assert len(recs) == 1
+    item = recs[0]
+    assert item["id"] == rid
+    assert isinstance(item["params"], dict) and item["params"]
+    assert "height" in item["params"]
 
 
-def test_catalog_recipe_lookup_accepts_a_list(home):
-    out = tools.call_tool("atta_catalog",
-                          {"recipe": ["product.mug", "product.bowl"]})
+def test_catalog_recipe_lookup_accepts_a_list(home, external_recipes):
+    wanted = external_recipes[:2]
+    out = tools.call_tool("atta_catalog", {"recipe": wanted})
     assert out["ok"] is True, out
     ids = [r["id"] for r in out["data"]["recipes"]]
-    assert ids == ["product.mug", "product.bowl"]
+    assert ids == wanted
 
 
 def test_catalog_unknown_recipe_is_reported_not_raised(home):
@@ -174,11 +208,11 @@ def test_catalog_unknown_feature_is_actionable(home):
     assert "revolve" in out["error"]["fix"]
 
 
-def test_catalog_lookups_do_not_disturb_the_default_index(home):
+def test_catalog_lookups_do_not_disturb_the_default_index(home, external_recipes):
     """A targeted call must not mutate what the next default call returns."""
     first = tools.call_tool("atta_catalog", {})["data"]
     assert first["returned_recipes"] < first["total_recipes"]
-    tools.call_tool("atta_catalog", {"recipe": "product.mug"})
+    tools.call_tool("atta_catalog", {"recipe": external_recipes[0]})
     tools.call_tool("atta_catalog", {"feature": "revolve"})
     again = tools.call_tool("atta_catalog", {})["data"]
     assert again["returned_recipes"] == first["returned_recipes"]

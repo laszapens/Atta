@@ -1,0 +1,237 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "389267bb1ec2e78e",
+  "seed_uri": "AS1:G0.C12.K1o.L3.S156x156x58.W6.T6.0.P8@389267bb1ec2e78e~eNqNVc2O0zAQfhUr4tCWbjb9pVScOCAOnBASh6qq3GSaWuvEke20u6z6HAiOnHgLngbtazDj2OmG_QGpUm3P5Psmnvm-3EapKo3VXJTWRMtVtOUGNpq9YVoU-D9gSbyYRcPoyKXEUx-m4wkdu73FwB5EvrchsB5GmSoQNFo6groAjdk5lLXZ6FoCcWHSlSgzTKm4thgueQG00yqrUxtv1VHiKQZ5gfm3vjZaZbDjtbTRcjInphSfeqeUdeUxzTNRG3yy4NfRcj7DBRUyToaRvamIYScVJ8K6FIgRFUV0Cq_SQT-DS6U0s3uRXpVgWuzRyGNP4tnz4DtZW9jwourgJ3EyDRQf1BZYgW8uuRWqZJgrha0zCGSYvPB0uBw9xafp8ZbSdPhG48D2Ee-ISyaJ1Cd6mvHUk0xbBpyNM36qatwiftPxDv5sEfDfYu_8TATg16ERk_Hzd-Umr4P7ahZwP6mKJvOvHo-ot03R_-iDPQpjNxnk3Xtp634PUqR4MS6P8TKX7f1PQ_0XT5MQ8KkRS4dgGrdv8JmE9GCSQmfHzw_SyckBsAHLspYSdxoMkHJvKaRVSpj4aFZsKt30zaR7KDgecmt5rCEVFcQWcLy4hcvDiFIqSKleHD9whe-A21o7ld5GXOdujBB-JyQq8AvtXsB1hV2KVqtkyJL1mr1kq5W3h5es19jHhTeM_qBnB4Mkns_6Qz8WA7tmOxIVEyWTojQVT6GHWCP8Jf0GD--mN47x8D-A8Yzuve-TLSV7V_LZtv84KTIm90gDnV2vqZkG8gKcO04XuBVkWGYPUm62KrvB21MVyQ4OSh4AHzhf2FnCdF_Ox1xbgxUgWqOmB2HzYFbb-Pn0FKpRNfVZlFXdePi96ta-PBI6gp4tN9e82j_qrmSpwQvnHedq7Cr4CplJ8AASvpctafVe5SStRg6ogVMzzKaVY3c2aQwvDxMXqIuC6xtnvUiXkWLKCwLCtasZrBYpo28EOwq7Z2mtDxRrhhSlmzmT8CZHQrM8bz5xzXfFvUfmzrcSjigrXB9QP0DR399-3n3_hYu7H1_pFol_42URLXdcGjj9AXJ5UB0",
+  "template": {
+    "constraints": [
+      "base_r < rim_r * 0.85",
+      "wall < base_r * 0.35",
+      "base_t < height * 0.35"
+    ],
+    "domain": "consumer",
+    "genus_rules": [],
+    "kind": "part",
+    "name": "product.bowl",
+    "params": {
+      "base_r": {
+        "default": 36,
+        "doc": "Foot base radius",
+        "max": 65,
+        "min": 20,
+        "type": "float",
+        "unit": "mm"
+      },
+      "base_t": {
+        "default": 6,
+        "doc": "Floor thickness",
+        "max": 11,
+        "min": 3.5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "flute_amp": {
+        "default": 0.04,
+        "doc": "Lobe modulation amplitude",
+        "max": 0.08,
+        "min": 0.01,
+        "type": "float",
+        "unit": "ratio"
+      },
+      "flutes": {
+        "default": 12,
+        "doc": "Radial lobe flutes",
+        "max": 24,
+        "min": 4,
+        "type": "int",
+        "unit": "count"
+      },
+      "height": {
+        "default": 58,
+        "doc": "Bowl height",
+        "max": 95,
+        "min": 32,
+        "type": "float",
+        "unit": "mm"
+      },
+      "rim_r": {
+        "default": 75,
+        "doc": "Top rim radius",
+        "max": 120,
+        "min": 45,
+        "type": "float",
+        "unit": "mm"
+      },
+      "twist_deg": {
+        "default": 18,
+        "doc": "Helical twist angle",
+        "max": 45,
+        "min": -45,
+        "type": "float",
+        "unit": "deg"
+      },
+      "wall": {
+        "default": 4.5,
+        "doc": "Wall thickness",
+        "max": 8,
+        "min": 2.5,
+        "type": "float",
+        "unit": "mm"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "fdm_print",
+    "schema": "atta.recipe.template/v1",
+    "spec": {
+      "model": {
+        "features": [
+          {
+            "args": {
+              "profile_rz": {
+                "$expr": "[[0, 0]] + [[base_r + (rim_r - base_r)*(t**0.65), height*t] for t in linspace(0, 1, 10)] + [[max(2.0, base_r + (rim_r - base_r)*(t**0.65) - wall), base_t + (height - base_t)*t] for t in linspace(1, 0, 10)] + [[0, base_t]]"
+              },
+              "segments": 48
+            },
+            "id": "shell_body",
+            "op": "revolve"
+          },
+          {
+            "args": {
+              "amplitude": {
+                "$param": "flute_amp"
+              },
+              "count": {
+                "$param": "flutes"
+              },
+              "twist_deg": {
+                "$param": "twist_deg"
+              }
+            },
+            "id": "out",
+            "inputs": [
+              "shell_body"
+            ],
+            "op": "lobes"
+          }
+        ],
+        "kind": "graph",
+        "params": {
+          "base_r": 36,
+          "base_t": 6,
+          "flute_amp": 0.04,
+          "flutes": 12,
+          "height": 58,
+          "rim_r": 75,
+          "twist_deg": 18,
+          "wall": 4.5
+        },
+        "units": "mm"
+      },
+      "schema": "atta.spec/v3"
+    },
+    "summary": "Fluted thin-walled parametric bowl with curved profile and radial lobes",
+    "tags": [
+      "bowl",
+      "fluted",
+      "tableware",
+      "vessel",
+      "器皿",
+      "碗"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "G0.C12.K1o.L3.S156x156x58.W6.T6.0.P8",
+    "vector": [
+      0.8424,
+      0.8424,
+      0.6796,
+      1.0,
+      0.3725,
+      0.1084,
+      0.2347,
+      0.2225,
+      0.0,
+      0.7103,
+      0.35,
+      0.6011
+    ],
+    "metrics": {
+      "genus": 0,
+      "symmetry": "C12",
+      "cavity": "open_cavity",
+      "cavity_code": "1o",
+      "max_layers": 3,
+      "hollow_ratio": 0.819,
+      "size_mm": [
+        155.71,
+        155.71,
+        58.0
+      ],
+      "wall_min_mm": 6.0,
+      "tortuosity": 6.011,
+      "volume_mm3": 152463.329,
+      "area_mm2": 58810.993,
+      "components": 1,
+      "n_tris": 1920,
+      "n_params": 8,
+      "bbox_fill": 0.1084,
+      "sphericity": 0.2347,
+      "convexity": 0.2225
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:24:55",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "base_r",
+      "base_t",
+      "flute_amp",
+      "flutes",
+      "height",
+      "rim_r",
+      "twist_deg",
+      "wall"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "base_r",
+          "base_t",
+          "flute_amp",
+          "flutes",
+          "height",
+          "rim_r",
+          "twist_deg",
+          "wall"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "G0.C12.K1o.L3.S156x156x58.W6.T6.0.P8",
+        "wall_min_mm": 6.0
+      }
+    ],
+    "ms": 168.8
+  },
+  "signature": null
+}

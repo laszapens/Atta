@@ -90,17 +90,55 @@ def test_finite_rigid_placement_and_oriented_ports_remain_valid():
     assert raw == original
 
 
-def recipe_spec(chamfer=1):
-    return {"model": {"kind": "recipe", "id": "primitive.chamfer_box", "params": {
+@pytest.fixture()
+def _ephemeral_recipe():
+    from atta import recipes
+
+    rec = recipes.Recipe(
+        id="ext.spec_accept_box",
+        name="Spec Accept Box",
+        description="Ephemeral recipe for spec acceptance tests.",
+        material="steel",
+        expected_genus=0,
+        params={
+            "length": recipes.ParamSpec("float", 20.0, min=4.0, max=200.0, unit="mm"),
+            "width": recipes.ParamSpec("float", 12.0, min=4.0, max=200.0, unit="mm"),
+            "height": recipes.ParamSpec("float", 4.0, min=2.0, max=200.0, unit="mm"),
+            "chamfer_w": recipes.ParamSpec("float", 1.0, min=0.0, max=20.0, unit="mm"),
+            "chamfer_w_v": recipes.ParamSpec("float", 1.0, min=0.0, max=20.0, unit="mm"),
+        },
+        presets={"safe": {}, "nominal": {}, "hero": {}},
+        constraints=[{
+            "id": "chamfer_fits",
+            "expr": "chamfer_w + chamfer_w_v < min(length, width, height)",
+            "severity": "error",
+            "message": "chamfer exceeds box size",
+            "fix": "chamfer_fits: reduce chamfer_w",
+        }],
+        build=lambda v, q: (
+            features.evaluate([{"id": "b", "op": "box",
+                                "args": {"size": [v["length"] * 1000.0, v["width"] * 1000.0, v["height"] * 1000.0]}}]),
+            {"material": "steel"},
+        ),
+    )
+    recipes.register(rec)
+    try:
+        yield rec.id
+    finally:
+        recipes.unregister(rec.id)
+
+
+def recipe_spec(rid="ext.spec_accept_box", chamfer=1):
+    return {"model": {"kind": "recipe", "id": rid, "params": {
         "length": 20, "width": 12, "height": 4,
         "chamfer_w": chamfer, "chamfer_w_v": chamfer + 1 if chamfer == 3 else chamfer,
     }}}
 
 
-def test_blocked_inline_recipe_fails_compile_before_geometry(tmp_path, monkeypatch):
+def test_blocked_inline_recipe_fails_compile_before_geometry(tmp_path, monkeypatch, _ephemeral_recipe):
     monkeypatch.setenv("ATTA_HOME", str(tmp_path))
     raw = assembly()
-    raw["model"]["parts"].append({"id": "bad", "spec": recipe_spec(chamfer=3)})
+    raw["model"]["parts"].append({"id": "bad", "spec": recipe_spec(_ephemeral_recipe, chamfer=3)})
     assert spec.validate_spec(raw)["ok"]  # Parameter types/ranges are valid.
     compiled = spec.compile_spec(raw)
     assert not compiled["ok"] and compiled["compiled"] is None
@@ -114,8 +152,8 @@ def test_blocked_inline_recipe_fails_compile_before_geometry(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("kind", ["recipe", "graph"])
-def test_valid_inline_sources_keep_the_normalized_spec_contract(kind, monkeypatch):
-    nested = recipe_spec() if kind == "recipe" else {"model": {"kind": "graph", **graph()}}
+def test_valid_inline_sources_keep_the_normalized_spec_contract(kind, monkeypatch, _ephemeral_recipe):
+    nested = recipe_spec(_ephemeral_recipe) if kind == "recipe" else {"model": {"kind": "graph", **graph()}}
     raw = {"model": {"kind": "assembly", "parts": [{"id": "ok", "spec": nested}]}}
     original = copy.deepcopy(raw)
     def forbid_geometry(*args, **kwargs):

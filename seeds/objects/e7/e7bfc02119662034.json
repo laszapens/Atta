@@ -1,0 +1,204 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "e7bfc02119662034",
+  "seed_uri": "AS1:G0.Cinf.K1o.L2.S72x72x170.W3.5.T11.2.P5@e7bfc02119662034~eNqtVdFu0zAU_RXL4qErWZZmWwcVn8AfVFXlOTeNmWNHjr2tVP0HJJ74A17gEYkPmvgNru0kLNMYdPDS-l7b59rn3BzvKNeqtYYJZVu6WFIF_GptyBtyqYstDqYkS1_RhN4wKTHbTfvs2TldJbTQNe6li4DjajC4dgPKtWvjJHhIXHQlVIFLGmYsTitWg4-MLhy36aW2VgLmcZrVuGNHY20_KqBkTlq6OJ0ntGa3dHHuB75inifUbhsPVUrNPLJTApfSuqb7hFYgNpUdgcwusg4lP8s6mFmWPY0TrzzG6Q-TzweUp0HaSjtZgFmXhvERVpbOzzq0LL3IOzxP7-8QDbNCe1CvyZik9LyDGkh66lj7wDkojJWTEiMDLfg-2Pkpozm0GFCh3gHHmgq3t7yCmmGSWctSA1w0kFqoG8ksnFzP_JIGwhVrXUA4XwnMOhOaYUeZ2QSNOWvw3xoHCeVSt1CsjVCbPuXHYd0LuG2QfbpcLmNbTLluJ_Yo6Tp02goVwmxFSm2IJUIRKVTbMA6TLCGWuelkdjw7yV_hKvxZJX-CGtR6fwhmbJQBswt7zBD-R7zY3n-NtwpyC_8ZamfDZ6obDKQuLfbSP-kyifQd-348Gs47zvbH9tEhJByC_TzZJpHYhxVG2eeLeAh6lJS8JHmaPUdYodQjwvaa44RQjYs23_dA3LLq9hSiLAENgQPd_7LtjWFN9ag_e1PubTZ4a--V3iAfWF70uWhZ6FP76ERttKKEXjMToCPDmO3ImBL0sUmWvs7v6esRkaYsnc2P6L1Ko33j-p6ksXd5mzq5Pg3u7OqamS3OvEXWoCCVllLfkPg0kRthK8K3qENhBGcy2IXXokGyiqFQQpgqiG5AhT7Bg1m2CWwPTxw-khafy0B9EAgvjh6LNpnQu6_f7z59xsGPj9_uvnzwothKqHXnnnRRMtnC_ieLFng9",
+  "template": {
+    "constraints": [
+      "neck_r < body_r * 0.8",
+      "wall < neck_r * 0.45"
+    ],
+    "domain": "consumer",
+    "genus_rules": [],
+    "kind": "part",
+    "name": "product.bottle",
+    "params": {
+      "body_r": {
+        "default": 36,
+        "max": 56,
+        "min": 22,
+        "type": "float",
+        "unit": "mm"
+      },
+      "height": {
+        "default": 170,
+        "max": 240,
+        "min": 100,
+        "type": "float",
+        "unit": "mm"
+      },
+      "neck_r": {
+        "default": 16,
+        "max": 26,
+        "min": 10,
+        "type": "float",
+        "unit": "mm"
+      },
+      "shoulder_frac": {
+        "default": 0.64,
+        "max": 0.72,
+        "min": 0.45,
+        "type": "float",
+        "unit": "ratio"
+      },
+      "wall": {
+        "default": 3.5,
+        "max": 6,
+        "min": 2,
+        "type": "float",
+        "unit": "mm"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "injection",
+    "schema": "atta.recipe.template/v1",
+    "spec": {
+      "model": {
+        "features": [
+          {
+            "args": {
+              "caps": true,
+              "closed_ring": true,
+              "rings": {
+                "$expr": "[[[body_r*cos(t), body_r*sin(t), 0] for t in linspace(0, tau*(1-1/28), 28)],[[body_r*cos(t), body_r*sin(t), shoulder_z] for t in linspace(0, tau*(1-1/28), 28)],[[neck_r*cos(t), neck_r*sin(t), neck_z] for t in linspace(0, tau*(1-1/28), 28)],[[neck_r*cos(t), neck_r*sin(t), height] for t in linspace(0, tau*(1-1/28), 28)]]"
+              }
+            },
+            "id": "outer",
+            "op": "loft"
+          },
+          {
+            "args": {
+              "caps": true,
+              "closed_ring": true,
+              "rings": {
+                "$expr": "[[[(body_r-wall)*cos(t), (body_r-wall)*sin(t), wall] for t in linspace(0, tau*(1-1/28), 28)],[[(body_r-wall)*cos(t), (body_r-wall)*sin(t), shoulder_z] for t in linspace(0, tau*(1-1/28), 28)],[[(neck_r-wall)*cos(t), (neck_r-wall)*sin(t), neck_z] for t in linspace(0, tau*(1-1/28), 28)],[[(neck_r-wall)*cos(t), (neck_r-wall)*sin(t), height + 2.0] for t in linspace(0, tau*(1-1/28), 28)]]"
+              }
+            },
+            "id": "inner",
+            "op": "loft"
+          },
+          {
+            "id": "out",
+            "inputs": [
+              "outer",
+              "inner"
+            ],
+            "op": "difference"
+          }
+        ],
+        "kind": "graph",
+        "params": {
+          "body_r": 36,
+          "height": 170,
+          "neck_r": 16,
+          "shoulder_frac": 0.64,
+          "wall": 3.5
+        },
+        "units": "mm",
+        "vars": {
+          "neck_z": "height * min(0.92, shoulder_frac + 0.16)",
+          "shoulder_z": "height * shoulder_frac"
+        }
+      },
+      "schema": "atta.spec/v3"
+    },
+    "summary": "Lofted hollow bottle with cylindrical body, tapered shoulder, and open neck",
+    "tags": [
+      "bottle",
+      "container",
+      "loft",
+      "vessel",
+      "容器",
+      "瓶子"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "G0.Cinf.K1o.L2.S72x72x170.W3.5.T11.2.P5",
+    "vector": [
+      0.7151,
+      0.7151,
+      0.8569,
+      0.4235,
+      0.4235,
+      0.1336,
+      0.166,
+      0.2049,
+      0.0,
+      1.0,
+      0.35,
+      1.0
+    ],
+    "metrics": {
+      "genus": 0,
+      "symmetry": "Cinf",
+      "cavity": "open_cavity",
+      "cavity_code": "1o",
+      "max_layers": 2,
+      "hollow_ratio": 0.8423,
+      "size_mm": [
+        72.0,
+        72.0,
+        170.0
+      ],
+      "wall_min_mm": 3.5,
+      "tortuosity": 11.235,
+      "volume_mm3": 117728.098,
+      "area_mm2": 69974.38,
+      "components": 1,
+      "n_tris": 444,
+      "n_params": 5,
+      "bbox_fill": 0.1336,
+      "sphericity": 0.166,
+      "convexity": 0.2049
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:24:56",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "body_r",
+      "height",
+      "neck_r",
+      "shoulder_frac",
+      "wall"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "body_r",
+          "height",
+          "neck_r",
+          "shoulder_frac",
+          "wall"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "G0.Cinf.K1o.L2.S72x72x170.W3.5.T11.2.P5",
+        "wall_min_mm": 3.5
+      }
+    ],
+    "ms": 302.8
+  },
+  "signature": null
+}

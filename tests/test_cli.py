@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""CLI contract: JSON envelopes, tool bridge, version."""
+"""CLI contract: JSON envelopes, tool bridge, version (blank-slate 1.3.1beta)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,21 @@ from pathlib import Path
 from atta.version import VERSION
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _cup_spec() -> dict:
+    return {
+        "schema": "atta.spec/v3",
+        "name": "cli_cup",
+        "model": {
+            "kind": "graph",
+            "features": [
+                {"id": "body", "op": "cylinder", "args": {"radius": 38.0, "height": 90.0}},
+                {"id": "cav", "op": "cylinder", "args": {"radius": 34.0, "height": 88.0, "center": [0, 0, 52.0]}},
+                {"id": "cup", "op": "difference", "inputs": ["body", "cav"]},
+            ],
+        },
+    }
 
 
 def run(args, home, timeout=120):
@@ -27,8 +42,6 @@ def run(args, home, timeout=120):
 def test_version(tmp_path):
     p = run(["--version"], tmp_path)
     assert p.returncode == 0
-    # Derived from the single source of truth, never a hardcoded literal:
-    # a release bump must not be able to break this test.
     assert p.stdout.strip() == VERSION
 
 
@@ -37,7 +50,8 @@ def test_doctor_json_envelope(tmp_path):
     assert p.returncode == 0, p.stderr
     data = json.loads(p.stdout)
     assert data["ok"] is True
-    assert data["data"]["recipes"]
+    assert data["data"]["recipes"] == []
+    assert data["data"]["features"] >= 70
 
 
 def test_tool_bridge(tmp_path):
@@ -46,11 +60,14 @@ def test_tool_bridge(tmp_path):
     data = json.loads(p.stdout)
     assert data["ok"] is True
     assert data["tool"] == "atta_catalog"
-    assert data["data"]["recipes"]
+    assert data["data"]["kernel_mode"] == "blank_slate"
+    assert len(data["data"]["features"]) >= 70
 
 
 def test_model_and_describe(tmp_path):
-    p = run(["--json", "model", "--recipe", "product.mug", "--quality", "draft"], tmp_path)
+    spec_file = tmp_path / "cup.json"
+    spec_file.write_text(json.dumps(_cup_spec()), encoding="utf-8")
+    p = run(["--json", "model", "--spec-file", str(spec_file), "--quality", "draft"], tmp_path)
     assert p.returncode == 0, p.stderr
     data = json.loads(p.stdout)
     mid = data["data"]["model_id"]
@@ -62,7 +79,9 @@ def test_model_and_describe(tmp_path):
 
 
 def test_perceive_cli(tmp_path):
-    p = run(["--json", "model", "--recipe", "product.mug", "--quality", "draft"], tmp_path)
+    spec_file = tmp_path / "cup.json"
+    spec_file.write_text(json.dumps(_cup_spec()), encoding="utf-8")
+    p = run(["--json", "model", "--spec-file", str(spec_file), "--quality", "draft"], tmp_path)
     assert p.returncode == 0, p.stderr
     mid = json.loads(p.stdout)["data"]["model_id"]
     p2 = run(["--json", "perceive", "--model-id", mid, "--res", "12"], tmp_path)
@@ -75,7 +94,9 @@ def test_perceive_cli(tmp_path):
 
 
 def test_perceive_human_viewer(tmp_path):
-    p = run(["--json", "model", "--recipe", "product.mug", "--quality", "draft"], tmp_path)
+    spec_file = tmp_path / "cup.json"
+    spec_file.write_text(json.dumps(_cup_spec()), encoding="utf-8")
+    p = run(["--json", "model", "--spec-file", str(spec_file), "--quality", "draft"], tmp_path)
     assert p.returncode == 0, p.stderr
     mid = json.loads(p.stdout)["data"]["model_id"]
     p2 = run(["perceive", "--model-id", mid, "--res", "10",

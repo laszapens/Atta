@@ -1,130 +1,138 @@
 # -*- coding: utf-8 -*-
-"""Recipe registry tests: metadata, resolution and closed builds."""
+"""Recipe registry tests: blank-slate invariant + external plugin registration contract."""
+
+from __future__ import annotations
 
 import pytest
 
+from atta import features
 from atta.errors import AttaError
 from atta.mesh import topology, volume
-from atta.recipes import (ParamSpec, Recipe, Resolved, all_recipes, get, register)
+from atta.recipes import (
+    ParamSpec,
+    Recipe,
+    Resolved,
+    all_recipes,
+    get,
+    register,
+    unregister,
+)
 
-RECIPE_IDS = [
-    "product.mug", "product.bowl", "product.vase", "product.bottle",
-    "mechanism.gear", "surface.panel", "surface.dome", "part.bracket",
-    "part.enclosure",
-]
+
+def _sample_recipe(rid: str = "ext.test_block") -> Recipe:
+    def _build(vals: dict, quality: str):
+        w = vals["width"] * 1000.0
+        d = vals["depth"] * 1000.0
+        h = vals["height"] * 1000.0
+        r = vals["hole_r"] * 1000.0
+        feats = [{"id": "blk", "op": "box", "args": {"size": [w, d, h]}}]
+        if vals["with_hole"]:
+            feats.append({"id": "h", "op": "cylinder",
+                          "args": {"radius": r, "height": h + 4.0}})
+            feats.append({"id": "out", "op": "difference", "inputs": ["blk", "h"]})
+        mesh = features.evaluate(feats)
+        return mesh, {"material": "steel", "quality": quality}
+
+    return Recipe(
+        id=rid,
+        name="Test Block",
+        description="Ephemeral test recipe for external registry contract.",
+        material="steel",
+        expected_genus=1,
+        params={
+            "width": ParamSpec("float", 40.0, min=15.0, max=120.0, unit="mm"),
+            "depth": ParamSpec("float", 40.0, min=15.0, max=120.0, unit="mm"),
+            "height": ParamSpec("float", 20.0, min=5.0, max=80.0, unit="mm"),
+            "hole_r": ParamSpec("float", 6.0, min=2.0, max=30.0, unit="mm"),
+            "steps": ParamSpec("int", 16, min=6, max=64),
+            "twist_deg": ParamSpec("float", 30.0, min=0.0, max=180.0, unit="deg"),
+            "with_hole": ParamSpec("bool", True),
+        },
+        presets={
+            "safe": {"width": 50.0, "hole_r": 5.0},
+            "nominal": {},
+            "hero": {"width": 45.0, "height": 25.0},
+        },
+        constraints=[{
+            "id": "hole_fits",
+            "expr": "(not with_hole) or (hole_r * 2 < min(width, depth) * 0.8)",
+            "severity": "error",
+            "message": "hole diameter exceeds 80% of block footprint",
+            "fix": "reduce hole_r or increase width/depth",
+        }],
+        build=_build,
+    )
 
 
-def test_registry_contains_all_recipes():
-    ids = {rec.id for rec in all_recipes()}
-    for rid in RECIPE_IDS:
-        assert rid in ids
-        assert isinstance(get(rid), Recipe)
+@pytest.fixture()
+def temp_recipe():
+    rec = _sample_recipe()
+    register(rec)
+    try:
+        yield rec
+    finally:
+        unregister(rec.id)
+
+
+def test_blank_slate_registry_has_zero_builtin_recipes():
+    assert all_recipes() == []
     with pytest.raises(AttaError) as ei:
-        get("product.nope")
+        get("product.mug")
     assert ei.value.code == "unknown_recipe" and ei.value.fix
 
 
-def test_recipe_metadata():
-    for rid in RECIPE_IDS:
-        rec = get(rid)
-        assert {"safe", "nominal", "hero"} <= set(rec.presets)
-        assert len(rec.constraints) >= 2
-        assert isinstance(rec.expected_genus, int)
-        assert rec.material
-        assert rec.name and rec.description
-        for key, spec in rec.params.items():
-            assert isinstance(spec, ParamSpec)
-            assert spec.type in ("float", "int", "bool", "enum", "str")
-            if spec.type in ("float", "int"):
-                assert spec.min is not None and spec.max is not None, (rid, key)
-                assert spec.min <= spec.default <= spec.max, (rid, key)
-
-
-def test_presets_resolve_without_errors():
-    for rid in RECIPE_IDS:
-        for preset in ("safe", "nominal", "hero"):
-            resolved = get(rid).resolve(preset=preset)
-            assert not resolved.blocked, (rid, preset, resolved.issues)
-            assert not [i for i in resolved.issues if i.get("severity") == "error"]
-
-
-def test_resolve_units_display_mm_values_m():
-    resolved = get("product.mug").resolve()
-    assert resolved.display["height"] == pytest.approx(95.0)
-    assert resolved.values["height"] == pytest.approx(0.095)
-    assert resolved.display["wall"] == pytest.approx(3.5)
-    assert resolved.values["wall"] == pytest.approx(0.0035)
-    assert isinstance(resolved.values["handle_enabled"], bool)
-
-    vase = get("product.vase").resolve()
-    assert vase.display["twist_deg"] == pytest.approx(75.0)
-    assert vase.values["twist_deg"] == pytest.approx(75.0)
-    assert isinstance(resolved, Resolved)
-
-
-def test_unknown_param_is_warned_and_ignored():
-    resolved = get("product.mug").resolve({"not_a_param": 3})
-    codes = [i["code"] for i in resolved.issues]
-    assert "unknown_param" in codes
-    assert not resolved.blocked
-    assert resolved.display["height"] == pytest.approx(95.0)
-
-
-def test_out_of_range_is_clamped():
-    resolved = get("product.mug").resolve({"height": 100000.0})
-    assert resolved.display["height"] == pytest.approx(140.0)
-    assert resolved.values["height"] == pytest.approx(0.140)
-    assert any(i["code"] == "param_out_of_range" for i in resolved.issues)
-    assert any(p["op"] == "clamp" for p in resolved.applied_patches)
-    assert not resolved.blocked
-
-
-def test_bad_type_blocks_and_falls_back():
-    resolved = get("mechanism.gear").resolve({"teeth": 12.5})
-    assert any(i["code"] == "bad_param" for i in resolved.issues)
-    assert resolved.blocked
-    assert resolved.display["teeth"] == 20
-
-
-def test_unknown_preset_raises():
+def test_external_register_unregister_and_duplicate_rejection(temp_recipe):
+    assert [r.id for r in all_recipes()] == [temp_recipe.id]
+    assert get(temp_recipe.id) is temp_recipe
     with pytest.raises(AttaError) as ei:
-        get("product.mug").resolve(preset="giant")
-    assert ei.value.code == "unknown_preset"
-    assert ei.value.path == "preset" and ei.value.fix
-
-
-def test_constraint_can_block():
-    resolved = get("product.vase").resolve({"wall": 5.5, "neck_radius": 10.0})
-    assert resolved.blocked
-    assert any(i["code"] == "wall_fits" for i in resolved.issues)
-
-
-def test_every_recipe_builds_closed():
-    for rid in RECIPE_IDS:
-        rec = get(rid)
-        resolved = rec.resolve()
-        mesh, finish = rec.build_shape(resolved.values, "draft")
-        facts = topology(mesh)
-        assert facts["closed"], rid
-        assert facts["genus"] == rec.expected_genus, (rid, facts["genus"])
-        assert volume(mesh) > 0.0, rid
-        assert isinstance(finish, dict) and finish.get("material")
-
-
-def test_mug_presets_and_handle_toggle():
-    rec = get("product.mug")
-    for preset in ("safe", "nominal", "hero"):
-        mesh, _ = rec.build_shape(rec.resolve(preset=preset).values, preset)
-        assert topology(mesh)["closed"]
-        assert topology(mesh)["genus"] == 1
-
-    no_handle = rec.resolve({"handle_enabled": False})
-    mesh, _ = rec.build_shape(no_handle.values, "draft")
-    assert topology(mesh)["closed"]
-    assert topology(mesh)["genus"] == 0
-
-
-def test_register_rejects_duplicate():
-    with pytest.raises(AttaError) as ei:
-        register(get("product.mug"))
+        register(temp_recipe)
     assert ei.value.code == "duplicate_recipe"
+
+
+def test_resolve_units_presets_clamping_and_validation(temp_recipe):
+    for preset in ("safe", "nominal", "hero"):
+        res = temp_recipe.resolve(preset=preset)
+        assert not res.blocked, (preset, res.issues)
+
+    res = temp_recipe.resolve()
+    assert isinstance(res, Resolved)
+    assert res.display["height"] == pytest.approx(20.0)
+    assert res.values["height"] == pytest.approx(0.020)
+    assert res.display["twist_deg"] == pytest.approx(30.0)
+    assert res.values["twist_deg"] == pytest.approx(30.0)
+
+    unk = temp_recipe.resolve({"not_a_param": 3})
+    assert any(i["code"] == "unknown_param" for i in unk.issues)
+    assert not unk.blocked
+
+    clamped = temp_recipe.resolve({"height": 9999.0})
+    assert clamped.display["height"] == pytest.approx(80.0)
+    assert any(i["code"] == "param_out_of_range" for i in clamped.issues)
+    assert not clamped.blocked
+
+    bad_type = temp_recipe.resolve({"steps": 12.5})
+    assert bad_type.blocked
+    assert any(i["code"] == "bad_param" for i in bad_type.issues)
+
+    with pytest.raises(AttaError) as ei:
+        temp_recipe.resolve(preset="giant")
+    assert ei.value.code == "unknown_preset"
+
+    blocked = temp_recipe.resolve({"width": 20.0, "hole_r": 12.0})
+    assert blocked.blocked
+    assert any(i["code"] == "hole_fits" for i in blocked.issues)
+
+
+def test_external_recipe_builds_closed_and_toggles_genus(temp_recipe):
+    res = temp_recipe.resolve()
+    mesh, finish = temp_recipe.build_shape(res.values, "draft")
+    facts = topology(mesh)
+    assert facts["closed"]
+    assert facts["genus"] == 1
+    assert volume(mesh) > 0.0
+    assert finish["material"] == "steel"
+
+    solid = temp_recipe.resolve({"with_hole": False})
+    mesh0, _ = temp_recipe.build_shape(solid.values, "draft")
+    assert topology(mesh0)["closed"]
+    assert topology(mesh0)["genus"] == 0

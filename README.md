@@ -11,19 +11,12 @@ numbers back (bounding box, volume, wall thickness, topology) instead of having
 to judge a screenshot, and it can confirm the part is a closed solid before it
 says it's done.
 
-**Current release: atta-1.2.3beta** (`1.2.3b1` on the Python side,
-`1.2.3-beta.1` for the plugin packages). 12 tools, 46 recipes, 56+ feature ops,
-53 materials. Blender is optional.
+**Current release: atta-1.3.1beta (`blank-slate-monster`)** (`1.3.1b0` on the Python side,
+`1.3.1-beta.0` for the plugin packages). 14 tools, 0 built-in core recipes (blank-slate kernel),
+**52 bundled local `ATTA-SEED v1` seeds** (preserving all 46 legacy recipes + 4 reusable `macro` genes + 2 SE(3) `assembly` seeds),
+70 pure geometry ops, 20 assembly mates, 21 2D sketch constraints, 53 materials. Blender is optional.
 
-New in this beta: 46 closed recipes across 11/12 categories, 56+ feature ops,
-3D metrology (`self_intersection` SIR, `dangling_edge_length_mm`,
-`flux_enclosure_error`) & 3D diff (`chamfer_mm`, `hausdorff_p95_mm`,
-`volumetric_iou`), 2D DXF/SVG engineering drawings (`dxf`, `svg_drawing`),
-declarative 2D sketch `segments` + KCL-style face `tags` / `common_edge_of`,
-locate-then-infill `patch`/`preflight` graph editing, `stability` design rule,
-and Antigravity host integration. Cameras, textures and appearance live in the
-separate `basid` program (see [BASID.md](docs/BASID.md)). Full details and
-known limits are in the [release notes](docs/RELEASE-1.2.3beta.md).
+New in 1.3.1beta: blank-slate kernel with bundled offline [`ATTA-SEED v1`](docs/SEEDS.md) local seed hub (`atta_seed` + inline `$seed` macro composition), 4-channel non-visual 3D perception (vectorized SEM/X-Ray CT, BVH-accelerated radar/sonar/FFT symmetry, tri-axis Reeb pheromone skeleton, assembly sonar), declarative Spec v3 `vars`/`when`/`repeat`/`macros` + 13 engineering ops, pure-NumPy/SciPy 2D constraint sketch solver (`sketch_2d`), RBF/SLSQP/NSGA-II solver on blank-slate graphs, and 20-mate sparse Lie SE(3) assembly analysis (`atta_assembly`). Cloud seed federation is intentionally deferred for a future release. Full details are in the [1.3.1beta release notes](docs/RELEASE-1.3.1beta.md).
 
 ## How it works
 
@@ -115,6 +108,8 @@ Each CLI verb is also exposed as an agent tool with an `atta_` prefix.
 | `atta_run` | Runs a multi-step pipeline in one call, passing `model_id` between steps. |
 | `atta_conjure` | Generates a parametric build from an archetype, and records where each value came from. |
 | `atta_design` | Design-rule checks (`stability`, `printability`, `moldability`, `machinability`, etc.), separate from geometric validity. |
+| `atta_assembly` | Advanced SE(3) assembly analysis & repair (`mass_properties`, `sweep_motion`, `tolerance_stack`, `seat_contact`, `resolve_collisions`). |
+| `atta_seed` | Local `ATTA-SEED v1` seed hub (`search`, `inspect`, `sprout`, `eject`, `distill`, `gate`, `stats`, `delete`, `rebuild_index`); auto-mounts 52 bundled local seeds. |
 
 ## Beyond primitives
 

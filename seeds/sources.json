@@ -1,0 +1,12 @@
+{
+  "schema": "atta.seed.sources/v1",
+  "sources": [
+    {
+      "name": "local",
+      "type": "local",
+      "path": ".",
+      "enabled": true,
+      "writable": true
+    }
+  ]
+}

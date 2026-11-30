@@ -1,0 +1,316 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "03f73abd24e11986",
+  "seed_uri": "AS1:G1.C2.K0.L8.S72x26x4.7.W3.3.T2.3.P7@03f73abd24e11986~eNqNVU2P2zYQ_SsEkUOykWVZ9m6zRi8595pbsBBoafTRlUiBorK7NXzpLcCeeuu56E9riv6LzvBDlhZbpxebH8OnmcfHN0eeKzkYLRppBr7_zHXTZTX7kZm6ye8lDAO7Ykm8u-YRbskq0zhP42v2nlHkA80w-qEpTI0huejtaTtnq1nMiu3iZIq4YluP4SG3cYLHWpAV4txFvFAdpsT3Nr2xA41HK5DjkOmxBcoUg-4bWWBIL7TBbSk6wJmBRxPfw1NeI0BmRIVbGCE6PHR0n6dBAaUYW8P3txHvxCPfb3Y4oE_eRNw89QRVtkoQ8igbDORdx08R9znOIX5IA8Ym8SDX6WUUS_MCZBMHlNSOCCWJb74P87CAwbvxMDs7IpgNjS7D0DUscLZTOtcTzndqmiSzANpNCX3wMNvLME5Li5puQkmBmM2HSxgne-MgcS7HtsWZhgFI30fa0iq3SfKy6LIea6fjQ15DJ3BRGCNiDXnTQ2yg61thYP1lQyE95JRXpwpoaVCCMKO2ajxyoSunMPwuynX_OYmS6MjfwGOvSZbTe1qzlJ9QvVoUzWiPhBj3aux7S4mJofkFLPYbK2CM8OI7RbM1x9di6XwTpzvEaeiVHFTxhEWoHsdajbKAIjuoR3vwf-fuXnSNL_dtGGzi5N36vyrCW3tL6nOGcEWFBVd4t6zQH3AFhpir1NW14Of1vVk6s6JptZHS2serlbsoIEFAgUGN7EdnhJ6vM8KdhyiasgRUVw4L7kTbVNawHIdoYdA7Hb9MEVmg2mtoqtrYgHBvzp2IF6PVPWT-KWysDaCvYcjHT58-8lAerWXq8HOozs6hOyi6-Vlu6O9yICEvuJ7MN4lvMfzyja8wKp0xaz9lFoxN2QSm7GdLpbsz1ejH1QuiZ-x70HAen7SSrwv0nOrKSWadTi1paivvsVMltrJkqc7At_c9612ojAq5NnqEUKMaXxTokg_p1aoFq3vfhyot-vq1bnN77hrUKrz3W8P3Bm5dO7iwtd6ZmVoH9VJIb07O6obJL5fORSa1_rK1G2PXCf2EOz_5dsioRzIsA98jviTs-sg76wGzAOSV-IuY0w-u021ETMiCDX3bmBXlxw5KA92UqCwlXmwRL9UBf0PfdRH-RvHv2_Ovf399xsE_v_351_Pv377-QSxijTLzJsr3pWgHOP0LWOu64Q",
+  "template": {
+    "constraints": [
+      "rim_h < thickness * 0.45",
+      "ring_r * 2.5 + rim_w * 2 < width",
+      "cap_h < width - rim_w * 2 - 4.0",
+      "cap_h * 3.5 + ring_r * 3.0 < length"
+    ],
+    "domain": "consumer",
+    "genus_rules": [],
+    "kind": "part",
+    "name": "text.keychain_tag",
+    "params": {
+      "cap_h": {
+        "default": 9,
+        "max": 14,
+        "min": 6,
+        "type": "float",
+        "unit": "mm"
+      },
+      "length": {
+        "default": 72,
+        "max": 110,
+        "min": 52,
+        "type": "float",
+        "unit": "mm"
+      },
+      "rim_h": {
+        "default": 1.2,
+        "max": 2.2,
+        "min": 0.6,
+        "type": "float",
+        "unit": "mm"
+      },
+      "rim_w": {
+        "default": 2.5,
+        "max": 4.5,
+        "min": 1.5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "ring_r": {
+        "default": 3.2,
+        "max": 5.5,
+        "min": 2,
+        "type": "float",
+        "unit": "mm"
+      },
+      "thickness": {
+        "default": 4.5,
+        "max": 8,
+        "min": 3,
+        "type": "float",
+        "unit": "mm"
+      },
+      "width": {
+        "default": 26,
+        "max": 42,
+        "min": 18,
+        "type": "float",
+        "unit": "mm"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "fdm_print",
+    "schema": "atta.recipe.template/v1",
+    "spec": {
+      "model": {
+        "features": [
+          {
+            "args": {
+              "center": [
+                0,
+                0,
+                {
+                  "$expr": "thickness / 2"
+                }
+              ],
+              "radius": {
+                "$expr": "width * 0.42"
+              },
+              "size": [
+                {
+                  "$param": "length"
+                },
+                {
+                  "$param": "width"
+                },
+                {
+                  "$param": "thickness"
+                }
+              ]
+            },
+            "id": "body",
+            "op": "rounded_box"
+          },
+          {
+            "args": {
+              "center": [
+                0,
+                0,
+                {
+                  "$expr": "thickness - rim_h + (rim_h + 1.0)/2"
+                }
+              ],
+              "radius": {
+                "$expr": "max(1.5, width*0.42 - rim_w)"
+              },
+              "size": [
+                {
+                  "$expr": "length - rim_w*2"
+                },
+                {
+                  "$expr": "width - rim_w*2"
+                },
+                {
+                  "$expr": "rim_h + 1.0"
+                }
+              ]
+            },
+            "id": "rim_inner",
+            "op": "rounded_box"
+          },
+          {
+            "id": "recessed",
+            "inputs": [
+              "body",
+              "rim_inner"
+            ],
+            "op": "difference"
+          },
+          {
+            "args": {
+              "align": "center",
+              "depth": {
+                "$expr": "rim_h + 0.4"
+              },
+              "height": {
+                "$param": "cap_h"
+              },
+              "stroke_width": 1.6,
+              "text": "ATTA"
+            },
+            "id": "text_obj",
+            "op": "text_emboss"
+          },
+          {
+            "args": {
+              "translate": [
+                {
+                  "$expr": "ring_r * 0.9"
+                },
+                0,
+                {
+                  "$expr": "thickness - rim_h - 0.2"
+                }
+              ]
+            },
+            "id": "text_t",
+            "inputs": [
+              "text_obj"
+            ],
+            "op": "transform"
+          },
+          {
+            "id": "tagged",
+            "inputs": [
+              "recessed",
+              "text_t"
+            ],
+            "op": "union"
+          },
+          {
+            "args": {
+              "center": [
+                {
+                  "$expr": "-length/2 + rim_w + ring_r + 2.0"
+                },
+                0,
+                0
+              ],
+              "radius": {
+                "$param": "ring_r"
+              },
+              "through": true
+            },
+            "id": "out",
+            "inputs": [
+              "tagged"
+            ],
+            "op": "hole"
+          }
+        ],
+        "kind": "graph",
+        "params": {
+          "cap_h": 9,
+          "length": 72,
+          "rim_h": 1.2,
+          "rim_w": 2.5,
+          "ring_r": 3.2,
+          "thickness": 4.5,
+          "width": 26
+        },
+        "units": "mm"
+      },
+      "schema": "atta.spec/v3"
+    },
+    "summary": "Keychain name tag with raised perimeter rim, embossed text, and split-ring bore",
+    "tags": [
+      "emboss",
+      "fob",
+      "keychain",
+      "tag",
+      "text",
+      "挂牌",
+      "钥匙扣"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "G1.C2.K0.L8.S72x26x4.7.W3.3.T2.3.P7",
+    "vector": [
+      0.7151,
+      0.5493,
+      0.2901,
+      0.3611,
+      0.0653,
+      0.7287,
+      0.3517,
+      0.7872,
+      0.1,
+      0.3042,
+      0.0,
+      0.2346
+    ],
+    "metrics": {
+      "genus": 1,
+      "symmetry": "C2",
+      "cavity": "solid_core",
+      "cavity_code": "0",
+      "max_layers": 8,
+      "hollow_ratio": 0.3737,
+      "size_mm": [
+        72.0,
+        26.0,
+        4.7
+      ],
+      "wall_min_mm": 3.3,
+      "tortuosity": 2.346,
+      "volume_mm3": 6411.067,
+      "area_mm2": 4745.979,
+      "components": 1,
+      "n_tris": 1198,
+      "n_params": 7,
+      "bbox_fill": 0.7287,
+      "sphericity": 0.3517,
+      "convexity": 0.7872
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:25:49",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "cap_h",
+      "length",
+      "rim_h",
+      "rim_w",
+      "ring_r",
+      "thickness",
+      "width"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "cap_h",
+          "length",
+          "rim_h",
+          "rim_w",
+          "ring_r",
+          "thickness",
+          "width"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "G1.C2.K0.L8.S72x26x4.7.W3.3.T2.3.P7",
+        "wall_min_mm": 3.3
+      }
+    ],
+    "ms": 777.1
+  },
+  "signature": null
+}
