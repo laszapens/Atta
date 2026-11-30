@@ -271,11 +271,12 @@ def test_engine_deliver_dxf_and_svg_drawing_graph_and_mesh_fallback(home, monkey
     # 2. Mesh-only fallback (non-B-rep graph op -> shape=None -> mesh_hlr)
     mesh_only_spec = {
         "schema": specmod.SCHEMA,
-        "name": "mesh-only-torus",
+        "name": "mesh-only-lobed",
         "model": {
             "kind": "graph",
             "features": [
-                {"id": "t", "op": "torus", "args": {"major_radius": 25.0, "minor_radius": 6.0}},
+                {"id": "c", "op": "cylinder", "args": {"radius": 20.0, "height": 30.0}},
+                {"id": "l", "op": "lobes", "inputs": ["c"], "args": {"count": 6, "amplitude": 0.08}},
             ],
         },
         "quality": "draft",
