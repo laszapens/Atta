@@ -25,6 +25,8 @@ TOOL_NAMES = [
     "atta_run",
     "atta_conjure",
     "atta_design",
+    "atta_assembly",
+    "atta_seed",
 ]
 
 
@@ -127,10 +129,20 @@ def test_full_handshake_tools_list_and_doctor():
 
 def test_model_then_verify_keeps_arrival_order(tmp_path):
     """A verify must not overtake the model that created the workspace."""
+    box_spec = {
+        "schema": "atta.spec/v3",
+        "name": "mcp_box",
+        "model": {
+            "kind": "graph",
+            "features": [
+                {"id": "b", "op": "box", "args": {"size": [40, 30, 20]}},
+            ],
+        },
+    }
     extra = [
         {"jsonrpc": "2.0", "id": 20, "method": "tools/call",
          "params": {"name": "atta_model",
-                    "arguments": {"recipe": "product.mug", "quality": "draft"}}},
+                    "arguments": {"spec": box_spec, "quality": "draft"}}},
         {"jsonrpc": "2.0", "id": 21, "method": "tools/call",
          "params": {"name": "atta_verify", "arguments": {"level": "basic"}}},
     ]
@@ -153,5 +165,5 @@ def test_model_then_verify_keeps_arrival_order(tmp_path):
 def test_protocol_version_echo_or_default(protocol, expected):
     responses, _ = _run_session(protocol, doctor=False)
     assert responses[1]["result"]["protocolVersion"] == expected
-    assert len(responses[2]["result"]["tools"]) == 12
+    assert len(responses[2]["result"]["tools"]) == len(TOOL_NAMES)
     assert 3 not in responses  # no tools/call requested

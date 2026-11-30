@@ -1,0 +1,242 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "4e5c0c04db86ff52",
+  "seed_uri": "AS1:MAC0.G0.C4.S60x42x18.P6@4e5c0c04db86ff52~eNqVlMFu1DAQhl_Fsji01Jsm2WyFIp6CK6pWbjK7azW2I9spu6xy4oA4cOTAmQsXTjwTVLwFY8dJs4BacbJjj7_5__HER1ppZZ3hQjlLy9dUrTdCWfKc4LB2OGZJQV6SN6J2O3rNaK0lxtKSgqoabTsDlNEtqM6uTdeAZ2DUrVA1xkheGY37w1geKTfCHWiZMroB7vCwj_fLW-u3K1AODC6lLGVH-gz2LX7RG24BtVySnPYIt-IthGPPWm64xIAG1Bbl9Wy2Nig-WRo4yOgZFXVcQHm69XO9D9H_0PKgZHEWsGQxlOf8MicXRGCV_lhHrZLvzzJGYj0XJDsfxJx6uggHdt4bxqRJvvoPiyHXCXWAXSBoNbPpFcxtMmqgxfoHm1reCIXJaKeEVrhX6U6FrSnP4AET0Tvuswja-6SBrTuHZ4Rqu6F_YknDgeuYcyB7X4EYyhvvolwmKzbIpmVWsOipzNnouLzCbokKyisW77UsctRAFZcw9lmyQ0tWqNt19Pt3siOtYcO7ZsyLd0TLFzj6jsaU7tB63KbR3LtC3c7TpbceNc4QXm4gLPOIWD2NOFWRR0IRAVnyhIqxKDOGr0-AZEU6Wikep4zlnFNGyOhlOSHwaXgADN3RT_cwQxSjmyydhKSPCenDHYHvNtU1DX7hgwC-j45-y-gKrPU5VbVe8r3wl2qrHUiOi9w5nhioRAuJA9k23MHlXeZDOim5wWeGvoLO8psGSLoIHUrGFvF_HeHG8AORusZ3ixjg9YE4TUKzEq1wOj1xPrHj29DgldaNUNuxxxkdmdM7h7E7MJI3OPv56cv9u28_Pn-d5r--f7z_8N7_G26H_RDfQVpueGOh_w3Zusrq",
+  "template": {
+    "constraints": [
+      "n_fins * fin_t * 1.4 < width"
+    ],
+    "domain": "enclosure",
+    "genus_rules": [],
+    "kind": "macro",
+    "macro": {
+      "arity": 0,
+      "features": [
+        {
+          "args": {
+            "center": [
+              0,
+              0,
+              {
+                "$expr": "base_t / 2"
+              }
+            ],
+            "size": [
+              {
+                "$param": "length"
+              },
+              {
+                "$param": "width"
+              },
+              {
+                "$param": "base_t"
+              }
+            ]
+          },
+          "id": "base",
+          "op": "box"
+        },
+        {
+          "args": {
+            "center": [
+              0,
+              {
+                "$expr": "-(width - fin_t)/2 + i * (width - fin_t) / max(1, n_fins - 1)"
+              },
+              {
+                "$expr": "base_t + fin_h / 2 - 0.25"
+              }
+            ],
+            "size": [
+              {
+                "$param": "length"
+              },
+              {
+                "$param": "fin_t"
+              },
+              {
+                "$expr": "fin_h + 0.5"
+              }
+            ]
+          },
+          "id": "fins",
+          "op": "box",
+          "repeat": {
+            "combine": "union",
+            "count": {
+              "$param": "n_fins"
+            },
+            "var": "i"
+          }
+        },
+        {
+          "id": "out",
+          "inputs": [
+            "base",
+            "fins"
+          ],
+          "op": "union"
+        }
+      ],
+      "params": {
+        "base_t": 3.5,
+        "fin_h": 14,
+        "fin_t": 2,
+        "length": 60,
+        "n_fins": 6,
+        "width": 42
+      }
+    },
+    "name": "macro.heatsink_fins",
+    "params": {
+      "base_t": {
+        "default": 3.5,
+        "max": 8,
+        "min": 2,
+        "type": "float",
+        "unit": "mm"
+      },
+      "fin_h": {
+        "default": 14,
+        "max": 32,
+        "min": 5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "fin_t": {
+        "default": 2,
+        "max": 4,
+        "min": 1.2,
+        "type": "float",
+        "unit": "mm"
+      },
+      "length": {
+        "default": 60,
+        "max": 140,
+        "min": 24,
+        "type": "float",
+        "unit": "mm"
+      },
+      "n_fins": {
+        "default": 6,
+        "max": 12,
+        "min": 3,
+        "type": "int",
+        "unit": "count"
+      },
+      "width": {
+        "default": 42,
+        "max": 100,
+        "min": 20,
+        "type": "float",
+        "unit": "mm"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "cnc_3axis",
+    "schema": "atta.recipe.template/v1",
+    "summary": "Reusable 0-input heatsink fin array module ready to union onto enclosures",
+    "tags": [
+      "cooling",
+      "fins",
+      "heatsink",
+      "macro",
+      "thermal",
+      "散热器",
+      "散热鳍片"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "MAC0.G0.C4.S60x42x18.P6",
+    "vector": [
+      0.6851,
+      0.6269,
+      0.4863,
+      0.7,
+      0.2917,
+      0.4286,
+      0.2122,
+      0.4286,
+      0.0,
+      0.4457,
+      1.0,
+      0.3125
+    ],
+    "metrics": {
+      "genus": 0,
+      "symmetry": "C4",
+      "cavity": "through_passage",
+      "cavity_code": "1t",
+      "max_layers": 6,
+      "hollow_ratio": 0.75,
+      "size_mm": [
+        60.0,
+        42.0,
+        17.5
+      ],
+      "wall_min_mm": 3.34,
+      "tortuosity": 3.125,
+      "volume_mm3": 18900.001,
+      "area_mm2": 16170.0,
+      "components": 1,
+      "n_tris": 124,
+      "n_params": 6,
+      "bbox_fill": 0.4286,
+      "sphericity": 0.2122,
+      "convexity": 0.4286,
+      "macro_arity": 0
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:25:50",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "base_t",
+      "fin_h",
+      "fin_t",
+      "length",
+      "n_fins",
+      "width"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "base_t",
+          "fin_h",
+          "fin_t",
+          "length",
+          "n_fins",
+          "width"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "MAC0.G0.C4.S60x42x18.P6",
+        "wall_min_mm": 3.34
+      }
+    ],
+    "ms": 228.4
+  },
+  "signature": null
+}

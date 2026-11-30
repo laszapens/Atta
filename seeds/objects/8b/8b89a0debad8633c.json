@@ -1,0 +1,202 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "8b89a0debad8633c",
+  "seed_uri": "AS1:MAC1.G1.C2.S70x50x16.P5@8b89a0debad8633c~eNqNU0tu2zAQvQoxyKItFEey4Q-EnqLbIjBYaiwRISmBn9iuYaCrbnuM7nqAIkVPk-YaHVKS6xZO0BVnOPMe5_N4ANEa5y2Xxjso34NTrV9v2VuWDMXesHyygtsMqlZTEpSARqjWBYuQQY0muLUNCiOYsu6kqShHc2FbivdneQBupd9DWWSwQe4JHPPjde1S2NQK1xXW0bnquOWaWP7cHjMQaDzahDoliB1Fzv09-XksFjvfQDnN8wwUmjo6Z3l9b5F1K6tLsS0cKShjK23w1Ig0XegHdJXMOJG2G9MFXRzppuHWoEsdOfkRKX2ZZ_M8Kxa3RJde-LddKpC6SMc-HUNt5XSajbWUy1iN4RrH0U4E_0AMp8efIT_QIDY8KJ-YNaeHZnMy4h6vo-X3XeTcqJZHkmAkpcI48d1FhtVIsHoOr3WC7y_CFyN88TJ8nMMZRRxJ38R0ICny_yDZ_kWyHDiKkWM2mb9E0i-OxAelCUqRR-LFqIVDDNlWpI2DMGI94zvpCO5Eg5pHBXvPJxaF7HDiUXeKe7y5L2JK0JpbGhG8w-DiNllxnaTFXvUSe810W8mNRMvSzhkt2ktTM858Y9tQN8x5XsmgWVLDzT0Vmb4t0XteJ7WmCPmE7YV8-pkDN_RDouPx4dOvrz8ev30h--n7z6eHz-RGnftGmvXwbaHccOXw-BsuZmQu",
+  "template": {
+    "constraints": [
+      "slot_w < slot_l * 0.8"
+    ],
+    "domain": "enclosure",
+    "genus_rules": [],
+    "kind": "macro",
+    "macro": {
+      "arity": 1,
+      "features": [
+        {
+          "args": {
+            "angle_deg": {
+              "$param": "angle_deg"
+            },
+            "center": [
+              {
+                "$param": "cx"
+              },
+              {
+                "$param": "cy"
+              },
+              0
+            ],
+            "depth": 200,
+            "length": {
+              "$param": "slot_l"
+            },
+            "width": {
+              "$param": "slot_w"
+            }
+          },
+          "id": "out",
+          "inputs": [
+            "$input"
+          ],
+          "op": "slot_cut"
+        }
+      ],
+      "harness": {
+        "size": [
+          70,
+          50,
+          16
+        ]
+      },
+      "params": {
+        "angle_deg": 0,
+        "cx": 0,
+        "cy": 0,
+        "slot_l": 22,
+        "slot_w": 7
+      }
+    },
+    "name": "macro.cable_slot_cut",
+    "params": {
+      "angle_deg": {
+        "default": 0,
+        "max": 35,
+        "min": -35,
+        "type": "float",
+        "unit": "deg"
+      },
+      "cx": {
+        "default": 0,
+        "max": 8,
+        "min": -8,
+        "type": "float",
+        "unit": "mm"
+      },
+      "cy": {
+        "default": 0,
+        "max": 6,
+        "min": -6,
+        "type": "float",
+        "unit": "mm"
+      },
+      "slot_l": {
+        "default": 22,
+        "max": 32,
+        "min": 10,
+        "type": "float",
+        "unit": "mm"
+      },
+      "slot_w": {
+        "default": 7,
+        "max": 12,
+        "min": 3.5,
+        "type": "float",
+        "unit": "mm"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "cnc_3axis",
+    "schema": "atta.recipe.template/v1",
+    "summary": "Reusable 1-input ($input) modifier macro cutting a through stadium cable/vent slot",
+    "tags": [
+      "cable",
+      "cutout",
+      "macro",
+      "modifier",
+      "slot",
+      "开槽宏",
+      "线缆槽"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "MAC1.G1.C2.S70x50x16.P5",
+    "vector": [
+      0.7104,
+      0.6553,
+      0.4722,
+      0.7143,
+      0.2286,
+      0.9591,
+      0.6047,
+      0.9591,
+      0.1,
+      0.3042,
+      1.0,
+      0.2311
+    ],
+    "metrics": {
+      "genus": 1,
+      "symmetry": "C2",
+      "cavity": "through_passage",
+      "cavity_code": "1t",
+      "max_layers": 2,
+      "hollow_ratio": 0.4211,
+      "size_mm": [
+        70.0,
+        50.0,
+        16.0
+      ],
+      "wall_min_mm": 3.88,
+      "tortuosity": 2.311,
+      "volume_mm3": 53708.743,
+      "area_mm2": 11384.808,
+      "components": 1,
+      "n_tris": 144,
+      "n_params": 5,
+      "bbox_fill": 0.9591,
+      "sphericity": 0.6047,
+      "convexity": 0.9591,
+      "macro_arity": 1
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:28:44",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "angle_deg",
+      "cx",
+      "cy",
+      "slot_l",
+      "slot_w"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "angle_deg",
+          "cx",
+          "cy",
+          "slot_l",
+          "slot_w"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "MAC1.G1.C2.S70x50x16.P5",
+        "wall_min_mm": 3.88
+      }
+    ],
+    "ms": 154.8
+  },
+  "signature": null
+}

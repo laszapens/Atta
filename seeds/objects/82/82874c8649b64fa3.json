@@ -1,0 +1,284 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "82874c8649b64fa3",
+  "seed_uri": "AS1:G0.C2.K1o.L2.S100x70x36.W3.5.T3.2.P7@82874c8649b64fa3~eNqNVV1u2zAMvoog9KHNHMdJk7QIdocdoCgC1WZiYbJkSHKTNvAdBmzYBbbXPQ173G1W7BqjZNmxu_69SSL5-SP5kT7QVEljNePSGrq6ojsmBHlPdjyzORmRJJ7RqH3MgW9z27wu8DlVWoJe64H_ubNIZdN8vUODALlFy5jMRp37mCw7n_yIOyb-O2Myp9cRzVSBpOiKgkyFMpUGjNmCrMxaVwIcWfT6yGWGPiXT1kGyAsIt7ofhAysw4tBRducMNqwSlq6WES3Ynq6mczy4b84iau9KB7URijnkSnJ0pEVB64g2fAcQ5y3GZRIwppcvgzSFGYBMk6Rl0sEskpdhQhUf4QSY2SygzN8CshuCXAaQeUvllYRc84Y1iRcB4uJtdfUiGkBcdAU5b1nMXyxI7ZsNEu-yEgJvGgw4aR-cSasUjHGhWbEuNYoew02aQ8HwkVnLYg0pLyG2UJSCWZjcTp1LCakjVqgMfJIbYBa15VR4oExvG3HhdwGldZVESXSgJ7Av8RbkQiZkRmuUrGYZr7z_idclenSqRI6G34NH7axBKXXUe2tKNXgKqqyvEYS7oVCVYxNRVeJFq0pmkK1v1N6HvcLZT-I7cjoczXdkFidnk__yCEHYqdNpnESkN-kubpTEy7NhbiGitx28fOo-Bb9SnjQ9waqXd8puub17LnHvYnIQwj9hjCyrZve1BQsA1wEh45sNoKZSGFSO7blT0r0LOBbxSHLcJODb_hT3dv-hA6aQxAtf1QzKZga6vrYTPtgZj6y7wfgMmjjC6iz9YLSiGOR8rESbrhHKrtPKejphv241K_NnFunyuBDdFmw5-mXWbadp0tsybrU028KviMD7IqmbUTbdQhhOphvCye25N1RFwfQdWj6UIMdWlST0mYCA1GoleWpI9w_A_xO2IldCqB1p2kuYzMgGHS0-3Aho-oE5Wrb1lWnUkTLj_iA9VHfr_VtyVRkut3h6-P714dtPPPz98uvhxyc8__n92ZXV5lyuw8agqw0TBup_7FhnDQ",
+  "template": {
+    "constraints": [
+      "wall < width * 0.2",
+      "wall < height * 0.25",
+      "corner_r < width * 0.35",
+      "notch_w < length - 2*corner_r - 6",
+      "notch_h < height - wall - 4"
+    ],
+    "domain": "enclosure",
+    "genus_rules": [],
+    "kind": "part",
+    "name": "part.enclosure",
+    "params": {
+      "corner_r": {
+        "default": 6,
+        "max": 14,
+        "min": 2,
+        "type": "float",
+        "unit": "mm"
+      },
+      "height": {
+        "default": 36,
+        "max": 80,
+        "min": 18,
+        "type": "float",
+        "unit": "mm"
+      },
+      "length": {
+        "default": 100,
+        "max": 180,
+        "min": 50,
+        "type": "float",
+        "unit": "mm"
+      },
+      "notch_h": {
+        "default": 10,
+        "max": 22,
+        "min": 4,
+        "type": "float",
+        "unit": "mm"
+      },
+      "notch_w": {
+        "default": 18,
+        "max": 40,
+        "min": 8,
+        "type": "float",
+        "unit": "mm"
+      },
+      "wall": {
+        "default": 3.5,
+        "max": 7,
+        "min": 2,
+        "type": "float",
+        "unit": "mm"
+      },
+      "width": {
+        "default": 70,
+        "max": 130,
+        "min": 40,
+        "type": "float",
+        "unit": "mm"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "fdm_print",
+    "schema": "atta.recipe.template/v1",
+    "spec": {
+      "model": {
+        "features": [
+          {
+            "args": {
+              "center": [
+                0,
+                0,
+                {
+                  "$expr": "height / 2"
+                }
+              ],
+              "radius": {
+                "$param": "corner_r"
+              },
+              "size": [
+                {
+                  "$param": "length"
+                },
+                {
+                  "$param": "width"
+                },
+                {
+                  "$param": "height"
+                }
+              ]
+            },
+            "id": "outer",
+            "op": "rounded_box"
+          },
+          {
+            "args": {
+              "center": [
+                0,
+                0,
+                {
+                  "$expr": "wall + (height - wall + 2.0)/2"
+                }
+              ],
+              "radius": {
+                "$expr": "max(1.0, corner_r - wall*0.6)"
+              },
+              "size": [
+                {
+                  "$expr": "length - 2*wall"
+                },
+                {
+                  "$expr": "width - 2*wall"
+                },
+                {
+                  "$expr": "height - wall + 2.0"
+                }
+              ]
+            },
+            "id": "cavity",
+            "op": "rounded_box"
+          },
+          {
+            "id": "shell_box",
+            "inputs": [
+              "outer",
+              "cavity"
+            ],
+            "op": "difference"
+          },
+          {
+            "args": {
+              "axis": "z",
+              "center": [
+                0,
+                {
+                  "$expr": "-width / 2"
+                },
+                {
+                  "$expr": "height - notch_h / 2 + 0.5"
+                }
+              ],
+              "depth": {
+                "$param": "notch_h"
+              },
+              "length": {
+                "$param": "notch_w"
+              },
+              "width": {
+                "$expr": "wall * 2.6"
+              }
+            },
+            "id": "out",
+            "inputs": [
+              "shell_box"
+            ],
+            "op": "slot_cut"
+          }
+        ],
+        "kind": "graph",
+        "params": {
+          "corner_r": 6,
+          "height": 36,
+          "length": 100,
+          "notch_h": 10,
+          "notch_w": 18,
+          "wall": 3.5,
+          "width": 70
+        },
+        "units": "mm"
+      },
+      "schema": "atta.spec/v3"
+    },
+    "summary": "Open-top rounded electronics enclosure with hollow cavity and front cable notch",
+    "tags": [
+      "box",
+      "case",
+      "electronics",
+      "enclosure",
+      "housing",
+      "外壳",
+      "电子壳体"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "G0.C2.K1o.L2.S100x70x36.W3.5.T3.2.P7",
+    "vector": [
+      0.7692,
+      0.7104,
+      0.6018,
+      0.7,
+      0.36,
+      0.2404,
+      0.2094,
+      0.2415,
+      0.0,
+      0.3042,
+      0.35,
+      0.3211
+    ],
+    "metrics": {
+      "genus": 0,
+      "symmetry": "C2",
+      "cavity": "open_cavity",
+      "cavity_code": "1o",
+      "max_layers": 2,
+      "hollow_ratio": 0.8211,
+      "size_mm": [
+        100.0,
+        70.0,
+        36.0
+      ],
+      "wall_min_mm": 3.5,
+      "tortuosity": 3.211,
+      "volume_mm3": 60584.571,
+      "area_mm2": 35621.173,
+      "components": 1,
+      "n_tris": 428,
+      "n_params": 7,
+      "bbox_fill": 0.2404,
+      "sphericity": 0.2094,
+      "convexity": 0.2415
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:24:57",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "corner_r",
+      "height",
+      "length",
+      "notch_h",
+      "notch_w",
+      "wall",
+      "width"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "corner_r",
+          "height",
+          "length",
+          "notch_h",
+          "notch_w",
+          "wall",
+          "width"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "G0.C2.K1o.L2.S100x70x36.W3.5.T3.2.P7",
+        "wall_min_mm": 3.5
+      }
+    ],
+    "ms": 384.0
+  },
+  "signature": null
+}

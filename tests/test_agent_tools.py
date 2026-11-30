@@ -26,6 +26,8 @@ EXPECTED = [
     "atta_run",
     "atta_conjure",
     "atta_design",
+    "atta_assembly",
+    "atta_seed",
 ]
 
 
@@ -139,6 +141,8 @@ def test_success_envelope_and_lazy_engine_monkeypatch(monkeypatch):
     ("atta_preview", {"views": ["iso"]}),
     ("atta_deliver", {"formats": ["glb"]}),
     ("atta_run", {"steps": [{"tool": "atta_doctor"}]}),
+    ("atta_assembly", {"op": "mass_properties"}),
+    ("atta_seed", {"op": "search", "query": "gear"}),
 ])
 def test_all_twelve_handlers_dispatch(monkeypatch, name, args):
     calls = []
@@ -217,11 +221,11 @@ def test_timeout_is_enforced_when_requested(monkeypatch):
 def test_manifests_have_every_tool():
     from atta.agent import manifest
 
-    assert len(manifest("openai")) == 12
-    assert len(manifest("anthropic")) == 12
-    assert len(manifest("mcp")) == 12
+    assert len(manifest("openai")) == len(EXPECTED)
+    assert len(manifest("anthropic")) == len(EXPECTED)
+    assert len(manifest("mcp")) == len(EXPECTED)
     generic = manifest("generic")
     assert generic["name"] == "atta"
-    assert len(generic["tools"]) == 12
+    assert len(generic["tools"]) == len(EXPECTED)
     with pytest.raises(ValueError):
         manifest("bogus")

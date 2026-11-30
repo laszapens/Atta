@@ -9,16 +9,10 @@ Python（numpy）把几何算出来、量一遍、检查一遍，然后才去渲
 包围盒、体积、壁厚、拓扑这些实际数字，不用对着截图猜形状；交付之前也能先确认它是不是
 一个闭合实体。
 
-**当前版本：atta-1.2.3beta**（Python 侧 `1.2.3b1`，插件包 `1.2.3-beta.1`）。
-12 个工具、46 个 recipe、56+ 个 feature op、53 种材质。Blender 可选。
+**当前版本：atta-1.3.1beta（`blank-slate-monster`）**（Python 侧 `1.3.1b0`，插件包 `1.3.1-beta.0`）。
+14 个工具、0 个内核硬编码配方（纯白板内核）、**随仓附带 52 个本地 `ATTA-SEED v1` 认证种子**（完整保留全部 46 个旧版配方 + 4 个可复用 `macro` 局部特征基因 + 2 个 SE(3) `assembly` 装配）、70 个纯几何算子、20 种工业装配副、21 种 2D 约束草图约束、53 种材质。Blender 可选。
 
-这一版在 v1.2.3-geometry（46 个闭合 recipe、56+ op、692 条 corpus 全 12 类达标）基础上，
-新增了 3D 自交与封闭性计量（`SIR`/`DangEL`/`FluxEE`）、3D 模型对比（`chamfer_mm`/
-`hausdorff_p95_mm`/`volumetric_iou`）、2D DXF/SVG 工程图交付（`dxf`/`svg_drawing`）、
-声明式 2D 草图 `segments` 与 KCL 风格面 `tags`/`common_edge_of`、局部增量图编辑
-（`patch`/`preflight`）、`stability` 稳定性检查，以及 Antigravity 宿主一键安装。
-相机、贴图和外观拆到了独立的 `basid` 程序里（见 [BASID.md](docs/BASID.md)）。
-具体能力和已知限制见[发布说明](docs/RELEASE-1.2.3beta.md)。
+1.3.1beta 核心升级：纯白板内核 + 本地离线 [`ATTA-SEED v1`](docs/SEEDS.md) 种子库（`atta_seed` + 白板图 `$seed` 宏原位复用）、四通道非视觉 3D 感知（向量化 SEM/X-Ray CT、BVH 雷达/空腔声呐/FFT 对称谱、三轴 Reeb 信息素骨架、装配声呐）、声明式 Spec v3 控制流（`vars`/`when`/`repeat`/`macros` + 13 个工程算子）、零新依赖纯 NumPy/SciPy 2D 几何约束草图求解器（`sketch_2d`）、RBF/SLSQP/NSGA-II 白板多目标求解，以及 20 副稀疏 Lie SE(3) 高级装配分析（`atta_assembly`）。云端种子库与联网投稿功能暂缓开放，本版本保持纯本地离线稳健运行。完整说明见 [1.3.1beta 发布说明](docs/RELEASE-1.3.1beta.md)。
 
 ## 基本思路
 
@@ -106,6 +100,8 @@ closed=yes; genus=1; comps=1; convex=0.19; sym=y; holes~1; dih95=3.7
 | `atta_run` | 一次调用跑多步流程，用 `$prev` 串联上一步的 id。 |
 | `atta_conjure` | 根据原型表生成一套参数化构建方案（适合虚构题材），并记录参数来源。 |
 | `atta_design` | 检查设计规则和工艺约束（含 `stability`）。模型可能 verify 通过，但这里不通过。 |
+| `atta_assembly` | 高级 SE(3) 装配分析与修复（`mass_properties`、`sweep_motion`、`tolerance_stack`、`seat_contact`、`resolve_collisions`）。 |
+| `atta_seed` | 本地 `ATTA-SEED v1` 种子库（`search`/`inspect`/`sprout`/`eject`/`distill`/`gate`/`stats`/`delete`/`rebuild_index`），开箱自动挂载随仓 52 个本地种子。 |
 
 ## 不只是基本体
 

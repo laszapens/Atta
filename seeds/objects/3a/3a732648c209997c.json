@@ -1,0 +1,348 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "3a732648c209997c",
+  "seed_uri": "AS1:G7.C2.K1t.L8.S90x70x12.W2.1.T2.6.P7@3a732648c209997c~eNqdVc2O2zYQfhWCyCG71cqyd-0mRp8jl2Bh0NJYIiqRAkV5N7sQkEuu6bFoTwV66wP02Ldpg7xFZ4a0bDldH3qy6OF88_fNx2eZW9N5p7TxnVy_lzunGhDX4jbNxA-i0eb1gy58lYgKdFn5K5nIrlZ-4_HOPF3indfBIm7E4pq9r8RMmA3d6uR9IgvbILpcSzB5bbveAWKUYPpu4_oaKCre-lGbAu-0ynk0G4Thk_fgTFrbfu9g0yoDNVrxkmrQ71kqU9awKaCkQwE71dderm-XiWzUo1wv6YNiz_HDf2gJc1dbRSF6o_GqJN8Bk4TWVxOQ-SKCLO4iyJuXMJqGILj2CcQqIjAUIdymy8sYoZUTkO-zA8pdFmHo4xLKofmXcxkxcPRHhNz2eBwOU55gLNJDTw4tmad3l1Nh8kxA3o71rMZ6LnZ24IEDZrU2fV3jyUEHXB6ZnM2h68i1aDatC8V0eQWNwj-RQCp1kOsWUg9Ni0XBbD-nKy3klFhjCyQVfuxAeSQn8RGJ5UruX45xweFfWZIlz_IVPLaOWYN0QZov5IDc7fQTsNcrZibaQ9lDcvJXHO3kv8C64R7r0MR-21OwRNoWD1v7yLf_ZyrRzJkcdzPEj7bzxZ0YA-534i7NTjNswWhTnufItq11BaevTdsHNTkWFNzuo1-hdzvAmeYwKTGuPVHvfM3pZ-zbce0xr_wD22LaN1GOZgusK4jZjWi1z6vZ4grL0ahbfGTXp1PXk06iIHxruRZZ-mZJRj_JJm4Ksf3U6azzGHtBrRwOrQw7GhvSqNxZPDhokYY8bttstaF24C5Yg7awmqeRD4uOkHtFMTWty_NIpsksxvGMysyRA_pwlODSqbaSSUiJ28_zeGlD_oP8U5Kfc_6ETduXuO6sx0UNwv5-Oni8hwuA6eKjZSgz4JU4uYSEmETEKR9DTvm5HdvAaDvrGm7FGfXoQSGaZYEyK6bHPGMiLEjTcfCrbIhS9e3bRP7xhSH9jS_F6qj3JPKjaq-O4suKGzX0bTYEXeyCMPLMOVLg81pefIkpuakskgLO9rcs9n3TKIcVyneoMhodkBQiPLuidLquQfDrKx40kprXOm6XMoXgUgtRWaefrPGqFgdye1Vyo5V2KO0P9PIzGn4EdN7z8KzvgbX7yy9__f3Tn1_--Bm_v3789evvn__57RPNyVfabCIH5Xqn6g6GfwE_r8mb",
+  "template": {
+    "constraints": [
+      "frame * 3.0 < min(width, height)",
+      "slat_t * 1.5 < (height - 2*frame) / n_slats"
+    ],
+    "domain": "enclosure",
+    "genus_rules": [],
+    "kind": "part",
+    "name": "pattern.louvre_panel",
+    "params": {
+      "angle_deg": {
+        "default": 35,
+        "max": 55,
+        "min": 15,
+        "type": "float",
+        "unit": "deg"
+      },
+      "depth": {
+        "default": 12,
+        "max": 24,
+        "min": 8,
+        "type": "float",
+        "unit": "mm"
+      },
+      "frame": {
+        "default": 6,
+        "max": 12,
+        "min": 3.5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "height": {
+        "default": 70,
+        "max": 140,
+        "min": 40,
+        "type": "float",
+        "unit": "mm"
+      },
+      "n_slats": {
+        "default": 6,
+        "max": 12,
+        "min": 3,
+        "type": "int",
+        "unit": "count"
+      },
+      "slat_t": {
+        "default": 2.2,
+        "max": 4,
+        "min": 1.4,
+        "type": "float",
+        "unit": "mm"
+      },
+      "width": {
+        "default": 90,
+        "max": 160,
+        "min": 48,
+        "type": "float",
+        "unit": "mm"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "fdm_print",
+    "schema": "atta.recipe.template/v1",
+    "spec": {
+      "model": {
+        "features": [
+          {
+            "args": {
+              "center": [
+                0,
+                0,
+                {
+                  "$expr": "depth / 2"
+                }
+              ],
+              "size": [
+                {
+                  "$param": "width"
+                },
+                {
+                  "$param": "height"
+                },
+                {
+                  "$param": "depth"
+                }
+              ]
+            },
+            "id": "outer",
+            "op": "box"
+          },
+          {
+            "args": {
+              "center": [
+                0,
+                0,
+                {
+                  "$expr": "depth / 2"
+                }
+              ],
+              "size": [
+                {
+                  "$expr": "width - 2*frame"
+                },
+                {
+                  "$expr": "height - 2*frame"
+                },
+                {
+                  "$expr": "depth + 4.0"
+                }
+              ]
+            },
+            "id": "opening",
+            "op": "box"
+          },
+          {
+            "id": "border",
+            "inputs": [
+              "outer",
+              "opening"
+            ],
+            "op": "difference"
+          },
+          {
+            "args": {
+              "name": "slat",
+              "params": {
+                "ang": {
+                  "$param": "angle_deg"
+                },
+                "cy": {
+                  "$expr": "-(height/2 - frame - pitch/2) + i * pitch"
+                },
+                "cz": {
+                  "$expr": "depth / 2"
+                },
+                "d": {
+                  "$expr": "depth * 0.85"
+                },
+                "t": {
+                  "$param": "slat_t"
+                },
+                "w": {
+                  "$expr": "width - 2*frame + 2.0"
+                }
+              }
+            },
+            "id": "slats",
+            "op": "macro",
+            "repeat": {
+              "combine": "union",
+              "count": {
+                "$param": "n_slats"
+              },
+              "var": "i"
+            }
+          },
+          {
+            "id": "out",
+            "inputs": [
+              "border",
+              "slats"
+            ],
+            "op": "union"
+          }
+        ],
+        "kind": "graph",
+        "macros": {
+          "slat": {
+            "features": [
+              {
+                "args": {
+                  "size": [
+                    {
+                      "$param": "w"
+                    },
+                    {
+                      "$param": "t"
+                    },
+                    {
+                      "$param": "d"
+                    }
+                  ]
+                },
+                "id": "b",
+                "op": "box"
+              },
+              {
+                "args": {
+                  "rotate_deg": [
+                    {
+                      "$param": "ang"
+                    },
+                    0,
+                    0
+                  ],
+                  "translate": [
+                    0,
+                    {
+                      "$param": "cy"
+                    },
+                    {
+                      "$param": "cz"
+                    }
+                  ]
+                },
+                "id": "r",
+                "inputs": [
+                  "b"
+                ],
+                "op": "transform"
+              }
+            ],
+            "params": {
+              "ang": 35,
+              "cy": 0,
+              "cz": 6,
+              "d": 10,
+              "t": 2.5,
+              "w": 60
+            }
+          }
+        },
+        "params": {
+          "angle_deg": 35,
+          "depth": 12,
+          "frame": 6,
+          "height": 70,
+          "n_slats": 6,
+          "slat_t": 2.2,
+          "width": 90
+        },
+        "units": "mm",
+        "vars": {
+          "pitch": "(height - 2*frame) / n_slats"
+        }
+      },
+      "schema": "atta.spec/v3"
+    },
+    "summary": "Ventilation louvre grille panel with outer frame and angled horizontal slats",
+    "tags": [
+      "airflow",
+      "grille",
+      "louvre",
+      "panel",
+      "vent",
+      "百叶窗",
+      "通风栅"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "G7.C2.K1t.L8.S90x70x12.W2.1.T2.6.P7",
+    "vector": [
+      0.7518,
+      0.7104,
+      0.4275,
+      0.7778,
+      0.1333,
+      0.4208,
+      0.2208,
+      0.4208,
+      0.7,
+      0.3042,
+      1.0,
+      0.2646
+    ],
+    "metrics": {
+      "genus": 7,
+      "symmetry": "C2",
+      "cavity": "through_passage",
+      "cavity_code": "1t",
+      "max_layers": 8,
+      "hollow_ratio": 0.8421,
+      "size_mm": [
+        90.0,
+        70.0,
+        12.0
+      ],
+      "wall_min_mm": 2.14,
+      "tortuosity": 2.646,
+      "volume_mm3": 31813.923,
+      "area_mm2": 21993.121,
+      "components": 1,
+      "n_tris": 152,
+      "n_params": 7,
+      "bbox_fill": 0.4208,
+      "sphericity": 0.2208,
+      "convexity": 0.4208
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:25:38",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "angle_deg",
+      "depth",
+      "frame",
+      "height",
+      "n_slats",
+      "slat_t",
+      "width"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "angle_deg",
+          "depth",
+          "frame",
+          "height",
+          "n_slats",
+          "slat_t",
+          "width"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "G7.C2.K1t.L8.S90x70x12.W2.1.T2.6.P7",
+        "wall_min_mm": 2.14
+      }
+    ],
+    "ms": 325.3
+  },
+  "signature": null
+}

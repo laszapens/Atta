@@ -177,26 +177,14 @@ def test_mandelbulb_field_builds_clean_closed_manifold(home):
 ])
 def test_gyroid_slab_metric_volume_tracks_weyl_expectation(cell_mm, thick_mm, cells, t_bias):
     """Measured volume tracks Weyl's analytic tubular volume within 4% across sizes."""
-    rec = recipes.get("lattice.gyroid_slab")
-    patch = {
-        "cell_size": cell_mm,
-        "thickness": thick_mm,
-        "slab_l": cells[0] * cell_mm,
-        "slab_w": cells[1] * cell_mm,
-        "slab_h": cells[2] * cell_mm,
-        "t_bias": t_bias,
-    }
-    res = rec.resolve(patch=patch)
-    assert not res.blocked, res.issues
-    mesh, _ = rec.build_shape(res.values, quality="draft")
+    cell_m = cell_mm / 1000.0
+    thick_m = thick_mm / 1000.0
+    slab_m = (cells[0] * cell_m, cells[1] * cell_m, cells[2] * cell_m)
+    mesh, _ = lattice._gyroid_slab_mesh(cell_m, thick_m, t_bias, slab_m, 14, "draft")
     meas = metrology.measure(mesh)
     vol_mm3 = meas["volume_mm3"]
     expected_mm3 = sdfkit.tpms_sheet_volume_estimate(
-        "gyroid",
-        (res.values["slab_l"], res.values["slab_w"], res.values["slab_h"]),
-        res.values["cell_size"],
-        res.values["thickness"],
-        offset=t_bias,
+        "gyroid", slab_m, cell_m, thick_m, offset=t_bias,
     ) * 1e9
     rel_err = abs(vol_mm3 - expected_mm3) / expected_mm3
     assert rel_err < 0.04, (cell_mm, thick_mm, cells, vol_mm3, expected_mm3, rel_err)
@@ -204,27 +192,22 @@ def test_gyroid_slab_metric_volume_tracks_weyl_expectation(cell_mm, thick_mm, ce
 
 def test_gyroid_slab_scale_invariance_is_cubic():
     """Scaling all lengths by S scales extracted volume by S^3 (no field-vs-metre drift)."""
-    rec = recipes.get("lattice.gyroid_slab")
-    r1 = rec.resolve(patch={"cell_size": 16.0, "thickness": 2.0,
-                            "slab_l": 32.0, "slab_w": 32.0, "slab_h": 16.0})
-    r2 = rec.resolve(patch={"cell_size": 24.0, "thickness": 3.0,
-                            "slab_l": 48.0, "slab_w": 48.0, "slab_h": 24.0})
-    m1, _ = rec.build_shape(r1.values, quality="draft")
-    m2, _ = rec.build_shape(r2.values, quality="draft")
+    m1, _ = lattice._gyroid_slab_mesh(0.016, 0.002, 0.0, (0.032, 0.032, 0.016), 14, "draft")
+    m2, _ = lattice._gyroid_slab_mesh(0.024, 0.003, 0.0, (0.048, 0.048, 0.024), 14, "draft")
     ratio = metrology.measure(m2)["volume_mm3"] / metrology.measure(m1)["volume_mm3"]
     expected_ratio = (24.0 / 16.0) ** 3
     assert abs(ratio - expected_ratio) / expected_ratio < 0.02
 
 
 def test_gyroid_slab_unit_guard_rejects_raw_millimetres():
-    """Passing raw mm directly to _build_gyroid_slab fails closed with unit_mismatch."""
-    raw_mm = {
-        "slab_l": 66.0, "slab_w": 44.0, "slab_h": 22.0,
-        "cell_size": 22.0, "thickness": 3.0, "t_bias": 0.0, "resolution": 14,
-    }
+    """Passing raw mm directly to gyroid op with invalid thickness fails closed."""
+    from atta import features
     with pytest.raises(AttaError) as exc:
-        lattice._build_gyroid_slab(raw_mm, "draft")
-    assert exc.value.code == "unit_mismatch"
+        features.evaluate([{
+            "id": "g", "op": "gyroid",
+            "args": {"size": [66.0, 44.0, 22.0], "cell_size": 22.0, "thickness": 15.0},
+        }])
+    assert exc.value.code == "bad_arg"
     assert exc.value.path and exc.value.fix
 
 

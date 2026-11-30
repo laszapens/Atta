@@ -1,0 +1,312 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "b19edaf70b5dc5b4",
+  "seed_uri": "AS1:A3M4.Cinf.S84x84x21.P4@b19edaf70b5dc5b4~eNrlVb1u2zAQfhWB6NAf24mtxE2Ern2CjoEh0NRJIsIfgaQSO4aHDmnRoWPXLh07NECfyf15ix4lWrEaI0XRLkWhheQdv-_uu-NpRZhW1hnKlbMkOSNzbSA10bNI1w4Mrh5Hh6PphMwGJNMS3UhCclHzjAxIAaq2qakF-Kvocc5VhnZqLci5WKKLohKaEznKBVUFpHMtXFpRbtBaUUMl3l0FWr_KIKe1cCQZTwdE0gVJ4gkuPPHJgLhlBU0EmjoEqBVHTyIlWQ9IIHA9lNMAMj4JIMf3gxTUnoP7CSQOINOAMR79AiWI1wM5mgSUp8cBZjK9D2Xd6AMK96oWAncGLPgqrbzJaAYWN4QplsZ0wS1et6wESb3gztGRAcYrGDmQlaAODi7G3qUC5uOSOgPhF3eLJtHZV3RFPNScWkhbbdE2x5NWI9xwf1F61EoblzbEGEh6tT2Z756EVNlSIKPhjAqUah8HFbzwfUaV475FhMBI91JPcKXzHGVJUbLkcDTZCSWnDNKrJ7uxtEfD22BQGAVdGB2693W6ug2ppYv_PNOO4p4k9zAf_aVEZ01Tuba6OV8AojtTAza-oVXp-yEH6mqzbQBTNO-zBF6UzaN40DzapmXDc8NuNDTjte2Zt08ArRYKCc18iafrkFHGLfM5VZ1OYFqRAiPDG3iUnB0O8Jvt5QhTAzFdaXRdlG0yWw4MwQuoqrqdbQ3nLJCWWng9tr79DvQvwHAsW0KsA2jL99sKdbOkrxAsKnMrUDNgTyf_ik5d_-5IxHRVhaj-8y7qvdy7TTRrB7zt_hP9ee1H88FF3BhqKalZoiUe-gcbvXj-MH409JBZ5C65GrY0EVVZ1NYkso6y8-iSuzK6AqMj7lPPAX8hzIfjaNHEvzPomcaRRf3Y6YLu6mvBT7vNp1ebm5eb9x-_vnmN2y-f322ub759uP5-_dZr4Equ0lBqkuRUWFj_ANOAvcY",
+  "template": {
+    "constraints": [
+      "bore_r < outer_r * 0.62"
+    ],
+    "domain": "fluid",
+    "genus_rules": [],
+    "kind": "assembly",
+    "name": "asm.flange_bolt_pair",
+    "params": {
+      "bore_r": {
+        "default": 16,
+        "max": 32,
+        "min": 8,
+        "type": "float",
+        "unit": "mm"
+      },
+      "flange_t": {
+        "default": 9,
+        "max": 18,
+        "min": 5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "gasket_t": {
+        "default": 3,
+        "max": 6,
+        "min": 1.5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "outer_r": {
+        "default": 42,
+        "max": 75,
+        "min": 26,
+        "type": "float",
+        "unit": "mm"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "cnc_3axis",
+    "schema": "atta.recipe.template/v1",
+    "spec": {
+      "model": {
+        "kind": "assembly",
+        "mates": [
+          {
+            "a": "base_flange",
+            "b": "gasket",
+            "id": "m1",
+            "port_a": "axis_z",
+            "port_b": "axis_z",
+            "type": "cylindrical"
+          },
+          {
+            "a": "base_flange",
+            "align": "antiparallel",
+            "b": "gasket",
+            "id": "m2",
+            "offset_mm": 0.2,
+            "port_a": "face_z+",
+            "port_b": "face_z-",
+            "type": "plane"
+          },
+          {
+            "a": "gasket",
+            "b": "top_flange",
+            "id": "m3",
+            "port_a": "axis_z",
+            "port_b": "axis_z",
+            "type": "cylindrical"
+          },
+          {
+            "a": "gasket",
+            "align": "antiparallel",
+            "b": "top_flange",
+            "id": "m4",
+            "offset_mm": 0.2,
+            "port_a": "face_z+",
+            "port_b": "face_z-",
+            "type": "plane"
+          }
+        ],
+        "parts": [
+          {
+            "fixed": true,
+            "graph": {
+              "features": [
+                {
+                  "args": {
+                    "height": {
+                      "$param": "flange_t"
+                    },
+                    "radius": {
+                      "$param": "outer_r"
+                    },
+                    "segments": 36
+                  },
+                  "id": "disc",
+                  "op": "cylinder"
+                },
+                {
+                  "args": {
+                    "center": [
+                      0,
+                      0,
+                      0
+                    ],
+                    "radius": {
+                      "$param": "bore_r"
+                    },
+                    "through": true
+                  },
+                  "id": "out",
+                  "inputs": [
+                    "disc"
+                  ],
+                  "op": "hole"
+                }
+              ]
+            },
+            "id": "base_flange",
+            "material": "steel"
+          },
+          {
+            "graph": {
+              "features": [
+                {
+                  "args": {
+                    "height": {
+                      "$param": "gasket_t"
+                    },
+                    "radius": {
+                      "$expr": "outer_r * 0.92"
+                    },
+                    "segments": 36
+                  },
+                  "id": "disc",
+                  "op": "cylinder"
+                },
+                {
+                  "args": {
+                    "center": [
+                      0,
+                      0,
+                      0
+                    ],
+                    "radius": {
+                      "$param": "bore_r"
+                    },
+                    "through": true
+                  },
+                  "id": "out",
+                  "inputs": [
+                    "disc"
+                  ],
+                  "op": "hole"
+                }
+              ]
+            },
+            "id": "gasket",
+            "material": "copper"
+          },
+          {
+            "graph": {
+              "features": [
+                {
+                  "args": {
+                    "height": {
+                      "$param": "flange_t"
+                    },
+                    "radius": {
+                      "$param": "outer_r"
+                    },
+                    "segments": 36
+                  },
+                  "id": "disc",
+                  "op": "cylinder"
+                },
+                {
+                  "args": {
+                    "center": [
+                      0,
+                      0,
+                      0
+                    ],
+                    "radius": {
+                      "$param": "bore_r"
+                    },
+                    "through": true
+                  },
+                  "id": "out",
+                  "inputs": [
+                    "disc"
+                  ],
+                  "op": "hole"
+                }
+              ]
+            },
+            "id": "top_flange",
+            "material": "steel"
+          }
+        ],
+        "units": "mm"
+      },
+      "schema": "atta.spec/v3"
+    },
+    "summary": "3-part SE(3)-mated twin-flange and gasket stack with zero interference",
+    "tags": [
+      "assembly",
+      "coaxial",
+      "flange",
+      "gasket",
+      "se3",
+      "密封垫片",
+      "法兰装配"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "A3M4.Cinf.S84x84x21.P4",
+    "vector": [
+      0.7404,
+      0.7404,
+      0.5182,
+      1.0,
+      0.2548,
+      0.6385,
+      0.2977,
+      0.817,
+      0.3,
+      1.0,
+      1.0,
+      0.2516
+    ],
+    "metrics": {
+      "genus": 3,
+      "symmetry": "Cinf",
+      "cavity": "through_passage",
+      "cavity_code": "1t",
+      "max_layers": 3,
+      "hollow_ratio": 1.0,
+      "size_mm": [
+        84.0,
+        84.0,
+        21.4
+      ],
+      "wall_min_mm": 4.66,
+      "tortuosity": 2.516,
+      "volume_mm3": 96405.497,
+      "area_mm2": 34157.669,
+      "components": 3,
+      "n_tris": 1008,
+      "n_params": 4,
+      "bbox_fill": 0.6385,
+      "sphericity": 0.2977,
+      "convexity": 0.817,
+      "n_parts": 3,
+      "n_mates": 4
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:29:27",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "bore_r",
+      "flange_t",
+      "gasket_t",
+      "outer_r"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "bore_r",
+          "flange_t",
+          "gasket_t",
+          "outer_r"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "A3M4.Cinf.S84x84x21.P4",
+        "wall_min_mm": 4.66
+      }
+    ],
+    "ms": 3249.9
+  },
+  "signature": null
+}

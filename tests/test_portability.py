@@ -306,7 +306,14 @@ def test_deliver_reports_what_works_without_blender(monkeypatch):
     rt = importlib.import_module("atta.blender.runtime")
     monkeypatch.setattr(rt, "find_blender", lambda: None)
     monkeypatch.setattr(rt, "_VERSION_CACHE", {})
-    out = engine.model(recipe="product.mug", quality="draft")
+    box_spec = {
+        "schema": "atta.spec/v3",
+        "name": "no_blender_box",
+        "model": {"kind": "graph", "features": [
+            {"id": "b", "op": "box", "args": {"size": [30, 30, 20]}},
+        ]},
+    }
+    out = engine.model(spec=box_spec, quality="draft")
     result = engine.deliver(model_id=out["model_id"], formats=["glb"])
     # deliver returns a structured failure value for a missing backend
     assert result.get("ok") is False or result.get("status") in ("failed", "partial")

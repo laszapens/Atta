@@ -31,7 +31,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 
 import numpy as np
 
@@ -44,6 +44,8 @@ MATE_TYPES = (
     "coincident", "concentric", "axis", "plane", "distance", "angle",
     "tangent", "gear", "insert", "parallel", "perpendicular", "lock",
     "point_on_plane",
+    "hinge", "slider", "ball_joint", "cylindrical", "slot", "screw",
+    "rack_pinion",
 )
 
 _DEFAULT_MATE_PORTS = {
@@ -60,6 +62,13 @@ _DEFAULT_MATE_PORTS = {
     "perpendicular": ("axis_z", "axis_z"),
     "lock": ("center", "center"),
     "point_on_plane": ("center", "center"),
+    "hinge": ("axis_z", "axis_z"),
+    "slider": ("axis_z", "axis_z"),
+    "ball_joint": ("center", "center"),
+    "cylindrical": ("axis_z", "axis_z"),
+    "slot": ("center", "center"),
+    "screw": ("axis_z", "axis_z"),
+    "rack_pinion": ("axis_z", "axis_z"),
 }
 
 _TRAVEL_M = 0.5          # free parts may move ±500 mm from their initial pose
@@ -215,14 +224,14 @@ class PortFrame:
 # ------------------------------------------------------------------ part load
 
 def _part_source(part: Mapping) -> tuple[str, dict]:
-    for key in ("recipe", "graph", "spec", "model_id"):
+    for key in ("recipe", "graph", "spec", "model_id", "subassembly"):
         if part.get(key) is not None:
             return key, dict(part)
     raise AttaError(
         "assembly_part_source",
-        "part %r has no recipe/graph/spec/model_id" % (part.get("id"),),
+        "part %r has no recipe/graph/spec/model_id/subassembly" % (part.get("id"),),
         path="parts",
-        fix="give each part a recipe (with params) or an inline graph",
+        fix="give each part an inline graph, subassembly, spec, model_id, or external recipe",
     )
 
 
@@ -245,12 +254,17 @@ def _part_spec_doc(part: Mapping) -> dict:
             "output": graph.get("output"),
             "segments": graph.get("segments"),
             "params": dict(part.get("params", graph.get("params")) or {}),
+            "vars": graph.get("vars"),
+            "macros": graph.get("macros"),
         }
     if source == "spec":
         spec = dict(part["spec"] or {})
         # Accept either a model object ({kind, ...}) or a full Spec v3
         # document ({schema, model: {...}}).
         return dict(spec.get("model") or spec)
+    if source == "subassembly":
+        sub = dict(part["subassembly"] or {})
+        return {"kind": "subassembly", "model": sub.get("model") or sub}
     # model_id: the referenced record is resolved by the engine before build;
     # storing the spec keeps the assembly rebuildable.
     return {"kind": "model_id", "id": str(part["model_id"])}
@@ -281,11 +295,15 @@ def _build_part_mesh(part_spec: dict, *, quality: str,
             params=part_spec.get("params") or {},
             units=part_spec.get("units") or "mm",
             output=part_spec.get("output"),
+            vars=part_spec.get("vars"),
+            macros=part_spec.get("macros"),
         )
         return mesh, {"kind": "graph", "features": part_spec.get("features"),
                       "units": part_spec.get("units") or "mm",
                       "output": part_spec.get("output"),
-                      "params": part_spec.get("params") or {}}
+                      "params": part_spec.get("params") or {},
+                      "vars": part_spec.get("vars"),
+                      "macros": part_spec.get("macros")}
     if kind == "model_id":
         rec = state.get(str(part_spec.get("id")), root=root)
         if not rec:
@@ -312,8 +330,30 @@ def _build_part_mesh(part_spec: dict, *, quality: str,
         raise AttaError("assembly_model_kind",
                         "model %r is not a recipe or graph" % part_spec.get("id"),
                         path="parts", fix="use an inline part spec instead")
+    if kind == "subassembly":
+        sub_model = dict(part_spec.get("model") or {})
+        sub_spec = {"schema": "atta.spec/v3", "model": {**sub_model, "kind": "assembly"}}
+        built_sub = build(sub_spec, quality=quality, root=root)
+        mesh = built_sub["mesh"].copy()
+        # Promote child ports in subassembly-local coordinates as "child_id.port_name"
+        promoted_ports: dict[str, dict] = {}
+        for cid, cpart in built_sub["parts"].items():
+            cpose = cpart.pose
+            for pname, cport in cpart.ports.items():
+                promoted_ports[f"{cid}.{pname}"] = {
+                    "origin": cpose.point(cport.origin).tolist(),
+                    "axis": _unit(cpose.direction(cport.axis)).tolist(),
+                    "normal": _unit(cpose.direction(cport.normal)).tolist(),
+                    "radius": float(cport.radius),
+                    "kind": cport.kind,
+                    "x_axis": (_unit(cpose.direction(cport.x_axis)).tolist()
+                               if cport.x_axis is not None else None),
+                }
+        mesh.meta["_subassembly_ports"] = promoted_ports
+        return mesh, {"kind": "subassembly", "part_count": len(built_sub["parts"]),
+                      "status": built_sub["status"]}
     raise AttaError("assembly_part_kind", "unknown part kind %r" % kind,
-                    path="parts", fix="use recipe, graph or model_id")
+                    path="parts", fix="use graph, subassembly, model_id, or recipe")
 
 
 def _auto_ports(mesh: Mesh) -> dict[str, Port]:
@@ -370,6 +410,17 @@ def _ports_for(part_spec: Mapping, mesh: Mesh) -> dict[str, Port]:
         err = errors[0]
         raise AttaError(err["code"], err["message"], path=err["path"], fix=err["fix"])
     ports = _auto_ports(mesh)
+    for sp_name, sp_info in (mesh.meta.get("_subassembly_ports") or {}).items():
+        ports[sp_name] = Port(
+            name=sp_name,
+            origin=np.asarray(sp_info["origin"], dtype=np.float64),
+            axis=_unit(sp_info["axis"]),
+            normal=_unit(sp_info["normal"]),
+            radius=float(sp_info.get("radius", 0.0)),
+            kind=str(sp_info.get("kind", "axis")),
+            x_axis=(np.asarray(sp_info["x_axis"], dtype=np.float64)
+                    if sp_info.get("x_axis") is not None else None),
+        )
     for raw in declared:
         port = _declared_port(raw)
         ports[port.name] = port
@@ -414,8 +465,37 @@ def _default_ports(mate: Mapping, typ: str) -> tuple[str, str]:
     return _DEFAULT_MATE_PORTS.get(typ, ("center", "center"))
 
 
+_PERCEPTUAL_PORT_NAMES = {
+    "cavity_center",
+    "bore_x+", "bore_x-", "bore_y+", "bore_y-", "bore_z+", "bore_z-",
+}
+
+
+def _ensure_perceptual_port(part: Part, port_name: str) -> Port | None:
+    """Lazily synthesize cavity/bore ports via internal sonar when referenced."""
+    if port_name not in _PERCEPTUAL_PORT_NAMES:
+        return None
+    if part.ports.get(port_name) is not None:
+        return part.ports[port_name]
+    from . import assembly_perception
+    discovered = assembly_perception.discover_perceptual_ports(part.mesh)
+    for pname, info in discovered.items():
+        if pname not in part.ports:
+            part.ports[pname] = Port(
+                name=pname,
+                origin=np.asarray(info["origin_m"], dtype=np.float64),
+                axis=_unit(info["axis"]),
+                normal=_unit(info["normal"]),
+                radius=float(info["radius_m"]),
+                kind=str(info["kind"]),
+            )
+    return part.ports.get(port_name)
+
+
 def _frame_for(part: Part, port_name: str) -> PortFrame:
     port = part.ports.get(port_name)
+    if port is None:
+        port = _ensure_perceptual_port(part, port_name)
     if port is None:
         raise AttaError(
             "unknown_port",
@@ -439,7 +519,15 @@ def _frame_for(part: Part, port_name: str) -> PortFrame:
 
 def _attachment_pose(source: Part, target: Part, attach: Mapping) -> Pose:
     """Place source local frame at target world frame with a proper rotation."""
-    source_port = source.ports[str(attach["source_port"])]
+    src_name = str(attach["source_port"])
+    source_port = source.ports.get(src_name) or _ensure_perceptual_port(source, src_name)
+    if source_port is None:
+        raise AttaError(
+            "unknown_port",
+            "part %r has no port %r" % (source.id, src_name),
+            path="attachments",
+            fix="available ports: %s" % ", ".join(sorted(source.ports)),
+        )
     target_frame = _frame_for(target, str(attach["target_port"]))
     turn = euler_xyz_matrix([0, 0, float(attach.get("roll_deg", 0.0))])
     if attach.get("facing", "opposite") == "opposite":
@@ -585,6 +673,114 @@ def _mate_rows(mate: Mapping, fa: PortFrame, fb: PortFrame, L: float,
             cur_t = fa.axes.T @ d
             add(*(cur_t - rel_t))
             add(*(_rot_error(cur_R @ rel_R.T) * L))
+    elif typ == "hinge":
+        # Revolute joint: coincident origin (with optional axial offset) + collinear axis (1 rot DOF).
+        add(*(d - za * off))
+        add(*(np.cross(za, zb) * L))
+        want_dot = -1.0 if align in ("antiparallel", "opposite", "flip") else 1.0
+        add((float(np.dot(za, zb)) - want_dot) * L)
+        # Signed hinge angle around za between fa.axes[:,0] and fb.axes[:,0]
+        xa, ya = fa.axes[:, 0], fa.axes[:, 1]
+        xb = fb.axes[:, 0]
+        theta = math.atan2(float(np.dot(xb, ya)), float(np.dot(xb, xa)))
+        if "value_deg" in mate or "angle_deg" in mate:
+            tgt_rad = math.radians(float(mate.get("value_deg", mate.get("angle_deg", 0.0))))
+            err_ang = math.atan2(math.sin(theta - tgt_rad), math.cos(theta - tgt_rad))
+            add(err_ang * L)
+        else:
+            if "angle_min_deg" in mate:
+                lo_rad = math.radians(float(mate["angle_min_deg"]))
+                add(max(0.0, lo_rad - theta) * L)
+            if "angle_max_deg" in mate:
+                hi_rad = math.radians(float(mate["angle_max_deg"]))
+                add(max(0.0, theta - hi_rad) * L)
+    elif typ == "slider":
+        # Prismatic joint: collinear axis + locked roll + free translation along za (1 trans DOF).
+        perp = d - za * float(np.dot(d, za))
+        add(*perp)
+        add(*(np.cross(za, zb) * L))
+        want_dot = -1.0 if align in ("antiparallel", "opposite", "flip") else 1.0
+        add((float(np.dot(za, zb)) - want_dot) * L)
+        # Lock roll about za: align local x_axis of A and B
+        xa, ya, xb = fa.axes[:, 0], fa.axes[:, 1], fb.axes[:, 0]
+        roll_err = math.atan2(float(np.dot(xb, ya)), float(np.dot(xb, xa)))
+        add(roll_err * L)
+        s = float(np.dot(d, za))
+        if "offset_mm" in mate or "offset" in mate:
+            add(s - off)
+        else:
+            if "travel_min_mm" in mate:
+                lo_m = float(mate["travel_min_mm"]) / 1000.0
+                add(max(0.0, lo_m - s))
+            if "travel_max_mm" in mate:
+                hi_m = float(mate["travel_max_mm"]) / 1000.0
+                add(max(0.0, s - hi_m))
+    elif typ == "ball_joint":
+        # Spherical joint: coincident pivot, 3 rotational DOFs + optional cone limit.
+        add(*d)
+        if "cone_limit_deg" in mate:
+            lim = math.radians(max(0.0, float(mate["cone_limit_deg"])))
+            dot = max(-1.0, min(1.0, float(np.dot(za, zb))))
+            ang = math.acos(dot)
+            add(max(0.0, ang - lim) * L)
+    elif typ == "cylindrical":
+        # 2-DOF joint: collinear axis, free axial slide & spin + optional travel limits.
+        perp = d - za * float(np.dot(d, za))
+        add(*perp)
+        add(*(np.cross(za, zb) * L))
+        if align in ("parallel", "same"):
+            add((float(np.dot(za, zb)) - 1.0) * L)
+        elif align in ("antiparallel", "opposite", "flip"):
+            add((float(np.dot(za, zb)) + 1.0) * L)
+        s = float(np.dot(d, za))
+        if "travel_min_mm" in mate:
+            lo_m = float(mate["travel_min_mm"]) / 1000.0
+            add(max(0.0, lo_m - s))
+        if "travel_max_mm" in mate:
+            hi_m = float(mate["travel_max_mm"]) / 1000.0
+            add(max(0.0, s - hi_m))
+    elif typ == "slot":
+        # Pin-in-slot: origin of B lies on segment [0, length_mm] along port A's local X (or slot_axis).
+        slot_len = max(0.0, float(mate.get("length_mm", mate.get("slot_length_mm", 20.0))) / 1000.0)
+        slot_ax_name = str(mate.get("slot_axis") or "x").strip().lower()
+        idx_s = {"x": 0, "y": 1, "z": 2}.get(slot_ax_name, 0)
+        sx = fa.axes[:, idx_s]
+        u = float(np.dot(d, sx))
+        perp = d - sx * u
+        add(*perp)
+        add(max(0.0, -u))
+        add(max(0.0, u - slot_len))
+        if align in ("parallel", "same", "antiparallel", "opposite", "flip"):
+            add(*(np.cross(za, zb) * L))
+            want_dot = 1.0 if align in ("parallel", "same") else -1.0
+            add((float(np.dot(za, zb)) - want_dot) * L)
+    elif typ == "screw":
+        # Helical joint: collinear axis + coupled translation z = offset + pitch * theta / (2*pi).
+        perp = d - za * float(np.dot(d, za))
+        add(*perp)
+        add(*(np.cross(za, zb) * L))
+        want_dot = -1.0 if align in ("antiparallel", "opposite", "flip") else 1.0
+        add((float(np.dot(za, zb)) - want_dot) * L)
+        pitch_m = float(mate.get("pitch_mm", 2.0)) / 1000.0
+        xa, ya, xb = fa.axes[:, 0], fa.axes[:, 1], fb.axes[:, 0]
+        theta = math.atan2(float(np.dot(xb, ya)), float(np.dot(xb, xa)))
+        s = float(np.dot(d, za))
+        add(s - (off + pitch_m * (theta / (2.0 * math.pi))))
+    elif typ == "rack_pinion":
+        # Rack linear travel along fa.axes[:,0] coupled to pinion rotation about fb.axis:
+        # s - offset = pitch_radius * theta (and pinion axis perpendicular to rack travel).
+        r_pitch = float(mate.get("pitch_radius_mm", max(fb.radius * 1000.0, 10.0))) / 1000.0
+        rack_dir = fa.axes[:, 0]
+        add(float(np.dot(rack_dir, zb)) * L)
+        # Maintain radial center distance along fa.normal if specified
+        if "center_distance_mm" in mate:
+            cd_m = float(mate["center_distance_mm"]) / 1000.0
+            add(float(np.dot(d, na)) - cd_m)
+        s = float(np.dot(d, rack_dir))
+        # Pinion angle relative to rack normal
+        xb, yb = fb.axes[:, 0], fb.axes[:, 1]
+        theta = math.atan2(float(np.dot(na, yb)), float(np.dot(na, xb)))
+        add((s - off) - r_pitch * theta)
     else:  # pragma: no cover - _mate_type guards this
         add(0.0)
     return rows
@@ -667,22 +863,85 @@ def _apply_x(parts: list[Part], free: list[Part], x: np.ndarray) -> dict[str, Pa
     return out
 
 
+def _apply_lie_delta(parts: list[Part], free: list[Part], base_poses: list[Pose],
+                     dx: np.ndarray) -> dict[str, Part]:
+    """Apply tangent-space SE(3) perturbation ``(dt, drot)`` around ``base_poses``."""
+    out = {}
+    index = {p.id: i for i, p in enumerate(free)}
+    for part in parts:
+        if part.fixed:
+            out[part.id] = part
+            continue
+        i = index[part.id]
+        block = dx[i * 6:(i + 1) * 6]
+        bp = base_poses[i]
+        p = Part(part.id, part.mesh, part.local_bbox, part.ports,
+                 Pose(t=bp.t + block[:3], R=bp.R @ rotvec_matrix(block[3:])),
+                 part.fixed, part.spec, part.material, part.quality)
+        out[part.id] = p
+    return out
+
+
+def _build_jac_sparsity(free: list[Part], spans: list[dict], n_prior: int):
+    """Exact sparse connectivity matrix for SciPy TRF (enables 50+ part assemblies)."""
+    from scipy.sparse import lil_matrix
+
+    n_cols = 6 * len(free)
+    n_mate_rows = spans[-1]["span"][1] if spans else 0
+    n_rows = n_mate_rows + n_prior
+    if n_rows == 0 or n_cols == 0:
+        return None
+    free_idx = {p.id: i for i, p in enumerate(free)}
+    S = lil_matrix((n_rows, n_cols), dtype=np.int8)
+    for entry in spans:
+        lo_r, hi_r = entry["span"]
+        for pid in (entry["a"], entry["b"]):
+            col_i = free_idx.get(pid)
+            if col_i is not None:
+                S[lo_r:hi_r, col_i * 6:(col_i + 1) * 6] = 1
+    for i in range(n_prior):
+        if i < n_cols:
+            S[n_mate_rows + i, i] = 1
+    return S.tocsr()
+
+
+def _conflict_attribution(parts: list[Part], mates: list[dict],
+                          tol_mm: float, L: float) -> list[dict]:
+    """Leave-one-out conflict attribution: identify which mates cause infeasibility."""
+    if len(mates) <= 1 or len(mates) > 24:
+        return []
+    suspects = []
+    for drop_i, dropped in enumerate(mates):
+        sub_mates = [m for k, m in enumerate(mates) if k != drop_i]
+        sub_res = solve_poses(parts, sub_mates, max_nfev=80, tol_mm=tol_mm,
+                              _allow_conflict_analysis=False, _multi_start=False)
+        suspects.append({
+            "mate_id": str(dropped.get("id") or f"mate_{drop_i}"),
+            "type": str(dropped.get("type") or ""),
+            "residual_without_mm": float(sub_res["worst_residual_mm"]),
+            "resolves_conflict": bool(sub_res["worst_residual_mm"] <= tol_mm),
+        })
+    suspects.sort(key=lambda r: (0 if r["resolves_conflict"] else 1, r["residual_without_mm"]))
+    return suspects[:5]
+
+
 def solve_poses(parts_in: list[Part], mates: list[dict], *,
                 max_nfev: int = 200, tol_mm: float = 0.01,
-                verbose: bool = False) -> dict:
-    """Solve free part poses; return poses, mate residuals, DOF and status."""
+                verbose: bool = False,
+                _multi_start: bool = True,
+                _allow_conflict_analysis: bool = True) -> dict:
+    """Monster SE(3) Lie-algebra pose solver (sparse Jacobian, re-centering, closed-loop multi-start)."""
     if not parts_in:
         raise AttaError("assembly_empty", "assembly has no parts",
                         path="parts", fix="add at least one part")
-    parts = [Part(p.id, p.mesh, p.local_bbox, p.ports, p.pose, p.fixed,
+    parts = [Part(p.id, p.mesh, p.local_bbox, p.ports,
+                  Pose(p.pose.t.copy(), p.pose.R.copy()), p.fixed,
                   p.spec, p.material, p.quality) for p in parts_in]
-    # Anchor the first part when the spec forgot to fix one.
     if not any(p.fixed for p in parts):
         parts[0].fixed = True
     L = _characteristic_length({p.id: p for p in parts})
     part_map = {p.id: p for p in parts}
 
-    # Capture the initial relative pose for `lock` mates.
     for mate in mates:
         if str(mate.get("type") or "").lower() != "lock":
             continue
@@ -694,70 +953,120 @@ def solve_poses(parts_in: list[Part], mates: list[dict], *,
         mate["_initial_rel"] = (fa.axes.T @ (fb.origin - fa.origin),
                                 fa.axes.T @ fb.axes)
 
-    x0, free, _ = _pack(parts)
-    lo = np.empty_like(x0)
-    hi = np.empty_like(x0)
-    for i in range(len(free)):
-        lo[i * 6:i * 6 + 3] = x0[i * 6:i * 6 + 3] - _TRAVEL_M
-        hi[i * 6:i * 6 + 3] = x0[i * 6:i * 6 + 3] + _TRAVEL_M
-        lo[i * 6 + 3:i * 6 + 6] = -_ROT_LIMIT
-        hi[i * 6 + 3:i * 6 + 6] = _ROT_LIMIT
+    free = [p for p in parts if not p.fixed]
+    init_poses = [Pose(p.pose.t.copy(), p.pose.R.copy()) for p in free]
+    tol = max(1e-9, float(tol_mm) / 1000.0)
 
-    def base_rows(x, *, weighted=True):
-        mapped = _apply_x(parts, free, x)
-        rows, spans = mate_residuals(mates, mapped, L=L, weighted=weighted)
-        return rows, spans, mapped
+    def _run_lie_solve(seed_poses: list[Pose], budget: int, loss: str = "soft_l1") -> tuple[list[Pose], dict, float]:
+        from scipy.optimize import least_squares
 
-    def residuals(x):
-        rows, _, _ = base_rows(x)
-        prior = []
-        for i, part in enumerate(free):
-            t0 = part.pose.t
-            r0 = matrix_rotvec(part.pose.R)
-            prior.extend((x[i * 6:i * 6 + 3] - t0) * _PRIOR_T)
-            prior.extend((x[i * 6 + 3:i * 6 + 6] - r0) * _PRIOR_R)
-        return np.concatenate([rows, np.asarray(prior, dtype=np.float64)]) \
-            if prior else rows
+        cur_poses = [Pose(bp.t.copy(), bp.R.copy()) for bp in seed_poses]
+        total_nfev = 0
+        last_info: dict[str, Any] = {"status": "ok", "nfev": 0, "method": "lie_se3"}
 
-    solved_x = x0
-    info = {"status": "ok", "nfev": 0, "method": "initial"}
-    if len(free) and mates:
-        try:
-            from scipy.optimize import least_squares
+        # Up to 2 Lie-tangent re-centering passes so rotations > pi have zero singularity
+        for _pass in range(2):
+            dx0 = np.zeros(6 * len(free), dtype=np.float64)
+            lo = np.empty_like(dx0)
+            hi = np.empty_like(dx0)
+            for i in range(len(free)):
+                lo[i * 6:i * 6 + 3] = -max(_TRAVEL_M, 5.0 * L)
+                hi[i * 6:i * 6 + 3] = max(_TRAVEL_M, 5.0 * L)
+                lo[i * 6 + 3:i * 6 + 6] = -_ROT_LIMIT
+                hi[i * 6 + 3:i * 6 + 6] = _ROT_LIMIT
+
+            # Probe spans once for exact sparse Jacobian pattern
+            probe_rows, spans = mate_residuals(
+                mates, _apply_lie_delta(parts, free, cur_poses, dx0), L=L, weighted=True
+            )
+            jac_sp = _build_jac_sparsity(free, spans, 6 * len(free)) if len(free) >= 3 else None
+
+            def residuals(dx):
+                mapped_p = _apply_lie_delta(parts, free, cur_poses, dx)
+                rows, _ = mate_residuals(mates, mapped_p, L=L, weighted=True)
+                prior = np.empty(6 * len(free), dtype=np.float64)
+                for i in range(len(free)):
+                    # Weak prior toward initial poses keeps under-constrained parts stable
+                    t_cur = cur_poses[i].t + dx[i * 6:i * 6 + 3]
+                    r_cur = cur_poses[i].R @ rotvec_matrix(dx[i * 6 + 3:i * 6 + 6])
+                    prior[i * 6:i * 6 + 3] = (t_cur - init_poses[i].t) * _PRIOR_T
+                    prior[i * 6 + 3:i * 6 + 6] = matrix_rotvec(r_cur @ init_poses[i].R.T) * _PRIOR_R
+                return np.concatenate([rows, prior])
+
             res = least_squares(
-                residuals, x0, bounds=(lo, hi), method="trf",
-                loss="soft_l1", f_scale=1e-4,
+                residuals, dx0, bounds=(lo, hi), method="trf",
+                loss=loss, f_scale=1e-4,
+                jac_sparsity=jac_sp,
                 xtol=1e-11, ftol=1e-11, gtol=1e-11,
-                max_nfev=max(20, int(max_nfev)),
+                max_nfev=max(20, int(budget)),
                 x_scale="jac",
             )
-            solved_x = res.x
-            info = {"status": "ok" if res.success else "max_nfev",
-                    "nfev": int(res.nfev), "method": "least_squares",
-                    "cost": float(res.cost), "optimality": float(res.optimality)}
+            total_nfev += int(res.nfev)
+            mapped_after = _apply_lie_delta(parts, free, cur_poses, res.x)
+            cur_poses = [Pose(mapped_after[p.id].pose.t.copy(), mapped_after[p.id].pose.R.copy()) for p in free]
+            raw_r, _ = mate_residuals(mates, mapped_after, L=L, weighted=False)
+            worst_r = float(np.max(np.abs(raw_r))) if len(raw_r) else 0.0
+            last_info = {
+                "status": "ok" if res.success else "max_nfev",
+                "nfev": total_nfev,
+                "method": "lie_se3_sparse" if jac_sp is not None else "lie_se3",
+                "cost": float(res.cost),
+                "optimality": float(res.optimality),
+            }
+            # Only re-center if any rotation delta got near the pi chart boundary and residual still > tol
+            max_rot_step = max((float(np.linalg.norm(res.x[i * 6 + 3:i * 6 + 6])) for i in range(len(free))), default=0.0)
+            if worst_r <= tol or max_rot_step < 2.2:
+                break
+        return cur_poses, last_info, worst_r
+
+    best_poses = init_poses
+    info: dict[str, Any] = {"status": "ok", "nfev": 0, "method": "initial"}
+    if len(free) and mates:
+        try:
+            best_poses, info, best_worst = _run_lie_solve(init_poses, max_nfev, loss="soft_l1")
+            # Closed-loop polish: linear loss sharpens residuals when soft_l1 is close
+            if best_worst > tol and best_worst < 0.05:
+                p_lin, info_lin, w_lin = _run_lie_solve(best_poses, max(40, max_nfev // 2), loss="linear")
+                if w_lin < best_worst:
+                    best_poses, best_worst = p_lin, w_lin
+                    info["nfev"] = info.get("nfev", 0) + info_lin.get("nfev", 0)
+            # Closed-loop multi-start escape for cyclic mechanisms / flipped local minima
+            if _multi_start and best_worst > tol:
+                rng = np.random.default_rng(131)
+                for trial in range(3):
+                    seed_p = []
+                    for bp in init_poses:
+                        if trial == 0:
+                            # 180-deg flip around Z/X escapes antiparallel lock-ins
+                            R_pert = bp.R @ rotvec_matrix(np.array([0.0, 0.0, math.pi * 0.5]))
+                            t_pert = bp.t + rng.normal(0.0, 0.05 * L, size=3)
+                        else:
+                            R_pert = bp.R @ rotvec_matrix(rng.normal(0.0, 0.8, size=3))
+                            t_pert = bp.t + rng.normal(0.0, 0.15 * L, size=3)
+                        seed_p.append(Pose(t_pert, R_pert))
+                    cand_p, cand_info, cand_w = _run_lie_solve(seed_p, max(60, max_nfev // 2), loss="linear")
+                    info["nfev"] = info.get("nfev", 0) + cand_info.get("nfev", 0)
+                    if cand_w < best_worst - 1e-9:
+                        best_poses, best_worst = cand_p, cand_w
+                        info["restarts_used"] = trial + 1
+                        if best_worst <= tol:
+                            break
         except Exception as exc:  # noqa: BLE001 - report, never crash a build
             info = {"status": "solver_error", "nfev": 0,
-                    "method": "least_squares",
+                    "method": "lie_se3",
                     "error": "%s: %s" % (type(exc).__name__, exc)}
     elif len(free):
         info = {"status": "unconstrained", "nfev": 0, "method": "initial"}
 
-    # Weights steer the optimiser, but cannot shrink a physical mismatch
-    # below the tolerance in the acceptance receipt.
-    rows, spans, mapped = base_rows(solved_x, weighted=False)
+    mapped = _apply_lie_delta(parts, free, best_poses, np.zeros(6 * len(free), dtype=np.float64))
+    rows, spans = mate_residuals(mates, mapped, L=L, weighted=False)
     L_mm = L * 1000.0
     mate_report = []
-    tol = max(1e-9, float(tol_mm) / 1000.0)
     worst = 0.0
     for entry in spans:
         lo_i, hi_i = entry["span"]
         block = rows[lo_i:hi_i]
-        if len(block) == 0:
-            norm = 0.0
-        else:
-            # Rows are metres after the L scaling; rotation rows are already
-            # L-scaled, so the Euclidean norm is a comparable length.
-            norm = float(np.linalg.norm(block))
+        norm = float(np.linalg.norm(block)) if len(block) else 0.0
         worst = max(worst, norm)
         mate_report.append(dict(entry,
                                 residual_mm=round(norm * 1000.0, 6),
@@ -766,6 +1075,8 @@ def solve_poses(parts_in: list[Part], mates: list[dict], *,
                                 ok=bool(norm <= tol),
                                 rows_values=[round(float(v), 9) for v in block]))
     conflicts = [m for m in mate_report if not m["ok"]]
+    conflict_analysis = (_conflict_attribution(parts, mates, tol_mm, L)
+                         if (conflicts and _allow_conflict_analysis) else [])
 
     dof = _dof_report(mapped, free, mates, L, tol=tol)
     status = "ok"
@@ -778,6 +1089,7 @@ def solve_poses(parts_in: list[Part], mates: list[dict], *,
         "parts": mapped,
         "mates": mate_report,
         "conflicts": conflicts,
+        "conflict_analysis": conflict_analysis,
         "worst_residual_mm": round(worst * 1000.0, 6),
         "dof": dof,
         "solver": info,
@@ -786,47 +1098,92 @@ def solve_poses(parts_in: list[Part], mates: list[dict], *,
     }
 
 
+def _decode_mobility_modes(null: np.ndarray, free_ids: list[str], L: float) -> list[dict]:
+    """Decode Jacobian nullspace basis vectors into readable kinematic twist modes."""
+    modes = []
+    for k, vec in enumerate(null[:12]):
+        movers = []
+        for i, pid in enumerate(free_ids):
+            blk = vec[i * 6:(i + 1) * 6]
+            v_t = blk[:3]
+            v_r = blk[3:] * L
+            nt = float(np.linalg.norm(v_t))
+            nr = float(np.linalg.norm(v_r))
+            if max(nt, nr) < 1e-3:
+                continue
+            if nt > 5.0 * nr:
+                kind = "translate"
+                ax = v_t / max(nt, 1e-12)
+            elif nr > 5.0 * nt:
+                kind = "rotate"
+                ax = blk[3:] / max(float(np.linalg.norm(blk[3:])), 1e-12)
+            else:
+                kind = "screw_or_coupled"
+                ax = blk[3:] / max(float(np.linalg.norm(blk[3:])), 1e-12)
+            movers.append({
+                "part": pid,
+                "kind": kind,
+                "axis": [round(float(x), 4) for x in ax],
+                "trans_norm": round(nt, 4),
+                "rot_norm": round(nr, 4),
+            })
+        if movers:
+            modes.append({"mode": k, "coupled_parts": len(movers), "movers": movers})
+    return modes
+
+
 def _dof_report(parts: Mapping[str, Part], free: list[Part],
                 mates: list[dict], L: float, *, tol: float) -> dict:
     n = 6 * len(free)
     if n == 0:
         return {"dof": 0, "rank": 0, "rows": 0, "redundant": 0,
                 "under_constrained": False, "over_constrained": False,
-                "per_part": {}, "note": "no free parts"}
-    if n > 60:
+                "per_part": {}, "modes": [], "note": "no free parts"}
+    if n > 240:
         return {"dof": None, "rank": None, "rows": None, "redundant": None,
                 "under_constrained": None, "over_constrained": None,
-                "per_part": {}, "note": "too many free variables for a dense "
-                "Jacobian; split the assembly into subassemblies"}
+                "per_part": {}, "modes": [], "note": "assembly exceeds 40 free parts for Jacobian SVD"}
 
-    # Rebuild x from the solved poses.
-    x, _, _ = _pack(list(parts.values()))
     free_ids = [p.id for p in free]
-    x0 = []
-    for pid in free_ids:
-        p = parts[pid]
-        x0.extend([*p.pose.t, *matrix_rotvec(p.pose.R)])
-    x0 = np.asarray(x0, dtype=np.float64)
+    base_poses = [Pose(parts[pid].pose.t.copy(), parts[pid].pose.R.copy()) for pid in free_ids]
+    all_parts = list(parts.values())
 
-    def rows_at(x):
-        mapped = _apply_x(list(parts.values()), free, x)
-        rows, _ = mate_residuals(mates, mapped, L=L, weighted=False)
-        return rows
-
-    r0 = rows_at(x0)
+    r0, spans = mate_residuals(mates, parts, L=L, weighted=False)
     J = np.zeros((len(r0), n), dtype=np.float64)
     h = 1e-6
-    for j in range(n):
-        xp, xm = x0.copy(), x0.copy()
-        xp[j] += h
-        xm[j] -= h
-        J[:, j] = (rows_at(xp) - rows_at(xm)) / (2.0 * h)
+    # Sparse per-part finite differences: only evaluate mates touching part `pid`!
+    for i, pid in enumerate(free_ids):
+        touching = [
+            (mates[m_idx], spans[m_idx]["span"])
+            for m_idx, sp in enumerate(spans)
+            if sp["a"] == pid or sp["b"] == pid
+        ]
+        if not touching:
+            continue
+        p_orig = parts[pid]
+        bp = base_poses[i]
+        for k in range(6):
+            delta = np.zeros(6, dtype=np.float64)
+            delta[k] = h
+            p_plus = Part(p_orig.id, p_orig.mesh, p_orig.local_bbox, p_orig.ports,
+                          Pose(t=bp.t + delta[:3], R=bp.R @ rotvec_matrix(delta[3:])),
+                          p_orig.fixed, p_orig.spec, p_orig.material, p_orig.quality)
+            p_minus = Part(p_orig.id, p_orig.mesh, p_orig.local_bbox, p_orig.ports,
+                           Pose(t=bp.t - delta[:3], R=bp.R @ rotvec_matrix(-delta[3:])),
+                           p_orig.fixed, p_orig.spec, p_orig.material, p_orig.quality)
+            map_p = dict(parts)
+            map_p[pid] = p_plus
+            map_m = dict(parts)
+            map_m[pid] = p_minus
+            col = i * 6 + k
+            for m_obj, (lo_r, hi_r) in touching:
+                rp, _ = mate_residuals([m_obj], map_p, L=L, weighted=False)
+                rm, _ = mate_residuals([m_obj], map_m, L=L, weighted=False)
+                J[lo_r:hi_r, col] = (rp - rm) / (2.0 * h)
     if len(r0) == 0:
         rank, s, Vh = 0, np.zeros(0), np.eye(n)
     else:
         try:
-            # Reduced SVD omits null-space rows when equations < variables,
-            # producing per_part=0 for an otherwise five-DOF planar mate.
             _, s, Vh = np.linalg.svd(J, full_matrices=len(r0) < n)
             threshold = max(1e-9, 1e-7 * float(s[0]) if len(s) else 1e-9)
             rank = int(np.sum(s > threshold))
@@ -834,11 +1191,11 @@ def _dof_report(parts: Mapping[str, Part], free: list[Part],
             rank, s, Vh = 0, np.zeros(0), np.zeros((0, n))
     dof = max(0, n - rank)
     per_part = {}
+    modes = []
     if dof and len(Vh):
         null = Vh[rank:]
+        modes = _decode_mobility_modes(null, free_ids, L)
         for i, pid in enumerate(free_ids):
-            # Columns of the null-space matrix are independent motion modes;
-            # the rank of one part's 6 rows is how many of those modes move it.
             block = null[:, i * 6:(i + 1) * 6]
             if block.size == 0:
                 per_part[pid] = 0
@@ -860,8 +1217,9 @@ def _dof_report(parts: Mapping[str, Part], free: list[Part],
         "over_constrained": bool(len(r0) > rank and
                                  np.max(np.abs(r0)) > tol if len(r0) else False),
         "per_part": per_part,
+        "modes": modes,
         "singular_values": [round(float(v), 9) for v in s[:8]],
-        "note": "Jacobian rank of mate residuals; priors excluded",
+        "note": "Lie-algebra SE(3) Jacobian rank & mobility modes; priors excluded",
     }
 
 
@@ -1120,16 +1478,21 @@ def build(spec: Mapping, *, quality: str = "draft", root=None,
                                 curvature=False)
     metrics["bbox_mm"] = metrology.bbox_mm(composite)
 
+    from .assembly_advanced import mass_properties as _mass_props
+    mp = _mass_props({"parts": placed, "part_meshes": world_meshes})
+
     assembly = {
         "part_count": len(placed),
         "parts": part_reports,
         "mates": solved["mates"],
         "conflicts": solved["conflicts"],
+        "conflict_analysis": solved.get("conflict_analysis") or [],
         "worst_residual_mm": solved["worst_residual_mm"],
         "dof": solved["dof"],
         "solver": solved["solver"],
         "collision": collision,
         "clearance": clearance,
+        "mass_properties": mp,
         "placements": placements,
         "attachments": attachments,
         "allow_interference": [list(p) for p in sorted(allow)],
@@ -1143,6 +1506,7 @@ def build(spec: Mapping, *, quality: str = "draft", root=None,
         "placements": placements,
         "mesh": composite,
         "metrics": metrics,
+        "mass_properties": mp,
         "assembly": assembly,
         "status": solved["status"],
     }
@@ -1237,9 +1601,22 @@ def _rows(value):
     return [x for x in value if isinstance(x, Mapping)]
 
 
+def perceive(build_result: Mapping, *,
+             views: Sequence[str] = ("front", "top", "iso"),
+             width: int = 44,
+             include_part_pheromone: bool = False) -> dict:
+    """Perceptually inspect a built assembly (multi-part X-Ray, mate sonar, pheromone graph)."""
+    from . import assembly_perception
+    return assembly_perception.perceive_assembly(
+        build_result, views=views, width=width,
+        include_part_pheromone=include_part_pheromone,
+    )
+
+
 def verify(build_result: Mapping, *,
            constraints: Mapping | None = None,
-           level: str = "standard") -> dict:
+           level: str = "standard",
+           perceptual: bool = False) -> dict:
     """Turn an assembly build into a three-state receipt with fixes."""
     t0 = time.perf_counter()
     level = str(level or "standard").lower()
@@ -1411,7 +1788,7 @@ def verify(build_result: Mapping, *,
                "value": c["value"], "expected": c["expected"],
                "message": c["message"], "fix": c["fix"]} for c in failed]
     score = round((len(evaluated) - len(failed)) / max(1, len(evaluated)), 4)
-    return {
+    receipt = {
         "method": "atta.assembly.verify/v1",
         "verdict": verdict,
         "level": level,
@@ -1423,6 +1800,11 @@ def verify(build_result: Mapping, *,
         "metrics": _plain(build_result.get("metrics") or {}),
         "ms": round((time.perf_counter() - t0) * 1000.0, 1),
     }
+    if perceptual:
+        perc = perceive(build_result, views=("front", "top", "iso"), width=40)
+        receipt["perceptual"] = perc
+        receipt["perceptual_diagnostics"] = perc.get("diagnostics") or []
+    return receipt
 
 
 # -------------------------------------------------------------------- export
@@ -1559,6 +1941,18 @@ def export_scene(build_result: Mapping, *, formats=("glb", "obj", "stl"),
             errors.append({"format": "step",
                            "error": "%s: %s" % (type(exc).__name__, exc)})
     return {"files": files, "errors": errors, "outdir": str(out)}
+
+
+# Re-export Atta 1.3.1beta advanced assembly engines
+from .assembly_advanced import (  # noqa: E402, F401
+    MATERIAL_DENSITY_G_CM3,
+    mass_properties,
+    resolve_collisions,
+    seat_contact,
+    sweep_motion,
+    tolerance_stack,
+)
+
 
 
 __all__ = [

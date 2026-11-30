@@ -1,0 +1,254 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "d08e0870beefa10a",
+  "seed_uri": "AS1:G0.C2.K0.L10.S72x26x4.8.W4.T2.2.P7@d08e0870beefa10a~eNqNVM1u2zAMfhVB6IA2SxzHcbLW2KXD3qIoAsVmEiGSbEhyly7wuSiw8y677LTe91BtH2OUbMfxftpdbImiPn4iP3JP01wZqxlX1tDkiqpFCkIYMiDuvyi4TTfkLZmEQUjeEwFqbTd0SLPcHs7cWg8iPD66MiKTIPyrY4yOn3hmnU-MPtfOSSIBmngypQSNF9egSrPQpQDHC522XGXoUjBt8VgxCbizsLPBEukLAYtCMAt4hi5M4q097Qi5XQYrVgpLk4shlWxHk0mMCxd4HsyG1N4WDnIlcuYilIqjK5WSVkfP6OFEwbxBmvqVg4peB9I9kDC4mLV8gpZQGMxfYdSU4hjpXdTiTMMGJz5_GaUpdw-mZXPeYEwPECiSDiDNS9wiht3wdKvA9FHi31Ci11LsNdFPb5vdWfucyYvPqXzpAVklqhQCdxoMOF3v3ZHOU0-SrjK5KHT9GJNuQDI0MmtZoCHlBQQWpNfS-GbiXApIHS-ZZyDcYgXMltrrck-ZXjdSUxaFm1yFw3C4pyewK7QTaJscMiYRrVDHmmW8ND6thn8GD3LiJYvuTVWr4ZGtTkzP1KW8usancd8YjfrzAjcai5NBtljmO3_zD5Ydw9Fp2_PYs2eDrmXGEfbs6ZaMxyQ-tjsrmt-gFT_R2aDr8RE5rMdRTbmJcriBaP95pUtd7aNxKIVBP4lHOak7C7OBlXWPRfEYWEvwg20StmlCN9NmyRQb0C5nGgqsqU9QLpdcOYGhsHKFZ7XOk45XNyJjF-6GOePWyW9fh8hLpyyuirKeqW1lfOjrJnYNX3WDba1Zsfnn9LrozSA_eJpRUs-Pdhy4GXBo6lmvOeNDj0Xzqm4cc-i-fh84yY9vpv6glJLpWzy5_Hg54soUXENGLEstF0A-1LOXGL5WxD8UhzvOdhzp6NVMZlc-UnNCRmzts8JS1458yQW3t2hnGcNvc8O1HSJ6dx8IV0_ffj5-vXv8fvd0_wW3zw8_nh_uXT7xjWrRNCVNVkwYqH4BaHUzog",
+  "template": {
+    "constraints": [
+      "n_cells * cell_pitch + 10.0 < length",
+      "dot_pitch + dot_r*2 < cell_pitch - 1.0",
+      "dot_pitch + dot_r*4 < width - 4.0"
+    ],
+    "domain": "consumer",
+    "genus_rules": [],
+    "kind": "part",
+    "name": "text.braille_plate",
+    "params": {
+      "cell_pitch": {
+        "default": 9,
+        "max": 14,
+        "min": 6.5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "dot_pitch": {
+        "default": 2.6,
+        "max": 3.6,
+        "min": 2,
+        "type": "float",
+        "unit": "mm"
+      },
+      "dot_r": {
+        "default": 0.95,
+        "max": 1.4,
+        "min": 0.65,
+        "type": "float",
+        "unit": "mm"
+      },
+      "length": {
+        "default": 72,
+        "max": 130,
+        "min": 48,
+        "type": "float",
+        "unit": "mm"
+      },
+      "n_cells": {
+        "default": 5,
+        "max": 8,
+        "min": 3,
+        "type": "int",
+        "unit": "count"
+      },
+      "thickness": {
+        "default": 4,
+        "max": 8,
+        "min": 2.5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "width": {
+        "default": 26,
+        "max": 50,
+        "min": 18,
+        "type": "float",
+        "unit": "mm"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "fdm_print",
+    "schema": "atta.recipe.template/v1",
+    "spec": {
+      "model": {
+        "features": [
+          {
+            "args": {
+              "center": [
+                0,
+                0,
+                {
+                  "$expr": "thickness / 2"
+                }
+              ],
+              "radius": 3,
+              "size": [
+                {
+                  "$param": "length"
+                },
+                {
+                  "$param": "width"
+                },
+                {
+                  "$param": "thickness"
+                }
+              ]
+            },
+            "id": "plate",
+            "op": "rounded_box"
+          },
+          {
+            "args": {
+              "center": [
+                {
+                  "$expr": "-(n_cells - 1)*cell_pitch/2 + (k // 4)*cell_pitch + ((k % 4) % 2)*dot_pitch - dot_pitch/2"
+                },
+                {
+                  "$expr": "((k % 4) // 2)*dot_pitch - dot_pitch/2"
+                },
+                {
+                  "$expr": "thickness - dot_r * 0.2"
+                }
+              ],
+              "radius": {
+                "$param": "dot_r"
+              },
+              "rings": 6,
+              "segments": 10
+            },
+            "id": "dots",
+            "op": "sphere",
+            "repeat": {
+              "combine": "union",
+              "count": {
+                "$expr": "n_cells * 4"
+              },
+              "var": "k"
+            }
+          },
+          {
+            "id": "out",
+            "inputs": [
+              "plate",
+              "dots"
+            ],
+            "op": "union"
+          }
+        ],
+        "kind": "graph",
+        "params": {
+          "cell_pitch": 9,
+          "dot_pitch": 2.6,
+          "dot_r": 0.95,
+          "length": 72,
+          "n_cells": 5,
+          "thickness": 4,
+          "width": 26
+        },
+        "units": "mm"
+      },
+      "schema": "atta.spec/v3"
+    },
+    "summary": "ADA-inspired tactile Braille sign plate with domed braille dot cells",
+    "tags": [
+      "accessibility",
+      "ada",
+      "braille",
+      "sign",
+      "tactile",
+      "盲文标牌",
+      "触觉"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "G0.C2.K0.L10.S72x26x4.8.W4.T2.2.P7",
+    "vector": [
+      0.7151,
+      0.5493,
+      0.2918,
+      0.3611,
+      0.0661,
+      0.8393,
+      0.4085,
+      0.9227,
+      0.0,
+      0.3042,
+      0.0,
+      0.2166
+    ],
+    "metrics": {
+      "genus": 0,
+      "symmetry": "C2",
+      "cavity": "solid_core",
+      "cavity_code": "0",
+      "max_layers": 10,
+      "hollow_ratio": 0.0221,
+      "size_mm": [
+        72.0,
+        26.0,
+        4.76
+      ],
+      "wall_min_mm": 4.0,
+      "tortuosity": 2.166,
+      "volume_mm3": 7478.573,
+      "area_mm2": 4527.78,
+      "components": 1,
+      "n_tris": 1446,
+      "n_params": 7,
+      "bbox_fill": 0.8393,
+      "sphericity": 0.4085,
+      "convexity": 0.9227
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:25:48",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "cell_pitch",
+      "dot_pitch",
+      "dot_r",
+      "length",
+      "n_cells",
+      "thickness",
+      "width"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "cell_pitch",
+          "dot_pitch",
+          "dot_r",
+          "length",
+          "n_cells",
+          "thickness",
+          "width"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "G0.C2.K0.L10.S72x26x4.8.W4.T2.2.P7",
+        "wall_min_mm": 4.0
+      }
+    ],
+    "ms": 1871.9
+  },
+  "signature": null
+}

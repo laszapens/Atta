@@ -1,0 +1,320 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "c10efb19fcb4de41",
+  "seed_uri": "AS1:G3.C2.K0.L9.S64x25x12.W3.3.T3.1.P7@c10efb19fcb4de41~eNrVVc1u00AQfpXVikMbHMd2UlRFPAT3qoq29sRZsf7Ret02RJE4ghASEkIIbjwBHKjEhbdpK_oWzKy9dt2WAgcOXNp1ZubbmW--md3wuMgro4XMTcXnB3ynlPlCs4csw_-pKPG0ky9iUKpiYxbujioDJRl2R5EfoHWKfx-TN0aaeOWxFch0ZXb5oceTIkNgPucp5KCF4h6d6mqhawV0Hfo8lXmCHqXQBs25yAC_TKHQP4_BX8k8BbyvTgHN6CUyDNzwBEqzag5LUSvD5-HM45k45fOIDnTtvsfNuiS8pSoEwde5RE-eZXzr8SbRIUbkMKI_w2hZGoAEfrTXwgT-XosT-OH9SC3JAyRX0aMWJOogsF09QFzU-IkYtncDhGmL4NII_d8UZJv4C14dJ2FwP4aTyA1Wwo6UqGcl2LsPa2tbDljdPK-Vwi8NFZBSN2TSRQxVRaFJtih1Q0oVryAT-KMwRvgaYlmCbyArlTAwOQ7JpYSYksuKBBQdliBMra0kN1zo1LYhxnsB6TwIvMDb8AdwWuJXKxs2YRHfon61SGRd2d5U8hlYBOfqBmfELK04Lft-gAyhh1UyujQ6HvzU6nJ7iCVKmo2lpqnweIGMco3NTiBZHBWnNsxlK04lMbFGvy7xPpPxcIhtOpMIE5LNucnAOduk0Dxmkct3UPykKb0fIGe2gYg6s2EdN73D7e0ikZ1OMCQeSDOwyyiaOQKOCupNS0C8VrgysD7EhxIbZ3tVZEcyJxWheoqcSLBDMb_Gq5swRD0WlIwkgW2aK1aFUsUJxsm8rJtV6Ghvbj9sr0_kcgkoyRj-J_odB82GGNIcOJrR-O9YvmOq_r7kWxN2B69Yv61yhCHe1LupvREL_dm14apKqqit2g2VtRS1Geihk0jLUxPpdNEwsu1ftFSLcnXXm0UL1fUujK69Ic1i7B6CWbfQp91epth-veJO3Tb7suqX72D90aabHE-toc4yoddoeUKbcizzMa7EGBjJRChmX1oWKxD25WX2zWUnEhVFN5aQsLhAmaMrpsWaJHF5i9Sy0wXSI98-1xaSKKALF1iLvZCC3PuO5_Nvz8-_v718-fbi9ZeLNy-uPp3hj1fvv159_HB59urH53dEsUGoRbul-XwpVAXbn0Etzgs",
+  "template": {
+    "constraints": [
+      "(pin_r + min_gap + (n_cells - 1)*step_gap)*2.0 + 3.0 < min(pitch, height)"
+    ],
+    "domain": "general",
+    "genus_rules": [],
+    "kind": "part",
+    "name": "tolerance.hinge_gauge",
+    "params": {
+      "depth": {
+        "default": 14,
+        "max": 24,
+        "min": 8,
+        "type": "float",
+        "unit": "mm"
+      },
+      "height": {
+        "default": 12,
+        "max": 22,
+        "min": 8,
+        "type": "float",
+        "unit": "mm"
+      },
+      "min_gap": {
+        "default": 0.25,
+        "max": 0.5,
+        "min": 0.1,
+        "type": "float",
+        "unit": "mm"
+      },
+      "n_cells": {
+        "default": 4,
+        "max": 6,
+        "min": 2,
+        "type": "int",
+        "unit": "count"
+      },
+      "pin_r": {
+        "default": 3,
+        "max": 5,
+        "min": 1.8,
+        "type": "float",
+        "unit": "mm"
+      },
+      "pitch": {
+        "default": 14,
+        "max": 22,
+        "min": 10,
+        "type": "float",
+        "unit": "mm"
+      },
+      "step_gap": {
+        "default": 0.1,
+        "max": 0.25,
+        "min": 0.05,
+        "type": "float",
+        "unit": "mm"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "fdm_print",
+    "schema": "atta.recipe.template/v1",
+    "spec": {
+      "model": {
+        "features": [
+          {
+            "args": {
+              "center": [
+                0,
+                0,
+                {
+                  "$expr": "height / 2"
+                }
+              ],
+              "radius": 2,
+              "size": [
+                {
+                  "$expr": "n_cells * pitch + 8.0"
+                },
+                {
+                  "$param": "depth"
+                },
+                {
+                  "$param": "height"
+                }
+              ]
+            },
+            "id": "frame",
+            "op": "rounded_box"
+          },
+          {
+            "args": {
+              "axis": "y",
+              "center": [
+                {
+                  "$expr": "-(n_cells - 1)*pitch/2 + i*pitch"
+                },
+                {
+                  "$expr": "-depth/2 - 2.0"
+                },
+                {
+                  "$expr": "height/2"
+                }
+              ],
+              "height": {
+                "$expr": "depth + 4.0"
+              },
+              "radius": {
+                "$expr": "pin_r + min_gap + i * step_gap"
+              },
+              "segments": 24
+            },
+            "id": "bores",
+            "op": "cylinder",
+            "repeat": {
+              "combine": "union",
+              "count": {
+                "$param": "n_cells"
+              },
+              "var": "i"
+            }
+          },
+          {
+            "id": "hollow",
+            "inputs": [
+              "frame",
+              "bores"
+            ],
+            "op": "difference"
+          },
+          {
+            "args": {
+              "axis": "y",
+              "center": [
+                {
+                  "$expr": "-(n_cells - 1)*pitch/2 + i*pitch"
+                },
+                {
+                  "$expr": "-depth/2 - 2.0"
+                },
+                {
+                  "$expr": "height/2"
+                }
+              ],
+              "height": {
+                "$expr": "depth + 4.0"
+              },
+              "radius": {
+                "$param": "pin_r"
+              },
+              "segments": 20
+            },
+            "id": "pins",
+            "op": "cylinder",
+            "repeat": {
+              "combine": "union",
+              "count": {
+                "$param": "n_cells"
+              },
+              "var": "i"
+            }
+          },
+          {
+            "args": {
+              "center": [
+                0,
+                {
+                  "$expr": "-depth/2 - 2.0"
+                },
+                {
+                  "$expr": "height/2"
+                }
+              ],
+              "size": [
+                {
+                  "$expr": "(n_cells - 1)*pitch + pin_r*2"
+                },
+                3,
+                {
+                  "$expr": "pin_r * 1.4"
+                }
+              ]
+            },
+            "id": "spine",
+            "op": "box"
+          },
+          {
+            "id": "out",
+            "inputs": [
+              "hollow",
+              "pins",
+              "spine"
+            ],
+            "op": "union"
+          }
+        ],
+        "kind": "graph",
+        "params": {
+          "depth": 14,
+          "height": 12,
+          "min_gap": 0.25,
+          "n_cells": 4,
+          "pin_r": 3,
+          "pitch": 14,
+          "step_gap": 0.1
+        },
+        "units": "mm"
+      },
+      "schema": "atta.spec/v3"
+    },
+    "summary": "Print-in-place radial hinge clearance gauge with stepped coaxial pin cells",
+    "tags": [
+      "clearance",
+      "gauge",
+      "hinge",
+      "print_in_place",
+      "tolerance",
+      "一体打印合页",
+      "间隙测试"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "G3.C2.K0.L9.S64x25x12.W3.3.T3.1.P7",
+    "vector": [
+      0.6957,
+      0.543,
+      0.4275,
+      0.3906,
+      0.1875,
+      0.627,
+      0.4316,
+      0.7426,
+      0.3,
+      0.3042,
+      0.0,
+      0.3109
+    ],
+    "metrics": {
+      "genus": 3,
+      "symmetry": "C2",
+      "cavity": "solid_core",
+      "cavity_code": "0",
+      "max_layers": 9,
+      "hollow_ratio": 0.4029,
+      "size_mm": [
+        64.0,
+        25.0,
+        12.0
+      ],
+      "wall_min_mm": 3.34,
+      "tortuosity": 3.109,
+      "volume_mm3": 12038.507,
+      "area_mm2": 5885.093,
+      "components": 1,
+      "n_tris": 1168,
+      "n_params": 7,
+      "bbox_fill": 0.627,
+      "sphericity": 0.4316,
+      "convexity": 0.7426
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:25:04",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "depth",
+      "height",
+      "min_gap",
+      "n_cells",
+      "pin_r",
+      "pitch",
+      "step_gap"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "depth",
+          "height",
+          "min_gap",
+          "n_cells",
+          "pin_r",
+          "pitch",
+          "step_gap"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "G3.C2.K0.L9.S64x25x12.W3.3.T3.1.P7",
+        "wall_min_mm": 3.34
+      }
+    ],
+    "ms": 596.7
+  },
+  "signature": null
+}

@@ -28,5 +28,7 @@ __all__ = ["__version__", "VERSION", "CODENAME"]
 # skipped rather than taking the engine down (set ATTA_FAMILIES_STRICT=1 to
 # make import failures fatal; the test suite runs with it).
 from . import families as _families  # noqa: E402
+from . import ops_engineering as _ops_engineering  # noqa: E402
 
 _families.load()
+_ops_engineering.register_all()

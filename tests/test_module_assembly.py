@@ -197,9 +197,47 @@ def test_attach_is_initialization_mates_can_move_the_part():
     assert built["assembly"]["dof"]["dof"] == 5
 
 
-def test_recipe_module_and_bbox_ports_compile_and_attach():
+@pytest.fixture()
+def _ephemeral_chamfer_recipe():
+    from atta import features, recipes
+
+    rec = recipes.Recipe(
+        id="ext.chamfer_box_test",
+        name="Chamfer Box",
+        description="Ephemeral recipe for module assembly tests.",
+        material="steel",
+        expected_genus=0,
+        params={
+            "length": recipes.ParamSpec("float", 20.0, min=4.0, max=200.0, unit="mm"),
+            "width": recipes.ParamSpec("float", 12.0, min=4.0, max=200.0, unit="mm"),
+            "height": recipes.ParamSpec("float", 4.0, min=2.0, max=200.0, unit="mm"),
+            "chamfer_w": recipes.ParamSpec("float", 1.0, min=0.0, max=20.0, unit="mm"),
+            "chamfer_w_v": recipes.ParamSpec("float", 1.0, min=0.0, max=20.0, unit="mm"),
+        },
+        presets={"safe": {}, "nominal": {}, "hero": {}},
+        constraints=[{
+            "id": "chamfer_fits",
+            "expr": "chamfer_w + chamfer_w_v < min(length, width, height)",
+            "severity": "error",
+            "message": "chamfer exceeds box size",
+            "fix": "reduce chamfer_w",
+        }],
+        build=lambda v, q: (
+            features.evaluate([{"id": "b", "op": "box",
+                                "args": {"size": [v["length"] * 1000.0, v["width"] * 1000.0, v["height"] * 1000.0]}}]),
+            {"material": "steel"},
+        ),
+    )
+    recipes.register(rec)
+    try:
+        yield rec.id
+    finally:
+        recipes.unregister(rec.id)
+
+
+def test_recipe_module_and_bbox_ports_compile_and_attach(_ephemeral_chamfer_recipe):
     base = box("base", fixed=True)
-    child = {"id": "recipe", "recipe": "primitive.chamfer_box",
+    child = {"id": "recipe", "recipe": _ephemeral_chamfer_recipe,
              "params": {"length": 20, "width": 12, "height": 4,
                         "chamfer_w": 1, "chamfer_w_v": 1},
              "attach": attach("base", source="face_z-", destination="face_z+", gap_mm=2)}
@@ -214,9 +252,9 @@ def test_recipe_module_and_bbox_ports_compile_and_attach():
     assert assembly.verify(built)["verdict"] == "pass"
 
 
-def test_compile_rejects_blocked_recipe_part_instead_of_dropping_it():
+def test_compile_rejects_blocked_recipe_part_instead_of_dropping_it(_ephemeral_chamfer_recipe):
     base = box("base", fixed=True)
-    child = {"id": "recipe", "recipe": "primitive.chamfer_box",
+    child = {"id": "recipe", "recipe": _ephemeral_chamfer_recipe,
              "params": {"length": 20, "width": 12, "height": 4,
                         "chamfer_w": 3, "chamfer_w_v": 4},
              "attach": attach("base", source="face_z-", destination="face_z+")}

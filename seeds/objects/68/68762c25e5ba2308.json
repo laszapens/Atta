@@ -1,0 +1,244 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "68762c25e5ba2308",
+  "seed_uri": "AS1:G47.C4.K1o.L6.S30x30x30.W1.7.T2.3.P5@68762c25e5ba2308~eNrNVM2O0zAQfhXL4gAoZNu0oKpaDpx4iFVVeZNJYq3tRLaz21LlxI034ATiwJUbB8Q-zlY8BjNO2rRiaTly83hmvvn7ZjY8rYzzVkjjHZ9fcV_K9GZ5XXl2yVJQaunkO2DP2ShOZjzq1b6qz6v3SPg_mF6-Zlqap64WJmIlyKL0z_gi4lmlMQc-50p4L1NApwJM45a2UUCZoc2NNBla1MISphEaBvu4sCKDbFmsbSUzVKOV0Oi4GYKTkEEuGuX5fDyLuBYrPk8SfFDo8RQLWNcEmqtKUIzGSDTlWvM24l22RyCTUQ8ymfUgyRkQKvwcRHIaYmjsEU68K2gaT3ukyb8A4bSOgJI90GQPlMQny2pDu8GgbBqlULLggAi1IZWtUnAocKcEOrq0BC1QxMmJ2EIqa4g96BpHCRe3YzKpIaWkdJWBokcOwjc2EGHDhS3-HOyTMHBEHX4xNrpUqvGyovlipzvrqwPzMJA2evQHVrXFj27wgeUvX_F20XfOhKIOHIfBUEckcbWjP3WY98wk4P-7ACLEvgAUllbcnSgCj4dxNDpMaxSNHg87nWLYA0zEk6Zu-pvTx1j0QQJiXlkd4gSXqvFHLl1fCWjnhHTEHrXDmcCDUJd_OwS0_bt9pg3s1pJeB9sVVupgSXAz2o73btjnIzITby9uJ0HRaC3sGjVvVlIotWZ5Y1IaJAkvunPF3oZ-sv6IsTvpS5aBcWDZtXDAhEElpYkfXdu8KEIH8kLTjQww9NjdveF--hrLjvjDh0-_3t9vv3x7-PF1-_H79vNP3hHALPut4vNcKAftb-Un_js",
+  "template": {
+    "constraints": [
+      "thick_bot < cell_size * 0.28",
+      "thick_top < cell_size * 0.28",
+      "thick_top < thick_bot",
+      "cell_size <= min(span, height)"
+    ],
+    "domain": "lattice",
+    "genus_rules": [],
+    "kind": "part",
+    "name": "lattice.graded_gyroid",
+    "params": {
+      "cell_size": {
+        "default": 18,
+        "max": 22,
+        "min": 14,
+        "type": "float",
+        "unit": "mm"
+      },
+      "height": {
+        "default": 30,
+        "max": 38,
+        "min": 24,
+        "type": "float",
+        "unit": "mm"
+      },
+      "span": {
+        "default": 30,
+        "max": 38,
+        "min": 22,
+        "type": "float",
+        "unit": "mm"
+      },
+      "thick_bot": {
+        "default": 3.8,
+        "max": 4.4,
+        "min": 3,
+        "type": "float",
+        "unit": "mm"
+      },
+      "thick_top": {
+        "default": 2.8,
+        "max": 3.4,
+        "min": 2.4,
+        "type": "float",
+        "unit": "mm"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "sla",
+    "schema": "atta.recipe.template/v1",
+    "spec": {
+      "model": {
+        "features": [
+          {
+            "args": {
+              "cell_size": {
+                "$param": "cell_size"
+              },
+              "resolution": 10,
+              "size": [
+                {
+                  "$param": "span"
+                },
+                {
+                  "$param": "span"
+                },
+                {
+                  "$expr": "height * 0.56"
+                }
+              ],
+              "thickness": {
+                "$param": "thick_bot"
+              }
+            },
+            "id": "bot",
+            "op": "gyroid"
+          },
+          {
+            "args": {
+              "cell_size": {
+                "$param": "cell_size"
+              },
+              "resolution": 10,
+              "size": [
+                {
+                  "$param": "span"
+                },
+                {
+                  "$param": "span"
+                },
+                {
+                  "$expr": "height * 0.56"
+                }
+              ],
+              "thickness": {
+                "$param": "thick_top"
+              }
+            },
+            "id": "top_raw",
+            "op": "gyroid"
+          },
+          {
+            "args": {
+              "translate": [
+                0,
+                0,
+                {
+                  "$expr": "height * 0.44"
+                }
+              ]
+            },
+            "id": "top",
+            "inputs": [
+              "top_raw"
+            ],
+            "op": "transform"
+          },
+          {
+            "id": "out",
+            "inputs": [
+              "bot",
+              "top"
+            ],
+            "op": "union"
+          }
+        ],
+        "kind": "graph",
+        "params": {
+          "cell_size": 18,
+          "height": 30,
+          "span": 30,
+          "thick_bot": 3.8,
+          "thick_top": 2.8
+        },
+        "units": "mm"
+      },
+      "schema": "atta.spec/v3"
+    },
+    "summary": "Axially functionally-graded Gyroid lattice with denser base and lighter top",
+    "tags": [
+      "fgm",
+      "graded",
+      "gyroid",
+      "lattice",
+      "tpms",
+      "功能梯度晶格"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "G47.C4.K1o.L6.S30x30x30.W1.7.T2.3.P5",
+    "vector": [
+      0.5723,
+      0.5723,
+      0.5723,
+      1.0,
+      1.0,
+      0.6833,
+      0.3002,
+      0.6864,
+      1.0,
+      0.4457,
+      0.35,
+      0.229
+    ],
+    "metrics": {
+      "genus": 47,
+      "symmetry": "C4",
+      "cavity": "open_cavity",
+      "cavity_code": "1o",
+      "max_layers": 6,
+      "hollow_ratio": 0.9678,
+      "size_mm": [
+        30.0,
+        30.0,
+        30.0
+      ],
+      "wall_min_mm": 1.66,
+      "tortuosity": 2.29,
+      "volume_mm3": 18449.748,
+      "area_mm2": 11247.191,
+      "components": 41,
+      "n_tris": 77910,
+      "n_params": 5,
+      "bbox_fill": 0.6833,
+      "sphericity": 0.3002,
+      "convexity": 0.6864
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:25:37",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "cell_size",
+      "height",
+      "span",
+      "thick_bot",
+      "thick_top"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "cell_size",
+          "height",
+          "span",
+          "thick_bot",
+          "thick_top"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "G47.C4.K1o.L6.S30x30x30.W1.7.T2.3.P5",
+        "wall_min_mm": 1.66
+      }
+    ],
+    "ms": 5856.1
+  },
+  "signature": null
+}

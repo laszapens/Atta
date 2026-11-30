@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Engine integration: the ten verbs, state, assumptions and receipts."""
+"""Engine integration: verbs, state, assumptions and receipts (blank-slate 1.3.1beta)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from atta import engine, state
+from atta import engine, features, recipes, state
 
 
 @pytest.fixture()
@@ -16,64 +16,99 @@ def home(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_doctor_deep_reports_ready(home):
-    out = engine.doctor(deep=True)
-    assert out["ok"] is True
-    assert out["smoke"]["closed"] is True
-    assert out["recipes"]
-    assert out["features"] > 0
-
-
-def test_catalog_lists_recipes_and_features(home):
-    out = engine.catalog(verbose=True)
-    ids = {r["id"] for r in out["recipes"]}
-    assert {"product.mug", "mechanism.gear", "part.bracket"} <= ids
-    assert "box" in out["features"]
-    assert "difference" in out["features"]
-    assert out["materials"]
-    assert "spec_schema" in out
-
-
-def test_model_recipe_is_closed_and_persisted(home):
-    out = engine.model("product.mug", quality="draft")
-    assert out["status"] == "ok"
-    assert out["facts"]["closed"] is True
-    assert out["facts"]["genus"] == 1
-    mid = out["model_id"]
-    rec = state.get(mid)
-    assert rec and rec["spec"]["model"]["id"] == "product.mug"
-    assert (home / "_atta" / "models.json").is_file()
-
-
-def test_model_graph_builds_and_measures(home):
-    spec = {
+def _plate_spec(height: float = 20.0) -> dict:
+    return {
         "schema": "atta.spec/v3",
         "name": "plate-with-hole",
         "model": {
             "kind": "graph",
+            "params": {"width": 80.0, "depth": 50.0, "height": float(height), "hole_r": 5.0},
             "output": "cut",
             "features": [
                 {"id": "plate", "op": "box",
-                 "args": {"size": [80, 50, 6], "center": [40, 25, 3]}},
+                 "args": {"size": [{"$param": "width"}, {"$param": "depth"}, {"$param": "height"}],
+                          "center": [40, 25, {"$expr": "height / 2"}]}},
                 {"id": "hole", "op": "cylinder",
-                 "args": {"radius": 5, "height": 20, "center": [40, 25, 3]}},
+                 "args": {"radius": {"$param": "hole_r"},
+                          "height": {"$expr": "height + 10"},
+                          "center": [40, 25, {"$expr": "height / 2"}]}},
                 {"id": "cut", "op": "difference", "inputs": ["plate", "hole"]},
             ],
         },
         "constraints": {"bbox": {"x": [75, 85]}},
     }
-    out = engine.model(spec=spec)
+
+
+@pytest.fixture()
+def temp_recipe():
+    rec = recipes.Recipe(
+        id="ext.engine_demo",
+        name="Engine Demo Block",
+        description="Temporary external recipe for engine integration tests.",
+        material="steel",
+        expected_genus=0,
+        params={
+            "height": recipes.ParamSpec("float", 95.0, min=40.0, max=160.0, unit="mm"),
+            "width": recipes.ParamSpec("float", 50.0, min=20.0, max=100.0, unit="mm"),
+        },
+        presets={"safe": {}, "nominal": {}, "hero": {}},
+        constraints=[],
+        build=lambda v, q: (
+            features.evaluate([{"id": "b", "op": "box",
+                                "args": {"size": [v["width"] * 1000.0, v["width"] * 1000.0, v["height"] * 1000.0]}}]),
+            {"material": "steel"},
+        ),
+    )
+    recipes.register(rec)
+    try:
+        yield rec
+    finally:
+        recipes.unregister(rec.id)
+
+
+def test_doctor_deep_reports_ready(home):
+    out = engine.doctor(deep=True)
+    assert out["ok"] is True
+    assert out["smoke"]["closed"] is True
+    assert out["recipes"] == []
+    assert out["features"] >= 70
+
+
+def test_catalog_lists_blank_slate_and_features(home):
+    out = engine.catalog(verbose=True)
+    assert out["kernel_mode"] == "blank_slate"
+    assert out["recipes"] == []
+    assert "box" in out["features"]
+    assert "difference" in out["features"]
+    assert "shell" in out["features"]
+    assert out["materials"]
+    assert "spec_schema" in out
+
+
+def test_model_external_recipe_is_closed_and_persisted(home, temp_recipe):
+    out = engine.model(temp_recipe.id, quality="draft")
+    assert out["status"] == "ok"
+    assert out["facts"]["closed"] is True
+    assert out["facts"]["genus"] == 0
+    mid = out["model_id"]
+    rec = state.get(mid)
+    assert rec and rec["spec"]["model"]["id"] == temp_recipe.id
+    assert (home / "_atta" / "models.json").is_file()
+
+
+def test_model_graph_builds_and_measures(home):
+    out = engine.model(spec=_plate_spec(height=6.0))
     assert out["status"] == "ok"
     assert out["facts"]["closed"] is True
     assert out["facts"]["genus"] == 1
     assert 18000 < out["facts"]["volume_mm3"] < 26000
 
 
-def test_spec_propose_records_assumptions(home):
+def test_spec_propose_records_assumptions(home, temp_recipe):
     spec = {
         "schema": "atta.spec/v3",
-        "name": "mug-min",
-        "model": {"kind": "recipe", "id": "product.mug", "params": {"height": 110}},
+        "name": "demo-min",
+        "model": {"kind": "recipe", "id": temp_recipe.id, "params": {"height": 110}},
     }
     out = engine.spec(spec, op="propose")
     assert out["ok"] is True
@@ -85,7 +120,7 @@ def test_spec_propose_records_assumptions(home):
 
 
 def test_describe_returns_probes(home):
-    mid = engine.model("product.mug")["model_id"]
+    mid = engine.model(spec=_plate_spec())["model_id"]
     out = engine.describe(mid, probe=["bbox", "topology", "silhouette"], wall=True)
     assert out["facts"]["closed"] is True
     assert "bbox" in out["probes"]
@@ -95,7 +130,7 @@ def test_describe_returns_probes(home):
 
 
 def test_verify_pass_and_fail(home):
-    mid = engine.model("product.mug")["model_id"]
+    mid = engine.model(spec=_plate_spec())["model_id"]
     ok = engine.verify(mid, level="standard")
     assert ok["verdict"] == "pass"
     assert ok["score"] == 1.0
@@ -109,16 +144,19 @@ def test_verify_pass_and_fail(home):
 
 
 def test_variant_returns_ranked_candidates(home):
-    out = engine.variant("product.mug", count=3, ranges={"height": [80, 110]})
+    out = engine.variant(
+        spec=_plate_spec(), count=4, ranges={"height": [15, 45]},
+        targets={"bbox_z": [25.0, 35.0]}, objective={"volume_mm3": "min"},
+    )
     assert out["status"] == "ok"
-    assert len(out["candidates"]) == 3
-    assert out["best"]
-    assert all(c.get("verdict") in ("pass", "degraded", "fail") for c in out["candidates"])
+    assert out["feasible"] is True
+    assert out["best"] and out["best"].get("verdict") in ("pass", "degraded")
+    assert out["candidates"]
 
 
 def test_run_pipeline_threads_model_id(home):
     out = engine.run([
-        {"tool": "atta_model", "args": {"recipe": "product.mug", "quality": "draft"}},
+        {"tool": "atta_model", "args": {"spec": _plate_spec(), "quality": "draft"}},
         {"tool": "atta_verify", "args": {"model_id": {"$prev": "model_id"},
                                           "level": "basic"}},
         {"tool": "atta_describe", "args": {"model_id": {"$ref": "model_id"},
@@ -130,10 +168,9 @@ def test_run_pipeline_threads_model_id(home):
 
 
 def test_rebuild_from_spec_after_process_state_loss(home):
-    mid = engine.model("product.mug", params={"height": 100})["model_id"]
+    mid = engine.model(spec=_plate_spec(height=100.0))["model_id"]
     path = home / "_atta" / "models.json"
     raw = json.loads(path.read_text(encoding="utf-8"))
-    # Keep only the record; describe must rebuild from its spec, not a mesh.
     assert mid in raw["models"]
     out = engine.describe(mid, probe="bbox")
     assert out["model_id"] == mid

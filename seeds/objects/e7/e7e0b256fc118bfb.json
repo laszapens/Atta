@@ -1,0 +1,324 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "e7e0b256fc118bfb",
+  "seed_uri": "AS1:G1.C1.K1t.L11.S54x19x41.W1.2.T8.9.P7@e7e0b256fc118bfb~eNqVVUtu2zAQvQpBdJGkiiIrtmMYRde9Q2EIjDSWVFOkQFGJXMNH6KrLAkV3XXZTdJFep79jdEj9DTdxdyMN582bDx93NJSi0IqlQhd0-ZomwKJAkZekSNhao_Wc-O6COjRPdZiQF81_DoJcEM_1Z3Tl0EhmCECXdM0KDQIUno9BlEWgSg4GFw9tUhHhkZwpjW7BMsAvVhSQ3fKteyu5DkRpXHiCZRi0oyEHtEUI5iOCNSu5pkvPvZ45NGOVMRdomdSeO8Gfepsb1DWXzCCVIsXzNMvo3qkrS0ZINw3MZNqgTE-AUCOIyaTB8P0G48Z9gghWecBj0fKYtzyewrDTGGH4btuUtpiJac5jIN0ox0Atm9msBZqfgjPuy7wtyT-ltXs7dRD4LUrO8UtBAWYjd8alZAhFYUKjLMgV7iqGF2ECGTM7pDVzFYRpDq6GLOdMw9XdxBzJITSsMhkBN8YamC6V3cgdZSq2W5ZAGifaWM_s6iFksyuYm0uZB9XWeqHKsUiqIM4l357V2-CQ-bktII2aQEwsc7Sh0qqMAFH6XCHWiNdj-dpzPKeHrPORS7xRM7pfOcc49dPCZIpFaVkc8Ss7EIgzsBfaX7TM0C02LbVwy_E2gvoPbkYHPMstY2-kCh5n0O1n56z_WHKhTqUYAjSZaomxsrIYnuzLmfe1BTmoAIeJq-V7uFtojcBw-86QsUPOesW6JFPXOydXxGYajE0najC4BHha2dZYp5EmdKUiL3uNpE7X0SZ41UTjWksxauyRYdYacOJ-OQTLMBEVWgPW5pdi9yftWw9vgfAQTnk1WqTG3wu_7dIFyq2PH70W723JsoxxwJgRBnRGbWrptY1JJD-NHA7ItwQn-L5gdJG-haMlXDuoeqtuw3Mk0zbjVg4mKA-YNROtCddhB9Pr36tYsTz516tUP0Xty3LTvxDmWWh0ftHdBivRA9E1Sttp53xfK2JRS6JD75iy6epil-3LfIH3cIrzmJvbuD-UQaN4V3fX9vaUWcYUbhZ9BdWliSb1pkJETAMIExHJmE5FTBKozIIRVIUNuqUgjNzi2Q27Z1tiFZe07dUsHjZx8OQjStfV7kb9_vr554eHH9-_of3n48OvT-8b48s703SdpCJoZJku14wXsP8LqPvDwQ",
+  "template": {
+    "constraints": [
+      "head_r > shaft_r + 2.8",
+      "pitch < shaft_len * 0.25"
+    ],
+    "domain": "fastener",
+    "genus_rules": [],
+    "kind": "part",
+    "name": "assembly.bolt_nut",
+    "params": {
+      "clearance": {
+        "default": 0.35,
+        "max": 0.8,
+        "min": 0.15,
+        "type": "float",
+        "unit": "mm"
+      },
+      "head_h": {
+        "default": 7,
+        "max": 14,
+        "min": 4,
+        "type": "float",
+        "unit": "mm"
+      },
+      "head_r": {
+        "default": 11,
+        "max": 22,
+        "min": 7.5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "nut_h": {
+        "default": 8,
+        "max": 16,
+        "min": 4.5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "pitch": {
+        "default": 2.5,
+        "max": 4,
+        "min": 1.8,
+        "type": "float",
+        "unit": "mm"
+      },
+      "shaft_len": {
+        "default": 28,
+        "max": 55,
+        "min": 16,
+        "type": "float",
+        "unit": "mm"
+      },
+      "shaft_r": {
+        "default": 6,
+        "max": 12,
+        "min": 4,
+        "type": "float",
+        "unit": "mm"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "fdm_print",
+    "schema": "atta.recipe.template/v1",
+    "spec": {
+      "model": {
+        "features": [
+          {
+            "args": {
+              "height": {
+                "$param": "head_h"
+              },
+              "loop_xy": {
+                "$expr": "regpoly(head_r, 6)"
+              }
+            },
+            "id": "head",
+            "op": "extrude"
+          },
+          {
+            "args": {
+              "center": [
+                0,
+                0,
+                {
+                  "$expr": "head_h - 0.5"
+                }
+              ],
+              "height": {
+                "$param": "shaft_len"
+              },
+              "radius": {
+                "$param": "shaft_r"
+              },
+              "segments": 28
+            },
+            "id": "shank",
+            "op": "cylinder"
+          },
+          {
+            "args": {
+              "center": [
+                0,
+                0,
+                {
+                  "$expr": "head_h + 2.0"
+                }
+              ],
+              "major_radius": {
+                "$param": "shaft_r"
+              },
+              "pitch": {
+                "$param": "pitch"
+              },
+              "section_radius": {
+                "$expr": "pitch * 0.28"
+              },
+              "section_segments": 6,
+              "segments_per_turn": 20,
+              "turns": {
+                "$expr": "max(2.0, (shaft_len - 4.0) / pitch)"
+              }
+            },
+            "id": "thread",
+            "op": "helix"
+          },
+          {
+            "id": "bolt",
+            "inputs": [
+              "head",
+              "shank",
+              "thread"
+            ],
+            "op": "union"
+          },
+          {
+            "args": {
+              "height": {
+                "$param": "nut_h"
+              },
+              "loop_xy": {
+                "$expr": "regpoly(head_r, 6, 0, nut_x, 0)"
+              }
+            },
+            "id": "nut_raw",
+            "op": "extrude"
+          },
+          {
+            "args": {
+              "center": [
+                {
+                  "$expr": "nut_x"
+                },
+                0,
+                0
+              ],
+              "radius": {
+                "$expr": "shaft_r + pitch*0.32 + clearance"
+              },
+              "through": true
+            },
+            "id": "nut",
+            "inputs": [
+              "nut_raw"
+            ],
+            "op": "hole"
+          },
+          {
+            "args": {
+              "center": [
+                {
+                  "$expr": "nut_x / 2"
+                },
+                0,
+                1.25
+              ],
+              "size": [
+                {
+                  "$expr": "nut_x"
+                },
+                3,
+                2.5
+              ]
+            },
+            "id": "sprue",
+            "op": "box"
+          },
+          {
+            "id": "out",
+            "inputs": [
+              "bolt",
+              "nut",
+              "sprue"
+            ],
+            "op": "union"
+          }
+        ],
+        "kind": "graph",
+        "params": {
+          "clearance": 0.35,
+          "head_h": 7,
+          "head_r": 11,
+          "nut_h": 8,
+          "pitch": 2.5,
+          "shaft_len": 28,
+          "shaft_r": 6
+        },
+        "units": "mm",
+        "vars": {
+          "nut_x": "head_r * 2.4 + 6.0"
+        }
+      },
+      "schema": "atta.spec/v3"
+    },
+    "summary": "Hex-head threaded bolt and mating hex nut linked on a breakaway print sprue",
+    "tags": [
+      "bolt",
+      "fastener",
+      "hex",
+      "nut",
+      "thread",
+      "紧固件",
+      "螺栓",
+      "螺母"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "G1.C1.K1t.L11.S54x19x41.W1.2.T8.9.P7",
+    "vector": [
+      0.6691,
+      0.4997,
+      0.6237,
+      0.7572,
+      0.3502,
+      0.1476,
+      0.3916,
+      0.2711,
+      0.1,
+      0.192,
+      1.0,
+      0.8853
+    ],
+    "metrics": {
+      "genus": 1,
+      "symmetry": "C1",
+      "cavity": "through_passage",
+      "cavity_code": "1t",
+      "max_layers": 11,
+      "hollow_ratio": 0.3049,
+      "size_mm": [
+        54.4,
+        19.05,
+        41.19
+      ],
+      "wall_min_mm": 1.25,
+      "tortuosity": 8.853,
+      "volume_mm3": 6303.188,
+      "area_mm2": 4213.694,
+      "components": 1,
+      "n_tris": 4274,
+      "n_params": 7,
+      "bbox_fill": 0.1476,
+      "sphericity": 0.3916,
+      "convexity": 0.2711
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:25:01",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "clearance",
+      "head_h",
+      "head_r",
+      "nut_h",
+      "pitch",
+      "shaft_len",
+      "shaft_r"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "clearance",
+          "head_h",
+          "head_r",
+          "nut_h",
+          "pitch",
+          "shaft_len",
+          "shaft_r"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "G1.C1.K1t.L11.S54x19x41.W1.2.T8.9.P7",
+        "wall_min_mm": 1.25
+      }
+    ],
+    "ms": 1116.2
+  },
+  "signature": null
+}

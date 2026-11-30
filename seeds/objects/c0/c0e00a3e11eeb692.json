@@ -1,0 +1,297 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "c0e00a3e11eeb692",
+  "seed_uri": "AS1:G0.C2.K0.L7.S110x44x6.W6.T2.2.P8@c0e00a3e11eeb692~eNqNVc1q3DAQfhUhAoHgON6_NCzNIa9QcguLUexZ28SWXElONl18b6G3UnroM_QJ-jyh9C06Glteu5RNb5Zm9M3o0zef9zxR0lgtCmkNX9_xFGqbs7fM5kXyIMEYdsaicMUDnog6dpGnIsWMczaLwmjYPmOLcInBEmRmc7ettAQd6-GAg1nyTcBTVWE1vqbKTQUaszOQjYl1U4JrApMeCpliSi20xbAUFeDKws6GWECLR0jjuhQWMIg5osJj-64V95HCVjSl5evZZcArsePruftwVWdRwO1z7eC2pRIOvZEFpvKq4u2h7wnMqkeZzXuU-XEQInHaSLj0nYS-lch9HYPpyZzguP67Xq6iHufNK1eqVApET66KhAjmPYmYCdW9MobexdcYRXtYfB1CQqGoB4ifJi3N-4YW4ZXnOHyFn0FcE6DLv1lehKvjOKSsCcbS0zywM786htGSfkDiWjZliSsNBtwo7F1Iq4S65IlM4oXYFQaPmySHSuCmsFaEGpKihtBCRYK8eJy5lBoS15ejvnQfWxC20UT-nguddXrFuij_9V0URMGen8Cu1k7mw-hdsDlv8Wm0SIuGjpyQ2ml4ep26Zyk-AAEP0V45bTDa68iabB3eod0gTkEj14-VqnGhVSNTnLV7taOTvnNRFhmNcHeDkeIH7G4HUXMostxOm6dBHUlziNDGSGn-gYeEQYJORugHuHVze3vDfftZ-VznxvfvMmIv5_EF0PGkoZsO7B8jpUONLYLijqybziz7YhtfzYFula6oFB30bjU55ikeoXqItNhuAfWYuPhTDpIu3wvDkcOur9lpj3rq9OsL0Rz_fyGcASWP1iDAcQnV2An66G5D9Sl8e3ByTK3zf7m1s-iD6a4GKZFjegfsbI_EMnKngx3NJ55yOTjDctl2424Gz5hOrxvUi8cFBZqqEvoZI-861TP32yEKmWnqWmlbyIwZKCGx4r4E5glgSjPPADOYVMJ51xsjiWJzIuso69w2GF1iKOLIKcX7hny3O_b7y49fnz67j-9fXz7-fPnxzS03dFkZ957C11tRGmj_AIaRjQM",
+  "template": {
+    "constraints": [
+      "depth < thickness * 0.5",
+      "cap_h < width - 10.0",
+      "cap_h * 3.4 < length",
+      "corner_r < width * 0.4"
+    ],
+    "domain": "consumer",
+    "genus_rules": [],
+    "kind": "part",
+    "name": "text.engraved_plate",
+    "params": {
+      "cap_h": {
+        "default": 16,
+        "max": 26,
+        "min": 10,
+        "type": "float",
+        "unit": "mm"
+      },
+      "corner_r": {
+        "default": 5,
+        "max": 12,
+        "min": 2,
+        "type": "float",
+        "unit": "mm"
+      },
+      "depth": {
+        "default": 1.4,
+        "max": 2.6,
+        "min": 0.6,
+        "type": "float",
+        "unit": "mm"
+      },
+      "length": {
+        "default": 110,
+        "max": 180,
+        "min": 70,
+        "type": "float",
+        "unit": "mm"
+      },
+      "mode": {
+        "choices": [
+          "engrave",
+          "emboss"
+        ],
+        "default": "engrave",
+        "type": "enum"
+      },
+      "stroke_w": {
+        "default": 2,
+        "max": 3.8,
+        "min": 1.2,
+        "type": "float",
+        "unit": "mm"
+      },
+      "thickness": {
+        "default": 6,
+        "max": 12,
+        "min": 3.5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "width": {
+        "default": 44,
+        "max": 80,
+        "min": 28,
+        "type": "float",
+        "unit": "mm"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "cnc_3axis",
+    "schema": "atta.recipe.template/v1",
+    "spec": {
+      "model": {
+        "features": [
+          {
+            "args": {
+              "center": [
+                0,
+                0,
+                {
+                  "$expr": "thickness / 2"
+                }
+              ],
+              "radius": {
+                "$param": "corner_r"
+              },
+              "size": [
+                {
+                  "$param": "length"
+                },
+                {
+                  "$param": "width"
+                },
+                {
+                  "$param": "thickness"
+                }
+              ]
+            },
+            "id": "plate",
+            "op": "rounded_box"
+          },
+          {
+            "args": {
+              "align": "center",
+              "depth": {
+                "$param": "depth"
+              },
+              "height": {
+                "$param": "cap_h"
+              },
+              "mode": {
+                "$param": "mode"
+              },
+              "stroke_width": {
+                "$param": "stroke_w"
+              },
+              "text": "ATTA"
+            },
+            "id": "glyphs",
+            "op": "text_engrave"
+          },
+          {
+            "args": {
+              "translate": [
+                0,
+                0,
+                {
+                  "$param": "thickness"
+                }
+              ]
+            },
+            "id": "glyphs_top",
+            "inputs": [
+              "glyphs"
+            ],
+            "op": "transform"
+          },
+          {
+            "id": "engraved",
+            "inputs": [
+              "plate",
+              "glyphs_top"
+            ],
+            "op": "difference",
+            "when": {
+              "$expr": "mode == 'engrave'"
+            }
+          },
+          {
+            "id": "embossed",
+            "inputs": [
+              "plate",
+              "glyphs_top"
+            ],
+            "op": "union",
+            "when": {
+              "$expr": "mode == 'emboss'"
+            }
+          },
+          {
+            "id": "out",
+            "inputs": [
+              "engraved",
+              "embossed"
+            ],
+            "op": "union"
+          }
+        ],
+        "kind": "graph",
+        "params": {
+          "cap_h": 16,
+          "corner_r": 5,
+          "depth": 1.4,
+          "length": 110,
+          "mode": "engrave",
+          "stroke_w": 2,
+          "thickness": 6,
+          "width": 44
+        },
+        "units": "mm"
+      },
+      "schema": "atta.spec/v3"
+    },
+    "summary": "Rounded nameplate supporting selectable engraved or embossed single-stroke text",
+    "tags": [
+      "emboss",
+      "engrave",
+      "nameplate",
+      "plaque",
+      "text",
+      "铭牌",
+      "雕刻字牌"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "G0.C2.K0.L7.S110x44x6.W6.T2.2.P8",
+    "vector": [
+      0.7849,
+      0.6344,
+      0.3243,
+      0.4,
+      0.0545,
+      0.9822,
+      0.382,
+      0.9867,
+      0.0,
+      0.3042,
+      0.0,
+      0.2171
+    ],
+    "metrics": {
+      "genus": 0,
+      "symmetry": "C2",
+      "cavity": "solid_core",
+      "cavity_code": "0",
+      "max_layers": 7,
+      "hollow_ratio": 0.1184,
+      "size_mm": [
+        110.0,
+        44.0,
+        6.0
+      ],
+      "wall_min_mm": 6.0,
+      "tortuosity": 2.171,
+      "volume_mm3": 28523.952,
+      "area_mm2": 11818.902,
+      "components": 1,
+      "n_tris": 806,
+      "n_params": 8,
+      "bbox_fill": 0.9822,
+      "sphericity": 0.382,
+      "convexity": 0.9867
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:25:46",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "cap_h",
+      "corner_r",
+      "depth",
+      "length",
+      "mode",
+      "stroke_w",
+      "thickness",
+      "width"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "cap_h",
+          "corner_r",
+          "depth",
+          "length",
+          "mode",
+          "stroke_w",
+          "thickness",
+          "width"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "G0.C2.K0.L7.S110x44x6.W6.T2.2.P8",
+        "wall_min_mm": 6.0
+      }
+    ],
+    "ms": 517.6
+  },
+  "signature": null
+}

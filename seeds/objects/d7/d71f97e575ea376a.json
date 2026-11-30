@@ -1,0 +1,194 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "d71f97e575ea376a",
+  "seed_uri": "AS1:G0.C1.K1t.L1.S60x40x32.W3.3.T2.8.P4@d71f97e575ea376a~eNqNU0uO2zAMvYogdOlJnEw6aIMeovvACDg2bQvRD7KcD4Lcomg3nUUXPdr0HCVlO8EExaDwwqRIPT6ST2dZOtvFAMrGTq43sg7Oxm0rvohnKHdkPIjFLJdFJitnKEuuZYMWA2iZsdV329Br5LuUs1O2ogwPIVLYgkH2gjIqqj3ODlg1SAGKg6ErZzkUYavCGnod5fpxmUkDR7n-nJPBFRdkxJNnrFo7YOjeKkqVxshLNnF-g_I0gqwmkOX7GBptE-8g8hFj8enK5OP7KAdV3YGsriCr_2vnksaDlnzba01ewA55OWcOBVdiR44Ee6KLXdmiAXZjhFnAUnmcRTReQ8T5fsEpHkumZFyFmo0aIfYhrewsITRpES2qpo1sfUjbIcihGZ6Nc357PKUgHn2g2GaTZyIvMrEZBnfnDGvlE0ob11MUqTnFAglwIGbOk4nHGPoKqc6NTHCR6G8rbIgjyYA-Ehep1HbcVyI-MXkYaoq5WCaM6TyxH0_zYirseh63sr4f5M5EipFJwq9doCXcpNwE8O0_Jcs6vSrv6aYgls2og1V-GXbbXRXydmG8m_n-MQV6YyDQkOVXLoUxqFJ02nmsBPl-nh6PeNau3ImDot7o5cbgtIZnjcOQBVhKRghiWGdHxCM0qdPrK6QzxmNlMDr9p2f55_vP15dfbPz-9vrygwcTW2W3o2Dkugbd4eUv17lf6Q",
+  "template": {
+    "constraints": [
+      "front_h < back_h - 1.0"
+    ],
+    "domain": "general",
+    "genus_rules": [],
+    "kind": "part",
+    "name": "primitive.wedge",
+    "params": {
+      "back_h": {
+        "default": 32,
+        "max": 90,
+        "min": 10,
+        "type": "float",
+        "unit": "mm"
+      },
+      "front_h": {
+        "default": 6,
+        "max": 40,
+        "min": 2,
+        "type": "float",
+        "unit": "mm"
+      },
+      "length": {
+        "default": 60,
+        "max": 180,
+        "min": 15,
+        "type": "float",
+        "unit": "mm"
+      },
+      "width": {
+        "default": 40,
+        "max": 140,
+        "min": 10,
+        "type": "float",
+        "unit": "mm"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "any",
+    "schema": "atta.recipe.template/v1",
+    "spec": {
+      "model": {
+        "features": [
+          {
+            "args": {
+              "height": {
+                "$param": "width"
+              },
+              "loop_xy": {
+                "$expr": "[[0, 0], [length, 0], [length, back_h], [0, front_h]]"
+              }
+            },
+            "id": "raw",
+            "op": "extrude"
+          },
+          {
+            "args": {
+              "rotate_deg": [
+                90,
+                0,
+                0
+              ],
+              "translate": [
+                {
+                  "$expr": "-length / 2"
+                },
+                {
+                  "$expr": "width / 2"
+                },
+                0
+              ]
+            },
+            "id": "out",
+            "inputs": [
+              "raw"
+            ],
+            "op": "transform"
+          }
+        ],
+        "kind": "graph",
+        "params": {
+          "back_h": 32,
+          "front_h": 6,
+          "length": 60,
+          "width": 40
+        },
+        "units": "mm"
+      },
+      "schema": "atta.spec/v3"
+    },
+    "summary": "Parametric sloped ramp/wedge block with controllable front and rear heights",
+    "tags": [
+      "primitive",
+      "ramp",
+      "slope",
+      "wedge",
+      "斜坡",
+      "楔块"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "G0.C1.K1t.L1.S60x40x32.W3.3.T2.8.P4",
+    "vector": [
+      0.6851,
+      0.6189,
+      0.5828,
+      0.6667,
+      0.5333,
+      0.5938,
+      0.7002,
+      1.0,
+      0.0,
+      0.192,
+      1.0,
+      0.275
+    ],
+    "metrics": {
+      "genus": 0,
+      "symmetry": "C1",
+      "cavity": "through_passage",
+      "cavity_code": "1t",
+      "max_layers": 1,
+      "hollow_ratio": 0.0,
+      "size_mm": [
+        60.0,
+        40.0,
+        32.0
+      ],
+      "wall_min_mm": 3.34,
+      "tortuosity": 2.75,
+      "volume_mm3": 45600.0,
+      "area_mm2": 8815.645,
+      "components": 1,
+      "n_tris": 12,
+      "n_params": 4,
+      "bbox_fill": 0.5938,
+      "sphericity": 0.7002,
+      "convexity": 1.0
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:24:57",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "back_h",
+      "front_h",
+      "length",
+      "width"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "back_h",
+          "front_h",
+          "length",
+          "width"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "G0.C1.K1t.L1.S60x40x32.W3.3.T2.8.P4",
+        "wall_min_mm": 3.34
+      }
+    ],
+    "ms": 64.7
+  },
+  "signature": null
+}

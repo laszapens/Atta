@@ -238,22 +238,38 @@ def test_validate_mesh_agreement_and_self_intersection_constraints():
 # ------------------------------------------------------- patch_spec
 
 def test_patch_spec_recipe_scalar_and_params_dict():
-    spec = {
-        "schema": S.SCHEMA,
-        "name": "mug",
-        "model": {"kind": "recipe", "id": "product.mug", "params": {"height": 95}},
-    }
-    res = S.patch_spec(spec, {"height": 115})
-    assert res["ok"], res["errors"]
-    assert res["spec"]["model"]["params"]["height"] == 115.0
-    assert res["delta"]["changed"] is True
-    assert res["delta"]["params"]["height"]["after"] == 115.0
-    assert spec["model"]["params"]["height"] == 95  # input unchanged
+    from atta import features, recipes
+    rec = recipes.Recipe(
+        id="ext.patch_mug",
+        name="Patch Mug",
+        description="Ephemeral external recipe for patch_spec tests.",
+        material="ceramic",
+        expected_genus=0,
+        params={"height": recipes.ParamSpec("float", 95.0, min=40.0, max=160.0, unit="mm")},
+        presets={"safe": {}, "nominal": {}, "hero": {}},
+        constraints=[],
+        build=lambda v, q: (features.evaluate([{"id": "c", "op": "cylinder", "args": {"radius": 35.0, "height": v["height"] * 1000.0}}]), {"material": "ceramic"}),
+    )
+    recipes.register(rec)
+    try:
+        spec = {
+            "schema": S.SCHEMA,
+            "name": "mug",
+            "model": {"kind": "recipe", "id": rec.id, "params": {"height": 95}},
+        }
+        res = S.patch_spec(spec, {"height": 115})
+        assert res["ok"], res["errors"]
+        assert res["spec"]["model"]["params"]["height"] == 115.0
+        assert res["delta"]["changed"] is True
+        assert res["delta"]["params"]["height"]["after"] == 115.0
+        assert spec["model"]["params"]["height"] == 95  # input unchanged
 
-    res2 = S.patch_spec(spec, {"params": {"height": 120}, "material": "porcelain"})
-    assert res2["ok"], res2["errors"]
-    assert res2["spec"]["model"]["params"]["height"] == 120.0
-    assert res2["spec"]["material"] == "porcelain"
+        res2 = S.patch_spec(spec, {"params": {"height": 120}, "material": "porcelain"})
+        assert res2["ok"], res2["errors"]
+        assert res2["spec"]["model"]["params"]["height"] == 120.0
+        assert res2["spec"]["material"] == "porcelain"
+    finally:
+        recipes.unregister(rec.id)
 
 
 def test_patch_spec_graph_locate_then_infill_preserves_siblings():

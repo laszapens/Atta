@@ -66,7 +66,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url)) // .../plugin/lib
 const NL = String.fromCharCode(10)
-const VERSION = '1.2.3-beta.1'
+const VERSION = '1.3.1-beta.0'
 const PLUGIN_NAME = '@atta/dsh-atta'
 const DIAGNOSTIC_TOOL = 'atta_plugin_status'
 
@@ -86,6 +86,8 @@ const TOOL_TIMEOUT_MS = {
   atta_run: 1800000,
   atta_conjure: 600000,
   atta_design: 300000,
+  atta_assembly: 600000,
+  atta_seed: 300000,
 }
 const DIAGNOSTIC_TIMEOUT_MS = 10000
 
@@ -104,6 +106,8 @@ const CONCURRENT = {
   atta_run: false,
   atta_conjure: false,
   atta_design: true,
+  atta_assembly: false,
+  atta_seed: false,
 }
 
 const TOOL_NAMES = Object.keys(TOOL_TIMEOUT_MS)
@@ -1015,6 +1019,12 @@ function humanSummary(name, result, attached) {
       }
       return lines.join(NL)
     }
+    case 'atta_assembly':
+      return 'assembly op=' + String(data.op || '?') + ' status=' + String(data.status || '?') +
+        (data.committed_model_id ? ' committed=' + String(data.committed_model_id) : '')
+    case 'atta_seed':
+      return 'seed op=' + String(data.op || '?') +
+        (data.one_line ? '; ' + String(data.one_line) : (data.name ? ' name=' + String(data.name) : ''))
     default:
       return ''
   }
@@ -1203,6 +1213,81 @@ function toolSpecs() {
         min_draft_deg: { type: 'number', default: 1, description: 'minimum draft angle for mold release' },
         tool_radius_mm: { type: 'number', default: 3, description: 'cutter radius for inside corners' },
         readability_threshold: { type: 'number', default: 0.9, description: 'silhouette readability threshold' },
+      },
+    },
+    {
+      name: 'atta_assembly',
+      description:
+        '[Atta v' + VERSION + '] Advanced SE(3) assembly analysis and repair: mass_properties (tetrahedral mass/COM/inertia/tip-over stability), sweep_motion (warm-started closed-loop kinematic sweep & dynamic collision), tolerance_stack (WC/RSS 3sigma/Monte-Carlo), seat_contact, and resolve_collisions (commit=true persists repaired model_id).',
+      parameters: {
+        op: { type: 'string', enum: ['mass_properties', 'sweep_motion', 'tolerance_stack', 'seat_contact', 'resolve_collisions'], default: 'mass_properties', description: 'analysis or repair operation' },
+        model_id: { type: 'string', description: 'existing assembly model_id; omits to use current model' },
+        spec: { ...JSON_OBJECT, description: 'optional inline assembly Spec v3' },
+        quality: { type: 'string', enum: ['draft', 'review', 'deliver'], description: 'build quality tier' },
+        densities: { ...JSON_OBJECT, description: 'mass_properties: per-part density override g/cm^3' },
+        gravity_axis: { type: 'array', items: { type: 'number' }, description: 'mass_properties: gravity direction vector' },
+        support_band_mm: { type: 'number', default: 1.0, description: 'mass_properties: ground contact band mm' },
+        driver: { ...JSON_OBJECT, description: 'sweep_motion: mate or part motion driver' },
+        check_collision: { type: 'boolean', default: true, description: 'sweep_motion: exact collision check per frame' },
+        check_clearance: { type: 'boolean', default: true, description: 'sweep_motion: min clearance sampling per frame' },
+        clearance_threshold_mm: { type: 'number', default: 5.0, description: 'sweep_motion: clearance threshold mm' },
+        max_nfev: { type: 'integer', default: 200, description: 'sweep_motion: max solver evaluations per frame' },
+        tol_mm: { type: 'number', default: 0.02, description: 'solver/seating tolerance mm' },
+        tolerances: { type: 'array', items: JSON_OBJECT, description: 'tolerance_stack: tolerance contributors' },
+        measurement: { ...JSON_OBJECT, description: 'tolerance_stack: target measurement spec' },
+        monte_carlo: { type: 'integer', default: 0, description: 'tolerance_stack: Monte-Carlo sample count' },
+        seed: { type: 'integer', default: 42, description: 'tolerance_stack: RNG seed' },
+        fixed_part: { type: 'string', description: 'seat_contact: stationary reference part id' },
+        moving_part: { type: 'string', description: 'seat_contact: sliding part id' },
+        axis: { type: 'array', items: { type: 'number' }, description: 'seat_contact: slide direction vector' },
+        target_gap_mm: { type: 'number', default: 0.0, description: 'seat_contact: target gap mm' },
+        max_travel_mm: { type: 'number', default: 200.0, description: 'seat_contact: max travel distance mm' },
+        target_clearance_mm: { type: 'number', default: 0.2, description: 'resolve_collisions: target clearance mm' },
+        max_iters: { type: 'integer', default: 8, description: 'resolve_collisions: max repair iterations' },
+        commit: { type: 'boolean', default: false, description: 'seat_contact/resolve_collisions: commit repaired assembly as new model_id' },
+      },
+    },
+    {
+      name: 'atta_seed',
+      description:
+        '[Atta v' + VERSION + '] ATTA-SEED v1 local seed hub for parts, SE(3) assemblies, and reusable $seed macros: search (bilingual BM25 + 4-channel phenotype codon + shape-by-shape compact cards), inspect, sprout (instantiate/build), eject (editable Spec v3 with parent lineage), distill/gate (4-stage security/sensitivity/LHS/phenotype quality gate), delete, stats, rebuild_index.',
+      parameters: {
+        op: { type: 'string', enum: ['search', 'inspect', 'sprout', 'eject', 'distill', 'gate', 'delete', 'stats', 'rebuild_index'], default: 'search', description: 'seed hub operation' },
+        query: { type: 'string', description: 'search: English or Chinese keywords' },
+        seed: { type: 'string', description: 'inspect/sprout/eject/delete: 16-hex hash, name, or AS1:... URI' },
+        kind: { type: 'string', enum: ['part', 'assembly', 'macro'], description: 'seed kind filter or target' },
+        domain: { type: 'string', description: 'engineering domain tag' },
+        process: { type: 'string', description: 'manufacturing process tag' },
+        tags: { type: 'array', items: { type: 'string' }, description: 'semantic tags' },
+        genus: { type: 'integer', description: 'search: exact topological genus' },
+        genus_min: { type: 'integer', description: 'search: min genus' },
+        genus_max: { type: 'integer', description: 'search: max genus' },
+        symmetry: { type: 'string', description: 'search: rotational symmetry order (e.g. Cinf, C4, C20)' },
+        cavity: { type: 'string', description: 'search: solid_core | open_cavity | sealed_cavity | through_passage' },
+        wall_min_mm: { type: 'number', description: 'search: min wall lower bound mm' },
+        wall_max_mm: { type: 'number', description: 'search: min wall upper bound mm' },
+        similar_to: { type: 'string', description: 'search: model_id or seed name/hash for shape-by-shape retrieval' },
+        limit: { type: 'integer', default: 8, description: 'search: max cards returned' },
+        params: { ...JSON_OBJECT, description: 'sprout/eject param overrides or distill params' },
+        preset: { type: 'string', description: 'sprout/eject named preset' },
+        build: { type: 'boolean', default: true, description: 'sprout: build and persist model_id immediately' },
+        register: { type: 'boolean', default: false, description: 'sprout: also register part seed in session recipe registry' },
+        quality: { type: 'string', enum: ['draft', 'review', 'deliver'], default: 'draft' },
+        name: { type: 'string', description: 'distill/gate/sprout seed or model name' },
+        spec: { ...JSON_OBJECT, description: 'distill/gate: Spec v3 graph or assembly' },
+        macro: { ...JSON_OBJECT, description: 'distill/gate: macro definition object' },
+        model_id: { type: 'string', description: 'distill/gate: distill from existing workspace model_id' },
+        params_schema: { ...JSON_OBJECT, description: 'distill/gate: explicit parameter bounds schema' },
+        summary: { type: 'string', description: 'distill/gate: concise one-line summary' },
+        constraints: { type: 'array', items: { type: 'string' }, description: 'distill/gate: parameter constraint expressions' },
+        presets: { ...JSON_OBJECT, description: 'distill/gate: named presets map' },
+        parent: { type: 'string', description: 'distill/gate: parent seed hash for lineage' },
+        genus_rules: { type: 'array', items: JSON_OBJECT, description: 'distill/gate: intentional topology change rules' },
+        thin_feature: { type: 'boolean', default: false, description: 'distill/gate: allow <0.35mm thin features' },
+        dry_run: { type: 'boolean', default: false, description: 'distill: run gate without storing' },
+        check_sensitivity: { type: 'boolean', default: true, description: 'distill/gate: run OAT parameter sensitivity check' },
+        n_lhs: { type: 'integer', default: 6, description: 'distill/gate: LHS fuzz sample count' },
+        hub_root: { type: 'string', description: 'optional seed hub directory override' },
       },
     },
 

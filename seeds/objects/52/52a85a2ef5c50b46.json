@@ -1,0 +1,253 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "52a85a2ef5c50b46",
+  "seed_uri": "AS1:G1.Cinf.K1t.L4.S100x100x26.W5.6.T2.5.P8@52a85a2ef5c50b46~eNqNVUtu2zAQvYpAZJGkjiNbtpsaRY_QCxiGQVNjiYhEChTlxjW87AnaboteoECB7nqfBD1GZyjSsprCyMYmNcM3H7553DOhVW0Nl8rWbL5ga21gZaK3kQJxj4ubKBnGbMD89lW01oV1i_Fwim6VSFcG7e7_uXlTcJWB8xhH11El6ce53kZqRc519C4cunaxlgOW6hITYnO2Nlzcg8XTGaimXpmmAEoTfe6lStGj4obMipeAuxJEzpUUvBi2kSkzbniJh_asDUOrFDa8KSybJ8PpgJX8gc1f4z_FHA-Y3VUEtik0J-xGSUvYJTsMfH96GKMAkYw9xuw8xrEppyjT2KO8iT1KEr8IxvaTCTDjADM9j-JvoQcy8xijUFByxECedAhCN7g9eHbk_UQCSDJ7WVdahvUwxhOPMZl6jNHkPEhLx94N34ULnoQbPnvFB8cYwLrmqikK3BmowTWITEYLqGuqXYlVwh9kjcdrkUPJ8SO3lg8NCFnB0EJZFdzC7XZELhUIyqvUKRS02AC3jXFs3jNuMncDCL-RBVLjI-0u4KHCYthi0bJuEMXLQbQI9Hm2DYSgr203z3_DKW0vjowhxFljvFxSl2vISnCCMbnDraRBXOt0h3XqCtcGtrrYArp2pQk8AMZVG-pqheA6Erq-NDy9xMBXV-7Qvx61VD2PmwQVIAeZ5fa0USe5z1BJMDU8JBsX_8LpgEvUqUCvjHHclUHD4OsQuwJVBki9DFR4Ya4QXa6lIvYga7RCWzsGpzHCUFEQSwo1j2kF1Wm2ySwexp0OkvOWkwGLIB7u24x0QwyVqmqCQrtGt2eWPtNUbjaArBXY9E4cM8Or_L8S6HQvaBkJWKdJJESdtJCeHCVi1k36aNZNLI2pH7yE-EDTVB9Hsj8cNAe328QZmrLkZoeW9wgEKb4OFXj-RR-kzaNKF9y41-FGSCMKiEpqtVRZlGt6CXCQeea7goW1Tizkj4vuQaA2IP7qaHr69fXx009c_Pn2--n758cfX6ibNpdq5WeTzTe8qOHwFxUmTI0",
+  "template": {
+    "constraints": [
+      "bore_r < neck_r - 3.0",
+      "neck_r + bolt_r + 2.5 < pcd_r",
+      "pcd_r + bolt_r + 2.5 < flange_r",
+      "2 * pi * pcd_r / n_bolts > bolt_r * 3.0"
+    ],
+    "domain": "bracket",
+    "genus_rules": [],
+    "kind": "part",
+    "name": "mechanical.flange",
+    "params": {
+      "bolt_r": {
+        "default": 3.5,
+        "max": 7,
+        "min": 2,
+        "type": "float",
+        "unit": "mm"
+      },
+      "bore_r": {
+        "default": 15,
+        "max": 32,
+        "min": 6,
+        "type": "float",
+        "unit": "mm"
+      },
+      "flange_r": {
+        "default": 50,
+        "max": 90,
+        "min": 30,
+        "type": "float",
+        "unit": "mm"
+      },
+      "flange_t": {
+        "default": 10,
+        "max": 20,
+        "min": 5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "n_bolts": {
+        "default": 6,
+        "max": 12,
+        "min": 3,
+        "type": "int",
+        "unit": "count"
+      },
+      "neck_h": {
+        "default": 16,
+        "max": 36,
+        "min": 6,
+        "type": "float",
+        "unit": "mm"
+      },
+      "neck_r": {
+        "default": 24,
+        "max": 45,
+        "min": 14,
+        "type": "float",
+        "unit": "mm"
+      },
+      "pcd_r": {
+        "default": 38,
+        "max": 74,
+        "min": 22,
+        "type": "float",
+        "unit": "mm"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "cnc_3axis",
+    "schema": "atta.recipe.template/v1",
+    "spec": {
+      "model": {
+        "features": [
+          {
+            "args": {
+              "profile_rz": {
+                "$expr": "[[bore_r, 0], [flange_r, 0], [flange_r, flange_t], [neck_r, flange_t], [neck_r, flange_t + neck_h], [bore_r, flange_t + neck_h], [bore_r, 0]]"
+              },
+              "segments": 48
+            },
+            "id": "body",
+            "op": "revolve"
+          },
+          {
+            "args": {
+              "center": [
+                {
+                  "$expr": "pcd_r * cos(rad(ang))"
+                },
+                {
+                  "$expr": "pcd_r * sin(rad(ang))"
+                },
+                -3
+              ],
+              "height": {
+                "$expr": "flange_t + 6.0"
+              },
+              "radius": {
+                "$param": "bolt_r"
+              },
+              "segments": 20
+            },
+            "id": "bolts",
+            "op": "cylinder",
+            "repeat": {
+              "combine": "union",
+              "count": {
+                "$param": "n_bolts"
+              },
+              "start": 0,
+              "step": {
+                "$expr": "360.0 / n_bolts"
+              },
+              "var": "ang"
+            }
+          },
+          {
+            "id": "out",
+            "inputs": [
+              "body",
+              "bolts"
+            ],
+            "op": "difference"
+          }
+        ],
+        "kind": "graph",
+        "params": {
+          "bolt_r": 3.5,
+          "bore_r": 15,
+          "flange_r": 50,
+          "flange_t": 10,
+          "n_bolts": 6,
+          "neck_h": 16,
+          "neck_r": 24,
+          "pcd_r": 38
+        },
+        "units": "mm"
+      },
+      "schema": "atta.spec/v3"
+    },
+    "summary": "Necked pipe flange with polar bolt-circle mounting holes",
+    "tags": [
+      "bolt_circle",
+      "flange",
+      "mechanical",
+      "pipe_flange",
+      "法兰",
+      "螺栓孔"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "G1.Cinf.K1t.L4.S100x100x26.W5.6.T2.5.P8",
+    "vector": [
+      0.7692,
+      0.7692,
+      0.5493,
+      1.0,
+      0.26,
+      0.3374,
+      0.4168,
+      0.5858,
+      0.1,
+      1.0,
+      1.0,
+      0.2494
+    ],
+    "metrics": {
+      "genus": 1,
+      "symmetry": "Cinf",
+      "cavity": "through_passage",
+      "cavity_code": "1t",
+      "max_layers": 4,
+      "hollow_ratio": 0.549,
+      "size_mm": [
+        100.0,
+        100.0,
+        26.0
+      ],
+      "wall_min_mm": 5.56,
+      "tortuosity": 2.494,
+      "volume_mm3": 87724.506,
+      "area_mm2": 22909.549,
+      "components": 1,
+      "n_tris": 1068,
+      "n_params": 8,
+      "bbox_fill": 0.3374,
+      "sphericity": 0.4168,
+      "convexity": 0.5858
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:25:00",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "bolt_r",
+      "bore_r",
+      "flange_r",
+      "flange_t",
+      "n_bolts",
+      "neck_h",
+      "neck_r",
+      "pcd_r"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "bolt_r",
+          "bore_r",
+          "flange_r",
+          "flange_t",
+          "n_bolts",
+          "neck_h",
+          "neck_r",
+          "pcd_r"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "G1.Cinf.K1t.L4.S100x100x26.W5.6.T2.5.P8",
+        "wall_min_mm": 5.56
+      }
+    ],
+    "ms": 438.5
+  },
+  "signature": null
+}

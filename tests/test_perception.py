@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Text/ASCII perception: no render, no Blender, deterministic."""
+"""Text/ASCII perception: no render, no Blender, deterministic (blank-slate 1.3.1beta)."""
 
 from __future__ import annotations
 
@@ -15,8 +15,39 @@ def home(tmp_path, monkeypatch):
     return tmp_path
 
 
+def _ring_cup_spec(height: float = 95.0, radius: float = 40.0) -> dict:
+    return {
+        "schema": "atta.spec/v3",
+        "name": "perc-cup",
+        "model": {
+            "kind": "graph",
+            "output": "ring",
+            "features": [
+                {"id": "outer", "op": "cylinder",
+                 "args": {"radius": radius, "height": height, "center": [0, 0, height / 2]}},
+                {"id": "bore", "op": "cylinder",
+                 "args": {"radius": radius * 0.65, "height": height + 10.0, "center": [0, 0, height / 2]}},
+                {"id": "ring", "op": "difference", "inputs": ["outer", "bore"]},
+            ],
+        },
+    }
+
+
+def _bowl_spec() -> dict:
+    return {
+        "schema": "atta.spec/v3",
+        "name": "perc-bowl",
+        "model": {
+            "kind": "graph",
+            "features": [
+                {"id": "b", "op": "box", "args": {"size": [110, 110, 45]}},
+            ],
+        },
+    }
+
+
 def test_perceive_returns_text_traits_views_and_sections(home):
-    mid = engine.model("product.mug", quality="draft")["model_id"]
+    mid = engine.model(spec=_ring_cup_spec(height=95.0), quality="draft")["model_id"]
     out = engine.describe(mid, perceive=True, views=["front", "top", "right"],
                           res=16, sections=[0.5])
     pack = out["perception"]
@@ -35,13 +66,7 @@ def test_perceive_returns_text_traits_views_and_sections(home):
     assert len(pack["signature"]["sha256"]) == 64
 
 
-def test_trace_recipe_and_graph(home):
-    mug = engine.model("product.mug")["model_id"]
-    tr = engine.describe(mug, trace=True)["trace"]
-    assert tr["kind"] == "recipe"
-    assert tr["steps"][0]["id"] == "product.mug"
-    assert "revolve" in tr["steps"][0]["tags"]
-
+def test_trace_graph(home):
     spec = {
         "schema": "atta.spec/v3",
         "name": "trace-bracket",
@@ -67,9 +92,9 @@ def test_trace_recipe_and_graph(home):
 
 
 def test_diff_returns_iou_and_ascii(home):
-    mug = engine.model("product.mug")["model_id"]
-    bowl = engine.model("product.bowl")["model_id"]
-    out = engine.describe(bowl, compare_to=mug, views=["front", "top"], res=16)
+    cup = engine.model(spec=_ring_cup_spec())["model_id"]
+    bowl = engine.model(spec=_bowl_spec())["model_id"]
+    out = engine.describe(bowl, compare_to=cup, views=["front", "top"], res=16)
     diff = out["diff"]
     assert set(diff["views"]) == {"front", "top"}
     for row in diff["views"].values():
@@ -81,7 +106,7 @@ def test_diff_returns_iou_and_ascii(home):
 
 
 def test_describe_tool_exposes_perception(home):
-    mid = engine.model("product.mug")["model_id"]
+    mid = engine.model(spec=_ring_cup_spec())["model_id"]
     env = call_tool("atta_describe", {
         "model_id": mid, "perceive": True, "res": 12,
         "views": ["front"], "sections": 0.5,

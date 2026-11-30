@@ -707,10 +707,15 @@ def interference(a: M.Mesh, b: M.Mesh) -> dict:
             res = trimesh.boolean.intersection([ta, tb], engine="manifold")
             if res is None:
                 raise ValueError("boolean returned no result")
-            if hasattr(res, "volume"):
-                vol_m3 = abs(float(res.volume))
+            if hasattr(res, "faces"):
+                vol_m3 = 0.0 if len(res.faces) == 0 else abs(float(res.volume))
             elif hasattr(res, "geometry"):
-                vol_m3 = abs(sum(float(g.volume) for g in res.geometry.values()))
+                vol_m3 = abs(sum(
+                    (0.0 if (hasattr(g, "faces") and len(g.faces) == 0) else float(g.volume))
+                    for g in res.geometry.values()
+                ))
+            elif hasattr(res, "volume"):
+                vol_m3 = abs(float(res.volume))
             else:
                 raise ValueError("boolean returned an unsupported result")
             method = "trimesh.boolean.intersection"

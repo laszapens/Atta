@@ -1,0 +1,348 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "67b2ae3d2a8c8cf2",
+  "seed_uri": "AS1:G0.C2.K1t.L3.S80x40x16.W4.4.T3.5.P7@67b2ae3d2a8c8cf2~eNqlVk1y2zYUvgoGk4V_KIqiJNvR9BZdajQciHykWJMABwRtuR6tu8oyV2gXXbQXaG6T5Bp5DyAp0o7kTrKRCODhw_fwfcDDM4-VrI0WuTQ1X615YqId-4XtIM92hl2xwL9Zco9LiO-jR3bNwiuKuDJCXmiRXAiZFRAlkF1e2sG4AKGFjAExHvPE7NiELf2AbzyeqBJX4Su-1SK-B4OoGcimjnRTAK2NMfe5TDCiEpqGpSgBW6KuodwWT36iHsCIvIh-U0gXAzBOlDj1mfc8qJFAKprC8NXszuOl2PPVPMQPWhw7zFNFqGmhBGE0MsdITlMPHu_5j3ACf94CBf5dixT4s1NYZUlQtE8jlNsWY7ZoIRbnAZwG44RuXiY0C86DFCAzM-axCFqQ90ELEr4B4tQfM-lAwi6b5XkM64YRxLxL5rbnEZ7DOFjBAZVfyaYosKWhBrLtMw1pFUNd09SkjCrtHFLHOygFmcgY4WuI8wp8A2VVCAPThxmFVBATr1IlUNBHCsI02loSjaUza7AY1wWNXYEXeM_8HewrbLUasSkL-QH9W-e_g532zloTA1zaB2_Q1Uoy6mu1Pmwwk5yOQK3ojETb4h4pqoqOjdrbOR2joz06Mg4Yz-ECTxxpr1QV7Z-GIev1xIk5DfFk9m73ugM_YWTbjcfWfdj12TB7Hk-FXbOZH1DUpA-bnAzbWIVd8oUyUdyYLnXYG90kMEpfK4MSuiO_fk-q4EocbzJZk7ZWqZdbY2mGdnOCzWgxRMPFclk17hrsGWxaChY4Vbq0JOzEFJ1VwHjaULUeuMNI8jQFNHA8zqS31pGuuzqv2Z3jOkjkYqTA5fQHfTe2rwMbuI8Si7aihv9hvlfwb_juhYnwL_CXQ8edDOhM1AWMnNV3Dnxk0zAglfw5J50S5rW_Rs46Lh-N3TXg9X1_vWUNa-RFa46ZHy6PHsCLeeGFuGEdi63Ok-yVkHZINWNevaOH-r_IooXreOP9jFkcjrU706LanarNVJAHJdbWVVcnb4_1jopcV7aoVnXVh0pOW0XmNwdXGmpXGzz-ILRdzNkBe48vFnzFWB9dse-8WqxZxlWCCsL0YU5OrpuyFBqdzH8t8iSXGeveIIy2Zeo2DL8NjVUi1_jqQYPY5AGlQ00SZpfD34SluTnef8jaiMy9ulpU7OreNto1a1yXIh-VSh6Vxk3OsPXlz78_f_gHP77-8fHzv5--_PUfCWJ2uYza6sVXqShqOHwD4DUteQ",
+  "template": {
+    "constraints": [
+      "dt_h < height * 0.65",
+      "neck_w + 2*dt_h*tan(rad(angle_deg)) + 2*clearance < width - 5.0"
+    ],
+    "domain": "bracket",
+    "genus_rules": [],
+    "kind": "part",
+    "name": "assembly.dovetail_joint",
+    "params": {
+      "angle_deg": {
+        "default": 18,
+        "max": 32,
+        "min": 8,
+        "type": "float",
+        "unit": "deg"
+      },
+      "clearance": {
+        "default": 0.3,
+        "max": 0.8,
+        "min": 0.1,
+        "type": "float",
+        "unit": "mm"
+      },
+      "dt_h": {
+        "default": 7,
+        "max": 14,
+        "min": 4,
+        "type": "float",
+        "unit": "mm"
+      },
+      "height": {
+        "default": 16,
+        "max": 32,
+        "min": 10,
+        "type": "float",
+        "unit": "mm"
+      },
+      "length": {
+        "default": 40,
+        "max": 90,
+        "min": 20,
+        "type": "float",
+        "unit": "mm"
+      },
+      "neck_w": {
+        "default": 10,
+        "max": 24,
+        "min": 5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "width": {
+        "default": 36,
+        "max": 70,
+        "min": 22,
+        "type": "float",
+        "unit": "mm"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "fdm_print",
+    "schema": "atta.recipe.template/v1",
+    "spec": {
+      "model": {
+        "features": [
+          {
+            "args": {
+              "center": [
+                0,
+                0,
+                {
+                  "$expr": "height / 2"
+                }
+              ],
+              "size": [
+                {
+                  "$param": "width"
+                },
+                {
+                  "$param": "length"
+                },
+                {
+                  "$param": "height"
+                }
+              ]
+            },
+            "id": "socket_blk",
+            "op": "box"
+          },
+          {
+            "args": {
+              "height": {
+                "$expr": "length + 4.0"
+              },
+              "loop_xy": {
+                "$expr": "[[-neck_w/2 - clearance, height - dt_h], [neck_w/2 + clearance, height - dt_h], [tail_w/2 + clearance, height + 1.0], [-tail_w/2 - clearance, height + 1.0]]"
+              }
+            },
+            "id": "slot_cut",
+            "op": "extrude"
+          },
+          {
+            "args": {
+              "rotate_deg": [
+                90,
+                0,
+                0
+              ],
+              "translate": [
+                0,
+                {
+                  "$expr": "length/2 + 2.0"
+                },
+                0
+              ]
+            },
+            "id": "slot_rot",
+            "inputs": [
+              "slot_cut"
+            ],
+            "op": "transform"
+          },
+          {
+            "id": "female",
+            "inputs": [
+              "socket_blk",
+              "slot_rot"
+            ],
+            "op": "difference"
+          },
+          {
+            "args": {
+              "center": [
+                {
+                  "$expr": "width + 8.0"
+                },
+                0,
+                {
+                  "$expr": "(height - dt_h)/2"
+                }
+              ],
+              "size": [
+                {
+                  "$param": "width"
+                },
+                {
+                  "$param": "length"
+                },
+                {
+                  "$expr": "height - dt_h"
+                }
+              ]
+            },
+            "id": "male_base",
+            "op": "box"
+          },
+          {
+            "args": {
+              "height": {
+                "$param": "length"
+              },
+              "loop_xy": {
+                "$expr": "[[-neck_w/2, height - dt_h - 0.5], [neck_w/2, height - dt_h - 0.5], [tail_w/2, height], [-tail_w/2, height]]"
+              }
+            },
+            "id": "male_tenon",
+            "op": "extrude"
+          },
+          {
+            "args": {
+              "rotate_deg": [
+                90,
+                0,
+                0
+              ],
+              "translate": [
+                {
+                  "$expr": "width + 8.0"
+                },
+                {
+                  "$expr": "length/2"
+                },
+                0
+              ]
+            },
+            "id": "male_tenon_t",
+            "inputs": [
+              "male_tenon"
+            ],
+            "op": "transform"
+          },
+          {
+            "args": {
+              "center": [
+                {
+                  "$expr": "width/2 + 4.0"
+                },
+                0,
+                1.25
+              ],
+              "size": [
+                10,
+                4,
+                2.5
+              ]
+            },
+            "id": "bridge",
+            "op": "box"
+          },
+          {
+            "id": "out",
+            "inputs": [
+              "female",
+              "male_base",
+              "male_tenon_t",
+              "bridge"
+            ],
+            "op": "union"
+          }
+        ],
+        "kind": "graph",
+        "params": {
+          "angle_deg": 18,
+          "clearance": 0.3,
+          "dt_h": 7,
+          "height": 16,
+          "length": 40,
+          "neck_w": 10,
+          "width": 36
+        },
+        "units": "mm",
+        "vars": {
+          "tail_w": "neck_w + 2 * dt_h * tan(rad(angle_deg))"
+        }
+      },
+      "schema": "atta.spec/v3"
+    },
+    "summary": "Sliding dovetail male/female mating pair with parameterized angle and fit clearance",
+    "tags": [
+      "dovetail",
+      "joint",
+      "rail",
+      "slide",
+      "woodworking",
+      "榫卯",
+      "燕尾槽"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "G0.C2.K1t.L3.S80x40x16.W4.4.T3.5.P7",
+    "vector": [
+      0.7324,
+      0.6189,
+      0.4722,
+      0.5,
+      0.2,
+      0.7038,
+      0.4876,
+      0.7251,
+      0.0,
+      0.3042,
+      1.0,
+      0.355
+    ],
+    "metrics": {
+      "genus": 0,
+      "symmetry": "C2",
+      "cavity": "through_passage",
+      "cavity_code": "1t",
+      "max_layers": 3,
+      "hollow_ratio": 0.9868,
+      "size_mm": [
+        80.0,
+        40.0,
+        16.0
+      ],
+      "wall_min_mm": 4.44,
+      "tortuosity": 3.55,
+      "volume_mm3": 36034.06,
+      "area_mm2": 10819.693,
+      "components": 1,
+      "n_tris": 76,
+      "n_params": 7,
+      "bbox_fill": 0.7038,
+      "sphericity": 0.4876,
+      "convexity": 0.7251
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:25:02",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "angle_deg",
+      "clearance",
+      "dt_h",
+      "height",
+      "length",
+      "neck_w",
+      "width"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "angle_deg",
+          "clearance",
+          "dt_h",
+          "height",
+          "length",
+          "neck_w",
+          "width"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "G0.C2.K1t.L3.S80x40x16.W4.4.T3.5.P7",
+        "wall_min_mm": 4.44
+      }
+    ],
+    "ms": 196.9
+  },
+  "signature": null
+}

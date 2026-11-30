@@ -1,7 +1,7 @@
 {
   "name": "atta",
-  "version": "1.2.3-beta.1",
-  "description": "Atta v1.2.3-beta.1 — LLM-native parametric modeling: exact CAD, sampled NURBS, bounded fields, modular assemblies, bio morphology, 2D DXF/SVG drawings, measured facts, three-state verify, and GLB/OBJ/STL/STEP delivery. Look work is provided by the separate basid program.",
+  "version": "1.3.1-beta.0",
+  "description": "Atta v1.3.1-beta.0 — Blank-slate parametric CAD kernel: 70 pure geometry ops, declarative vars/when/repeat/macros, 4-channel non-visual perception, RBF/SLSQP/NSGA-II solver, 20-mate SE(3) assembly & 13 geometry tools.",
   "author": {
     "name": "Atta"
   },

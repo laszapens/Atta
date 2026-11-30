@@ -1,16 +1,16 @@
 {
   "name": "atta",
-  "displayName": "Atta",
-  "version": "1.2.3-beta.1",
-  "description": "Atta v1.2.3-beta.1 — LLM-native parametric CAD modeling: exact CAD, sampled NURBS, bounded fields, modular assemblies, bio morphology, 2D DXF/SVG drawings, measured facts, three-state verify, and GLB/OBJ/STL/STEP delivery.",
+  "displayName": "Atta 1.3.1beta",
+  "version": "1.3.1-beta.0",
+  "description": "Atta 1.3.1beta blank-slate parametric CAD kernel: 70 pure geometry ops, declarative vars/when/repeat/macros, 4-channel non-visual perception, RBF/SLSQP/NSGA-II solver, 20-mate sparse Lie SE(3) assembly, ATTA-SEED v1 local seed hub, and 14 geometry tools.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Atta"
   },
   "repository": "https://github.com/laszapens/Atta",
   "suggestedPrompts": [
-    "Run atta_doctor and show me the available parametric CAD recipes",
-    "Design a parametric ceramic mug with 95mm height and 3.2mm wall, verify it, and export GLB",
-    "Create a mounting bracket with 4 M4 holes using a feature graph spec and verify its dimensions"
+    "运行 atta_doctor 确认 Atta 1.3.1beta 白板内核就绪",
+    "用 Spec v3 graph（vars/repeat/shell/boss/rib）从零设计一个带散热鳍片与安装柱的电子外壳，并用 channels='all' 做非视觉感知验收",
+    "构建一个闭环四连杆机构装配体，并用 atta_assembly 跑 360° 运动扫掠与公差堆栈分析"
   ]
 }

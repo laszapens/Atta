@@ -1,0 +1,324 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "d115142bf8ee45f9",
+  "seed_uri": "AS1:A3M4.Cinf.S56x56x34.P6@d115142bf8ee45f9~eNrNVc1u1DAQfhXL6qGFdLs_bVVWXHkCjlUVOckkseqfyHba3VZ77IEDZx4AIV6AExLiaYrKWzB2fjZLyy5CPXDKxB5_88034_EtTbWyzjCunKXzc7qfaAOxIS_JNRMiduQFmYyOD_AzHU3Ia5IwC_E1vYhopiWeonOKp5WV3FquFY1oAaq2sakFeEB0vOQqQzdmLchELNFFMQlhRY5syXIXp1oIZuKBS8UMkwhwS0NE560MclYLNM8iKtmCzienaHgOJxF1y8pj5kIzh-drxdGRSklXEW1JDyFOTluMV-MWY3a6AyQI8zSP4xbjeAdEbUuuirjcQJl0VKZnLczZdphWrd9Qxh2ZDmVHPk19N0XpNOkk2YawCkUChf-qFgL_DFjwXXTrt4xOweIPTVUaz9iCWzxu0xIk86V3jo0MpLyCkQNZCebg6GriXSpIPSmpMxDeeNw-Ep19b91SDxWKGwBwK_ELjcr4x_1BGScet9LGxSE0UolvupVkuNImmy4FxjQ8ZQKFeiIKE7zwnc-U475RhUCqfwo-RVvnOUoTo2zz8Wg6IJOzFOKbl0M2zdLhmg5GVbAm0gfwzk0rrKOlz5FqH2FLno8CP1eaF6GtXFPfnC8A8Z2pAQeLYVXo-RyYq03XAqYIYyLFTgS8nufjaIyJ7MGiMl3dHDki0wBtWMZrGy6q5TcQEPbCrOl8r4MOu9cc4q3a9Cufe4WG0bXKIIsTvRhsb_SOb17DUe45tQ6gkX17aiXwogw3dU2hnySrdVKDrDeHuHeyUEgIQ3427YjpjnfTBihf6IGnFB1fbMTpeTRDEQFdickXZVOsPkDthwZXVd28Lto_HCFiqQUMJep7bqBPYvDS_5s-_Yj8G3maN-7_F6m_cwONmKhxVNcydLefzrYf8JvD1s_Vo6tZ2KilZGaJO7NDf9fI2zf7s4NDj5qRBJjBSoSHnoSmjUgoBGlrFBGmMmLA4evvHRtWxDqWXvrbzIqQxWBet5A0GpQ51TiKmKDROquHb1_uP31ojB_vvt9__fzw8e7n3Xsvh8NjcVt8Os-ZsLD6BbIS2zU",
+  "template": {
+    "constraints": [
+      "(bore_r + wall_t * 1.4) * 2.1 < base_w"
+    ],
+    "domain": "transmission",
+    "genus_rules": [],
+    "kind": "assembly",
+    "name": "asm.shaft_collar_assembly",
+    "params": {
+      "base_t": {
+        "default": 8,
+        "max": 16,
+        "min": 5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "base_w": {
+        "default": 56,
+        "max": 90,
+        "min": 36,
+        "type": "float",
+        "unit": "mm"
+      },
+      "bore_r": {
+        "default": 8,
+        "max": 14,
+        "min": 4,
+        "type": "float",
+        "unit": "mm"
+      },
+      "bushing_h": {
+        "default": 16,
+        "max": 28,
+        "min": 8,
+        "type": "float",
+        "unit": "mm"
+      },
+      "collar_h": {
+        "default": 10,
+        "max": 18,
+        "min": 6,
+        "type": "float",
+        "unit": "mm"
+      },
+      "wall_t": {
+        "default": 5,
+        "max": 9,
+        "min": 3,
+        "type": "float",
+        "unit": "mm"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "cnc_3axis",
+    "schema": "atta.recipe.template/v1",
+    "spec": {
+      "model": {
+        "kind": "assembly",
+        "mates": [
+          {
+            "a": "base_plate",
+            "b": "bushing",
+            "id": "m_b1",
+            "port_a": "axis_z",
+            "port_b": "axis_z",
+            "type": "cylindrical"
+          },
+          {
+            "a": "base_plate",
+            "align": "antiparallel",
+            "b": "bushing",
+            "id": "m_b2",
+            "offset_mm": 0.2,
+            "port_a": "face_z+",
+            "port_b": "face_z-",
+            "type": "plane"
+          },
+          {
+            "a": "bushing",
+            "b": "collar",
+            "id": "m_c1",
+            "port_a": "axis_z",
+            "port_b": "axis_z",
+            "type": "cylindrical"
+          },
+          {
+            "a": "bushing",
+            "align": "antiparallel",
+            "b": "collar",
+            "id": "m_c2",
+            "offset_mm": 0.2,
+            "port_a": "face_z+",
+            "port_b": "face_z-",
+            "type": "plane"
+          }
+        ],
+        "parts": [
+          {
+            "fixed": true,
+            "graph": {
+              "features": [
+                {
+                  "args": {
+                    "center": [
+                      0,
+                      0,
+                      {
+                        "$expr": "base_t / 2"
+                      }
+                    ],
+                    "radius": 4,
+                    "size": [
+                      {
+                        "$param": "base_w"
+                      },
+                      {
+                        "$param": "base_w"
+                      },
+                      {
+                        "$param": "base_t"
+                      }
+                    ]
+                  },
+                  "id": "p",
+                  "op": "rounded_box"
+                }
+              ]
+            },
+            "id": "base_plate",
+            "material": "steel"
+          },
+          {
+            "graph": {
+              "features": [
+                {
+                  "args": {
+                    "height": {
+                      "$param": "bushing_h"
+                    },
+                    "radius": {
+                      "$expr": "bore_r + wall_t"
+                    },
+                    "segments": 32
+                  },
+                  "id": "o",
+                  "op": "cylinder"
+                },
+                {
+                  "args": {
+                    "center": [
+                      0,
+                      0,
+                      0
+                    ],
+                    "radius": {
+                      "$param": "bore_r"
+                    },
+                    "through": true
+                  },
+                  "id": "out",
+                  "inputs": [
+                    "o"
+                  ],
+                  "op": "hole"
+                }
+              ]
+            },
+            "id": "bushing",
+            "material": "brass"
+          },
+          {
+            "graph": {
+              "features": [
+                {
+                  "args": {
+                    "height": {
+                      "$param": "collar_h"
+                    },
+                    "radius": {
+                      "$expr": "bore_r + wall_t * 1.4"
+                    },
+                    "segments": 32
+                  },
+                  "id": "o",
+                  "op": "cylinder"
+                },
+                {
+                  "args": {
+                    "center": [
+                      0,
+                      0,
+                      0
+                    ],
+                    "radius": {
+                      "$param": "bore_r"
+                    },
+                    "through": true
+                  },
+                  "id": "out",
+                  "inputs": [
+                    "o"
+                  ],
+                  "op": "hole"
+                }
+              ]
+            },
+            "id": "collar",
+            "material": "aluminum"
+          }
+        ],
+        "units": "mm"
+      },
+      "schema": "atta.spec/v3"
+    },
+    "summary": "3-part SE(3)-mated bearing base plate, brass bushing, and retaining collar stack",
+    "tags": [
+      "assembly",
+      "bearing",
+      "bushing",
+      "coaxial",
+      "collar",
+      "轴套",
+      "轴承座装配"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "A3M4.Cinf.S56x56x34.P6",
+    "vector": [
+      0.6738,
+      0.6738,
+      0.5945,
+      1.0,
+      0.6143,
+      0.3266,
+      0.394,
+      0.4828,
+      0.2,
+      1.0,
+      0.35,
+      0.3171
+    ],
+    "metrics": {
+      "genus": 2,
+      "symmetry": "Cinf",
+      "cavity": "open_cavity",
+      "cavity_code": "1o",
+      "max_layers": 3,
+      "hollow_ratio": 0.3169,
+      "size_mm": [
+        56.0,
+        56.0,
+        34.4
+      ],
+      "wall_min_mm": 3.12,
+      "tortuosity": 3.171,
+      "volume_mm3": 35227.921,
+      "area_mm2": 13190.647,
+      "components": 3,
+      "n_tris": 844,
+      "n_params": 6,
+      "bbox_fill": 0.3266,
+      "sphericity": 0.394,
+      "convexity": 0.4828,
+      "n_parts": 3,
+      "n_mates": 4
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:28:49",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "base_t",
+      "base_w",
+      "bore_r",
+      "bushing_h",
+      "collar_h",
+      "wall_t"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "base_t",
+          "base_w",
+          "bore_r",
+          "bushing_h",
+          "collar_h",
+          "wall_t"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "A3M4.Cinf.S56x56x34.P6",
+        "wall_min_mm": 3.12
+      }
+    ],
+    "ms": 5002.1
+  },
+  "signature": null
+}

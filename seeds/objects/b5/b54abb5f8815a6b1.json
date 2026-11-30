@@ -1,0 +1,277 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "b54abb5f8815a6b1",
+  "seed_uri": "AS1:G0.C1.K1t.L3.S84x84x124.W3.5.T2.7.P6@b54abb5f8815a6b1~eNqNVUuO3DYQvQpBeDFjy211T0_PuOGscoxBQ6hI1S3CIiWQ1GQmDZ0gB8guiwBeex_4PAMfI1WUqE8j_qxEsqpeFasen84yr43zFpTxTu4faGsxs-KDqFuPllavRbra3spEeotQZF58-EVY5TAY3stDIotaU7jcS7B5qTzmvrVIASc0rctsWyEjk-NHZQpya8B6MhvQeBG0ch6UJRu5gKao81APrwo8Qlt5uV-nidTwJPcbXnDmW6ruuWG0Y1UDg7dGkafUWnaUKXMeG7cE2VyC7EYQ6sUEkdctbQllaMgCZRtR7iPKZvv9Wrh1C4i7AWG9HRB-AMBXyQo8LUA2uwHl5n5AWX-zJxzbjeNcwNysbgecu3id7xXThUEhtWdv2qqinUWHzKMzm2ydo3McWuissX1XXV6iBp6797CymKsGVx51U4HHd49rdmkw57J0XWDFiyMCs4NZdCa-nMIkS1SnMpT_Cp8aGkscMxEz8PONiFfktkOh2hD3KnArDDYwi1uKJ42B_5t72qpisFItdcPr54qYi-w75R_oWxvMQp4Fa8Gc5pUpqmmcG2UoYG6NFnJar9abUG7GzZ9chlfJT27X24mNi9tEdvJky4Vl1oU_0suqAh27Lt46-Lp4bw25rWljsaEJ9K9R_6YM35toUBuy9c9jni--NsJ8hJCHmXLuE3DZlMs07SQ3UVsci0lI3IN3k2ScLDSlTPqKQoenvv8EQcZWlFxVVddN9vQ8b8XDA3f8dV67K2LKFY3v-joR4cwpM50dDkQrdqZ7zL3pFPoINsxCesNBHGsrQCgjiEmugRyv0kQUkIjddYRc5qfDAv6viMFwOMhpanFg-ORtW-CCp6TtxvHjouakSZrM2kF06A4RRC_m4sdZhHgqX4d5XFA87bm8uY2U3Y3c3KY9E7c97dJukIsLXWcxH_WZRXmUWdbWXi3v5qrHUjdqFwlW10uSmwRyoTAsJu8eb4Kh1RoszV3-CsarCh_RYiFcoyxUIvx6ciDh-F35UuQkCHyc11WrjQBTiCOYt66EhmLGd-LhFPp18evLxwRBzzhBFv9t8fvy6cvLP59p8fXvf1_--nPYHrhrymQDpeX-CJXD7j8_CXuu",
+  "template": {
+    "constraints": [
+      "core_r < outer_r * 0.45",
+      "tread_t <= rise * 0.9"
+    ],
+    "domain": "architecture",
+    "genus_rules": [],
+    "kind": "part",
+    "name": "architecture.stair",
+    "params": {
+      "core_r": {
+        "default": 10,
+        "max": 20,
+        "min": 5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "n_steps": {
+        "default": 12,
+        "max": 20,
+        "min": 6,
+        "type": "int",
+        "unit": "count"
+      },
+      "outer_r": {
+        "default": 42,
+        "max": 80,
+        "min": 24,
+        "type": "float",
+        "unit": "mm"
+      },
+      "rise": {
+        "default": 7,
+        "max": 14,
+        "min": 4,
+        "type": "float",
+        "unit": "mm"
+      },
+      "step_deg": {
+        "default": 26,
+        "max": 38,
+        "min": 15,
+        "type": "float",
+        "unit": "deg"
+      },
+      "tread_t": {
+        "default": 3.5,
+        "max": 7,
+        "min": 2,
+        "type": "float",
+        "unit": "mm"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "fdm_print",
+    "schema": "atta.recipe.template/v1",
+    "spec": {
+      "model": {
+        "features": [
+          {
+            "args": {
+              "height": {
+                "$expr": "n_steps * rise + tread_t"
+              },
+              "radius": {
+                "$param": "core_r"
+              },
+              "segments": 28
+            },
+            "id": "core",
+            "op": "cylinder"
+          },
+          {
+            "args": {
+              "name": "one_tread",
+              "params": {
+                "ang": {
+                  "$expr": "i * step_deg"
+                },
+                "da": {
+                  "$expr": "step_deg * 1.12"
+                },
+                "r_in": {
+                  "$expr": "core_r * 0.6"
+                },
+                "r_out": {
+                  "$param": "outer_r"
+                },
+                "th": {
+                  "$param": "tread_t"
+                },
+                "z0": {
+                  "$expr": "i * rise"
+                }
+              }
+            },
+            "id": "treads",
+            "op": "macro",
+            "repeat": {
+              "combine": "union",
+              "count": {
+                "$param": "n_steps"
+              },
+              "var": "i"
+            }
+          },
+          {
+            "id": "out",
+            "inputs": [
+              "core",
+              "treads"
+            ],
+            "op": "union"
+          }
+        ],
+        "kind": "graph",
+        "macros": {
+          "one_tread": {
+            "features": [
+              {
+                "args": {
+                  "height": {
+                    "$param": "th"
+                  },
+                  "loop_xy": {
+                    "$expr": "[[r_in*cos(rad(ang)), r_in*sin(rad(ang))]] + [[r_out*cos(rad(ang + a)), r_out*sin(rad(ang + a))] for a in linspace(0, da, 6)] + [[r_in*cos(rad(ang + da)), r_in*sin(rad(ang + da))]]"
+                  }
+                },
+                "id": "t",
+                "op": "extrude"
+              },
+              {
+                "args": {
+                  "translate": [
+                    0,
+                    0,
+                    {
+                      "$param": "z0"
+                    }
+                  ]
+                },
+                "id": "m",
+                "inputs": [
+                  "t"
+                ],
+                "op": "transform"
+              }
+            ],
+            "params": {
+              "ang": 0,
+              "da": 25,
+              "r_in": 6,
+              "r_out": 40,
+              "th": 4,
+              "z0": 0
+            }
+          }
+        },
+        "params": {
+          "core_r": 10,
+          "n_steps": 12,
+          "outer_r": 42,
+          "rise": 7,
+          "step_deg": 26,
+          "tread_t": 3.5
+        },
+        "units": "mm"
+      },
+      "schema": "atta.spec/v3"
+    },
+    "summary": "Cantilevered spiral staircase with central column and fan-shaped treads",
+    "tags": [
+      "architecture",
+      "cantilever",
+      "spiral_stair",
+      "stair",
+      "楼梯",
+      "螺旋楼梯"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "G0.C1.K1t.L3.S84x84x124.W3.5.T2.7.P6",
+    "vector": [
+      0.7404,
+      0.7404,
+      0.8051,
+      0.676,
+      0.6759,
+      0.0517,
+      0.3059,
+      0.1466,
+      0.0,
+      0.192,
+      1.0,
+      0.2714
+    ],
+    "metrics": {
+      "genus": 0,
+      "symmetry": "C1",
+      "cavity": "through_passage",
+      "cavity_code": "1t",
+      "max_layers": 3,
+      "hollow_ratio": 0.1237,
+      "size_mm": [
+        84.0,
+        83.98,
+        124.25
+      ],
+      "wall_min_mm": 3.5,
+      "tortuosity": 2.714,
+      "volume_mm3": 45311.682,
+      "area_mm2": 20091.203,
+      "components": 6,
+      "n_tris": 532,
+      "n_params": 6,
+      "bbox_fill": 0.0517,
+      "sphericity": 0.3059,
+      "convexity": 0.1466
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:25:08",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "core_r",
+      "n_steps",
+      "outer_r",
+      "rise",
+      "step_deg",
+      "tread_t"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "core_r",
+          "n_steps",
+          "outer_r",
+          "rise",
+          "step_deg",
+          "tread_t"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "G0.C1.K1t.L3.S84x84x124.W3.5.T2.7.P6",
+        "wall_min_mm": 3.5
+      }
+    ],
+    "ms": 626.0
+  },
+  "signature": null
+}

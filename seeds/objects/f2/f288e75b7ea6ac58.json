@@ -1,0 +1,225 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "f288e75b7ea6ac58",
+  "seed_uri": "AS1:G1.C1.K1o.L3.S113x84x95.W6.T7.7.P6@f288e75b7ea6ac58~eNqNVUtu2zAQvQpBdJGkjqNItvJBV20XXXbXhWEYDDW22JCiwI-dNPCyq56hByhQoF30Sg3QW3RIybbkBElWnuGM5s28-fiOcl1ZZ5ionKWXE7piUpI3RHsHZmbIEUmGGR3QK2Zh5tBQgliULr6nYzSUrCokRM90OO47jMZ0OqCFVhidXkYkr8DgVwuovJ0ZLyGAotO1qAp0qZlxaK6YgqAZXXjuhsov8BFtTKH7XZtMkAqYMy9RzAMOx2_eaue0Iq4U_LoCa_FDxW7o5WmKQkgjG44H1N3WAWAuNQt4vhIYgypF17uKHo__IVoJN9raYwvcCV0Rwwrht1AXLdLoZTjAeNnDytI9sBCeSdJ4tiCj8xYlTZ6Bif3oAVyMNwDvfN02bMtTlrSB82d4akekF3mUdiNHjz1yxpu8s2fyDoPYj70J_SmM6IMGn234eLq_6zhIUKFeeSlRM2DBxbkCGxSrg9zvTpruiMzPO7VnaYxoNA-pXFJRfW5mAlEtL0ExfGTOsaEBLmoYOlC1ZA5OlqfBpQYe0JQuIFY7B-a8iVtxR5lZxLww_FyEZL4E7RXc1IhMJ5NkQJLpgEzabPa1JuHOEzkmgdWnLM1qBUuyVaahHRYWCuKNGCWoirCtV7q4xSJ0jbKBpZZLQNdd3lxqC-g4Z9JC4N2V3QKu4IsAczDZS-IoGeZYyiZLVM_ybqqvSbc3fc_z5KWeafqw_IfIaT5FtzQ5bCiInZ3d3Har4MJwCQcbpAE5zQ_jmEWKmucNSXYFUEeKohHR0SKq2je3t-Wz_WbafoTDi-O03h3JhWF1-ehBzLvXK98_MVlniMMJ2A5x2Npm3UbrZlnsdg37Qxzm9WSZRYNXihmkgn4MeYAzghMOKOIvXmyyEq4kpZZSr0g7HQUJJRLMiiAVtSPvj7cEObaIJHBfo1YYUV2vcFF3fOB-x_-BJW4aLsuA3v_-c__9Fwr_fvz8-_VbkJEkPAzVrF2jdvTW_wHTuzzk",
+  "template": {
+    "constraints": [
+      "wall < outer_r * 0.3",
+      "base_t < height * 0.25",
+      "handle_r * 2.5 < height * 0.45"
+    ],
+    "domain": "consumer",
+    "genus_rules": [],
+    "kind": "part",
+    "name": "product.mug",
+    "params": {
+      "base_t": {
+        "default": 6,
+        "doc": "Bottom thickness",
+        "max": 12,
+        "min": 3.5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "handle_r": {
+        "default": 6,
+        "doc": "Handle cross-section radius",
+        "max": 9,
+        "min": 4,
+        "type": "float",
+        "unit": "mm"
+      },
+      "handle_reach": {
+        "default": 32,
+        "doc": "Handle radial reach",
+        "max": 48,
+        "min": 20,
+        "type": "float",
+        "unit": "mm"
+      },
+      "height": {
+        "default": 95,
+        "doc": "Cup height",
+        "max": 130,
+        "min": 65,
+        "type": "float",
+        "unit": "mm"
+      },
+      "outer_r": {
+        "default": 42,
+        "doc": "Cup outer radius",
+        "max": 58,
+        "min": 30,
+        "type": "float",
+        "unit": "mm"
+      },
+      "wall": {
+        "default": 4,
+        "doc": "Wall thickness",
+        "max": 7,
+        "min": 2.5,
+        "type": "float",
+        "unit": "mm"
+      }
+    },
+    "parent": null,
+    "presets": {
+      "espresso": {
+        "handle_reach": 22,
+        "height": 68,
+        "outer_r": 32
+      }
+    },
+    "process": "injection",
+    "schema": "atta.recipe.template/v1",
+    "spec": {
+      "model": {
+        "features": [
+          {
+            "args": {
+              "profile_rz": {
+                "$expr": "[[0, 0], [outer_r, 0], [outer_r, height], [outer_r - wall, height], [outer_r - wall, base_t], [0, base_t]]"
+              },
+              "segments": 40
+            },
+            "id": "body",
+            "op": "revolve"
+          },
+          {
+            "args": {
+              "closed": false,
+              "path": {
+                "$expr": "bezier([[outer_r - wall*0.6, 0, height*0.76], [outer_r + handle_reach, 0, height*0.80], [outer_r + handle_reach, 0, height*0.22], [outer_r - wall*0.6, 0, height*0.26]], 20)"
+              },
+              "section_xy": {
+                "$expr": "circle(handle_r, 16)"
+              }
+            },
+            "id": "handle",
+            "op": "sweep"
+          },
+          {
+            "id": "out",
+            "inputs": [
+              "body",
+              "handle"
+            ],
+            "op": "union"
+          }
+        ],
+        "kind": "graph",
+        "params": {
+          "base_t": 6,
+          "handle_r": 6,
+          "handle_reach": 32,
+          "height": 95,
+          "outer_r": 42,
+          "wall": 4
+        },
+        "units": "mm"
+      },
+      "schema": "atta.spec/v3"
+    },
+    "summary": "Parametric ceramic mug with hollow revolved body and swept D-handle",
+    "tags": [
+      "cup",
+      "drinkware",
+      "handle",
+      "mug",
+      "vessel",
+      "水杯",
+      "马克杯"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "G1.C1.K1o.L3.S113x84x95.W6.T7.7.P6",
+    "vector": [
+      0.7898,
+      0.7404,
+      0.7607,
+      0.8384,
+      0.7413,
+      0.1444,
+      0.2077,
+      0.2233,
+      0.1,
+      0.192,
+      0.35,
+      0.7707
+    ],
+    "metrics": {
+      "genus": 1,
+      "symmetry": "C1",
+      "cavity": "open_cavity",
+      "cavity_code": "1o",
+      "max_layers": 3,
+      "hollow_ratio": 0.8521,
+      "size_mm": [
+        113.31,
+        84.0,
+        95.0
+      ],
+      "wall_min_mm": 6.0,
+      "tortuosity": 7.707,
+      "volume_mm3": 130538.096,
+      "area_mm2": 59929.54,
+      "components": 1,
+      "n_tris": 1028,
+      "n_params": 6,
+      "bbox_fill": 0.1444,
+      "sphericity": 0.2077,
+      "convexity": 0.2233
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:24:55",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 10,
+    "cases_passed": 10,
+    "sensitive_params": [
+      "base_t",
+      "handle_r",
+      "handle_reach",
+      "height",
+      "outer_r",
+      "wall"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 10,
+        "cases_passed": 10
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "base_t",
+          "handle_r",
+          "handle_reach",
+          "height",
+          "outer_r",
+          "wall"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "G1.C1.K1o.L3.S113x84x95.W6.T7.7.P6",
+        "wall_min_mm": 6.0
+      }
+    ],
+    "ms": 248.8
+  },
+  "signature": null
+}

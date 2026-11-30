@@ -1,0 +1,202 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "e6387d9a97cfddf0",
+  "seed_uri": "AS1:MAC0.G1.C1.S21x18x16.P6@e6387d9a97cfddf0~eNqNVF2O0zAQvopl8YRKaLvbIEU8wQUQrwhVXneSmPVPZI-BVdULwB2AC_DA64rrLHAMZtKkbVbVwlOc-cbffPPnrdTBJ4zKeEyyeiPbYGEdxXMRMkKk02MxL8qVnMkmpwS4xnvYM_l2JjfBEYOsJHhtQ8oR-AL4nNYxW2Bm8ro2fkM-TukYCN9_q61U0eCNrOYzWYNCusz-bG4Sw0NgC77Blg2POhWVI6YRkbujvNboaw8pnXPEo-M5PDHcgmlanKCDicG-Ompj8vT-3s4eZ8ChWnJHsOECXFHyoeNDIJ07qkzvOklWVqtjTrJanui-OIpclKMmcinoxhirKosVx_PKwVjywoXs0fhm3cc9H3UrN1CrbLEX4NRHCkLBHXe3j4A3HTPWNigkjuwNcgB32oMJzXKguRxYFsXyf1jShORiIClHKQcKGtwjgeYMp108UHCt9kLmA0n5sI6xsKe5FKt7Qv6ZzaEjJzTlgWYxVuXyIZZd3yug1CqfraU_2pF9iRiKQfcDT7V4BxpN8HQ96RacIqNCVEUEbTooEFxnFcLT9wt2yc6pSJsnX0NO6sqCmD8xvssoXr18IcZxETwuIqHym1DX4oPBVvCYKysiGF-HqNlrbBslopr-LRnGbA8cFp4Ea96AkZCOd5--3f28_f39M53_fLn99fUHPyq0yn49vAiyqpVNsPsLWQiOxg",
+  "template": {
+    "constraints": [
+      "hole_r < outer_r * 0.65",
+      "gusset_t < outer_r * 0.7"
+    ],
+    "domain": "enclosure",
+    "genus_rules": [],
+    "kind": "macro",
+    "macro": {
+      "arity": 0,
+      "features": [
+        {
+          "args": {
+            "gusset_length": {
+              "$param": "gusset_l"
+            },
+            "gusset_thickness": {
+              "$param": "gusset_t"
+            },
+            "gussets": {
+              "$param": "gussets"
+            },
+            "height": {
+              "$param": "height"
+            },
+            "hole_radius": {
+              "$param": "hole_r"
+            },
+            "radius": {
+              "$param": "outer_r"
+            }
+          },
+          "id": "b",
+          "op": "boss"
+        }
+      ],
+      "params": {
+        "gusset_l": 5,
+        "gusset_t": 2,
+        "gussets": 3,
+        "height": 16,
+        "hole_r": 2.5,
+        "outer_r": 6.5
+      }
+    },
+    "name": "macro.mounting_boss",
+    "params": {
+      "gusset_l": {
+        "default": 5,
+        "max": 12,
+        "min": 2.5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "gusset_t": {
+        "default": 2,
+        "max": 4,
+        "min": 1.2,
+        "type": "float",
+        "unit": "mm"
+      },
+      "gussets": {
+        "default": 3,
+        "max": 6,
+        "min": 2,
+        "type": "int",
+        "unit": "count"
+      },
+      "height": {
+        "default": 16,
+        "max": 40,
+        "min": 6,
+        "type": "float",
+        "unit": "mm"
+      },
+      "hole_r": {
+        "default": 2.5,
+        "max": 6,
+        "min": 1.2,
+        "type": "float",
+        "unit": "mm"
+      },
+      "outer_r": {
+        "default": 6.5,
+        "max": 14,
+        "min": 4,
+        "type": "float",
+        "unit": "mm"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "injection",
+    "schema": "atta.recipe.template/v1",
+    "summary": "Reusable 0-input PCB mounting boss standoff with radial reinforcing gussets",
+    "tags": [
+      "boss",
+      "gusset",
+      "macro",
+      "pcb",
+      "standoff",
+      "加强筋",
+      "螺柱"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "MAC0.G1.C1.S21x18x16.P6",
+    "vector": [
+      0.5146,
+      0.4918,
+      0.4722,
+      0.866,
+      0.7649,
+      0.3183,
+      0.5784,
+      0.6478,
+      0.1,
+      0.192,
+      1.0,
+      0.2709
+    ],
+    "metrics": {
+      "genus": 1,
+      "symmetry": "C1",
+      "cavity": "through_passage",
+      "cavity_code": "1t",
+      "max_layers": 3,
+      "hollow_ratio": 0.3987,
+      "size_mm": [
+        20.92,
+        18.12,
+        16.0
+      ],
+      "wall_min_mm": 1.16,
+      "tortuosity": 2.709,
+      "volume_mm3": 1929.811,
+      "area_mm2": 1296.081,
+      "components": 1,
+      "n_tris": 442,
+      "n_params": 6,
+      "bbox_fill": 0.3183,
+      "sphericity": 0.5784,
+      "convexity": 0.6478,
+      "macro_arity": 0
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:25:50",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "gusset_l",
+      "gusset_t",
+      "gussets",
+      "height",
+      "hole_r",
+      "outer_r"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "gusset_l",
+          "gusset_t",
+          "gussets",
+          "height",
+          "hole_r",
+          "outer_r"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "MAC0.G1.C1.S21x18x16.P6",
+        "wall_min_mm": 1.16
+      }
+    ],
+    "ms": 335.9
+  },
+  "signature": null
+}

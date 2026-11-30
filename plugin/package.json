@@ -1,7 +1,7 @@
 {
   "name": "@atta/dsh-atta",
-  "version": "1.2.3-beta.1",
-  "description": "Atta v1.2.3-beta.1 — DSH headless modeling plugin: recipes / Spec v3 / assemblies -> numpy + Blender -> facts -> three-state verify -> GLB/OBJ/STL/BLEND (+STEP/DXF/SVG). Constrained solving, mates/DOF, studio previews and diagnostic passes. Twelve geometry tools, no GUI. Degrades instead of disappearing: if the host API or the Python engine cannot be resolved it registers atta_plugin_status explaining why.",
+  "version": "1.3.1-beta.0",
+  "description": "Atta v1.3.1-beta.0 — Blank-slate parametric CAD kernel: 70 pure geometry ops, Spec v3 vars/when/repeat/macros, 4-channel non-visual perception, RBF/SLSQP/NSGA-II solver, 20-mate SE(3) assembly, 52 bundled ATTA-SEED v1 local seeds. Fourteen geometry tools, no GUI.",
   "type": "module",
   "main": "./lib/index.js",
   "exports": {

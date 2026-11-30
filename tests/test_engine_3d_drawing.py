@@ -268,12 +268,23 @@ def test_engine_deliver_dxf_and_svg_drawing_graph_and_mesh_fallback(home, monkey
         assert row["sha256"] == hashlib.sha256(p.read_bytes()).hexdigest()
         assert row["backend"] in ("occt_hlr", "mesh_hlr")
 
-    # 2. Recipe / mesh-only fallback (shape=None -> mesh_hlr)
-    mug = engine.model("product.mug", quality="draft")
+    # 2. Mesh-only fallback (non-B-rep graph op -> shape=None -> mesh_hlr)
+    mesh_only_spec = {
+        "schema": specmod.SCHEMA,
+        "name": "mesh-only-torus",
+        "model": {
+            "kind": "graph",
+            "features": [
+                {"id": "t", "op": "torus", "args": {"major_radius": 25.0, "minor_radius": 6.0}},
+            ],
+        },
+        "quality": "draft",
+    }
+    torus = engine.model(spec=mesh_only_spec, quality="draft")
     deliv2 = engine.deliver(
-        mug["model_id"],
+        torus["model_id"],
         formats=["dxf", "svg_drawing"],
-        outdir=str(home / "out_mug"),
+        outdir=str(home / "out_torus"),
     )
     assert deliv2["status"] == "ok", deliv2
     by_fmt2 = {f["format"]: f for f in deliv2["files"]}

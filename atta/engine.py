@@ -28,6 +28,7 @@ import numpy as np
 from . import assembly as assemblymod
 from . import facts as factsmod
 from . import features, materials, metrology, perception, probe, recipes
+from . import sketch2d as sketch2dmod
 from . import solve as solvemod
 from . import spec as specmod
 from . import state
@@ -146,6 +147,8 @@ def _load(model_id: str | None = None):
             params=c.get("params_m") or {},
             units=c.get("units", "mm"),
             output=c.get("output"),
+            vars=c.get("vars"),
+            macros=c.get("macros"),
         )
         base_finish = {}
     finish = rec.get("finish") or _apply_finish(base_finish, spec.get("finish"),
@@ -318,6 +321,7 @@ def _commit_assembly(built: dict, spec_obj: dict, *, name: str,
         "placements": _jsonable(built.get("placements") or {}),
         "assembly": _jsonable({k: v for k, v in asm.items()
                                if k != "part_meshes"}),
+        "mass_properties": _jsonable(built.get("mass_properties")),
         "created": _now(),
         "units": "mm",
         "exact": False,
@@ -362,6 +366,7 @@ def _commit_assembly(built: dict, spec_obj: dict, *, name: str,
         "metrics": _jsonable(metrics),
         "facts": record["facts"],
         "assembly": record["assembly"],
+        "mass_properties": record.get("mass_properties"),
         "placements": record.get("placements") or {},
         "issues": _jsonable(issues),
         "next": [
@@ -525,6 +530,7 @@ def _build_from_spec(spec: dict, params: dict | None, patches: dict | None,
         mesh = features.evaluate(
             c["features"], params=c.get("params_m") or {},
             units=c.get("units", "mm"), output=c.get("output"),
+            vars=c.get("vars"), macros=c.get("macros"),
         )
         base_finish = {}
         expected = (c.get("constraints") or {}).get("genus")
@@ -607,9 +613,10 @@ def doctor(deep: bool = False) -> dict:
             "value": value, "expected": expected, "fix": fix,
         })
 
-    check("recipes", len(recipes.all_recipes()) > 0, value=len(recipes.all_recipes()),
-          message="recipe registry is populated",
-          fix="import atta.recipes and check registration errors")
+    n_recipes = len(recipes.all_recipes())
+    check("recipes", True, value=n_recipes,
+          message=("blank-slate kernel (0 built-in recipes)" if n_recipes == 0
+                   else f"recipe registry has {n_recipes} external recipe(s)"))
     check("features", len(features.FEATURE_OPS) > 0, value=len(features.FEATURE_OPS),
           message="feature graph ops are registered")
     check("workspace_writable", os.access(workspace, os.W_OK), value=str(workspace),
@@ -671,6 +678,7 @@ def catalog(verbose: bool = False) -> dict:
     from .blender import EXPORT_FORMATS as _BLENDER_EXPORT_FORMATS, VIEWS
     out = {
         "version": _version(),
+        "kernel_mode": "blank_slate" if len(recipes.all_recipes()) == 0 else "extended",
         "recipes": [r.to_dict(verbose=verbose) for r in recipes.all_recipes()],
         "features": {
             op: {
@@ -681,34 +689,50 @@ def catalog(verbose: bool = False) -> dict:
             }
             for op, meta in sorted(features.FEATURE_OPS.items())
         },
+        "graph_control_flow": ["params", "vars", "when", "repeat", "macros"],
         "materials": materials.catalog(),
         "qualities": list(QUALITY),
         "quality_profiles": QUALITY,
         "perception": {
             "tool": "atta_describe",
-            "args": ["perceive", "views", "res", "sections", "compare_to", "trace"],
+            "args": ["perceive", "channels", "braille", "views", "res",
+                     "sections", "compare_to", "trace"],
+            "channels": ["sem_xray", "radar", "pheromone", "all"],
             "views": ["front", "top", "right", "left", "back", "iso"],
             "default_res": 24,
             "traits": ["size_mm", "aspect", "sphericity", "convexity",
                        "symmetry", "holes_est", "bbox_fill", "wall", "curvature"],
-            "note": "pure numpy ASCII/viewfinder; no Blender render; use before preview",
+            "note": "pure numpy/scipy 4-channel non-visual perception (SEM/X-Ray, Radar/Sonar, Pheromone, Assembly); no Blender render",
         },
         "solve": {
             "tool": "atta_variant",
-            "args": ["targets", "constraints", "objective", "strategy", "count",
+            "args": ["spec", "base", "targets", "constraints",
+                     "algebraic_constraints", "objective", "strategy", "count",
                      "max_evaluations", "tolerance", "initial", "pareto",
                      "free", "fixed", "solve"],
-            "strategies": ["auto", "lhs", "compass", "nelder-mead",
-                           "differential-evolution", "local", "pareto"],
+            "strategies": ["auto", "hybrid", "surrogate", "lhs", "compass",
+                           "nelder-mead", "differential-evolution", "local",
+                           "slsqp", "cobyla", "pareto", "nsga2"],
             "targets": "metric -> value | [min,max] | {target,tol} | {min,max}",
             "metrics": ["bbox_x", "bbox_y", "bbox_z", "volume_mm3", "area_mm2",
                         "min_wall_mm", "genus", "closed", "n_components",
-                        "dihedral_max_deg", "curvature_p95_deg"],
-            "note": "builds real draft meshes; returns feasible solution + "
-                    "sensitivity + closest achievable when infeasible",
+                        "dihedral_max_deg", "curvature_p95_deg",
+                        "xray_hollow_ratio", "xray_min_thickness_mm",
+                        "radar_symmetry_order", "sonar_inner_r_mm",
+                        "bottleneck_radius_mm", "geodesic_tortuosity",
+                        "mass_g", "stability_margin_mm"],
+            "note": "blank-slate graph & assembly solver: algebraic pre-solve + RBF surrogate + SLSQP/COBYLA + NSGA-II Pareto + perceptual closed-loop",
         },
         "assembly": {
             "spec_kind": "assembly",
+            "tool": "atta_assembly",
+            "ops": ["mass_properties", "sweep_motion", "tolerance_stack",
+                    "seat_contact", "resolve_collisions"],
+            "mate_types": list(assemblymod.MATE_TYPES),
+            "capabilities": ["lie_se3_sparse", "closed_loop_multistart", "mobility_modes",
+                             "conflict_attribution", "subassembly", "sweep_motion",
+                             "mass_properties", "tolerance_stack", "seat_contact",
+                             "resolve_collisions", "perceptual_ports"],
             "mates": list(specmod.MATE_TYPES),
             "ports": "declared frame {origin_mm, axis, normal, radius_mm} or "
                      "auto center/axis_x/y/z/face_*",
@@ -717,12 +741,20 @@ def catalog(verbose: bool = False) -> dict:
                        "AABB broadphase", "boolean interference",
                        "sampled clearance"],
         },
+        "sketch_2d": {
+            "tool": "atta_spec(op='sketch')",
+            "supported_ops": ["extrude", "revolve", "sweep"],
+            "entity_types": list(sketch2dmod.ENTITY_TYPES),
+            "constraint_types": list(sketch2dmod.CONSTRAINT_TYPES),
+            "note": "pure NumPy/SciPy sparse 2D geometric constraint solver with SVD DOF, conflict attribution, construction geometry, and auto outer/hole loop extraction",
+        },
         "views": list(VIEWS),
         "formats": list(dict.fromkeys([*_BLENDER_EXPORT_FORMATS, "step", *DRAWING_FORMATS])),
         "constraints": dict(specmod.CONSTRAINT_DOCS),
         "finish": dict(specmod.FINISH_DOCS),
         "verbs": ["doctor", "catalog", "spec", "model", "variant", "describe",
-                  "verify", "preview", "deliver", "run"],
+                  "verify", "preview", "deliver", "run", "conjure", "design",
+                  "assembly"],
         "units": {"spec": "mm", "kernel": "m", "angles": "deg"},
         "loops": {
             "fast": "spec -> model(draft) -> describe -> model(patches)",
@@ -744,12 +776,29 @@ def spec(spec: dict | None = None, op: str = "validate",
     op = str(op or "validate").strip().lower()
     if op == "schema":
         return {"ok": True, "schema": specmod.schema()}
-    if op not in {"validate", "propose", "compile", "patch", "preflight"}:
+    if op not in {"validate", "propose", "compile", "patch", "preflight", "sketch"}:
         raise AttaError("bad_arguments", "unknown spec op %r" % op, path="op",
-                        fix="use validate | propose | compile | patch | preflight | schema")
+                        fix="use validate | propose | compile | patch | preflight | sketch | schema")
     if spec is None:
         raise AttaError("bad_arguments", "spec is required for op=%s" % op,
                         path="spec", fix="pass the Spec JSON object")
+    if op == "sketch":
+        sk_doc = spec
+        if isinstance(spec, Mapping) and "entities" not in spec:
+            if isinstance(spec.get("sketch"), Mapping):
+                sk_doc = spec["sketch"]
+            else:
+                feats = ((spec.get("model") or {}).get("features") or []) if isinstance(spec.get("model"), Mapping) else []
+                found_sk = None
+                for ft in feats:
+                    if isinstance(ft, Mapping) and isinstance((ft.get("args") or {}).get("sketch"), Mapping):
+                        found_sk = ft["args"]["sketch"]
+                        break
+                if found_sk is not None:
+                    sk_doc = found_sk
+        out = sketch2dmod.solve_sketch(sk_doc, include_ascii=True)
+        out["op"] = "sketch"
+        return _jsonable(out)
     if op == "validate":
         if assume:
             proposed = specmod.propose_spec(spec)
@@ -1071,23 +1120,32 @@ def _assembly_variables(spec_obj: dict, ranges: dict | None,
                 if row["type"] == "int":
                     row["min"], row["max"] = int(round(lo)), int(round(hi))
                 out.append(row)
-        elif part.get("params") and isinstance(part["params"], Mapping):
-            for name, value in sorted(part["params"].items()):
-                if not isinstance(value, (int, float)) or isinstance(value, bool):
-                    continue
-                dotted = "%s.%s" % (pid, name)
-                if free_set is not None and dotted not in free_set:
-                    continue
-                if dotted in fixed_set:
-                    continue
-                rng = (ranges or {}).get(dotted)
-                if rng is None:
-                    continue
-                lo, hi = _range_of(rng, float(value), _NullParam())
-                out.append({"name": dotted, "min": lo, "max": hi,
-                            "type": "float", "unit": None,
-                            "part": pid, "param": name,
-                            "initial": float(value)})
+        else:
+            graph_params = (
+                part["graph"].get("params")
+                if isinstance(part.get("graph"), Mapping) else None
+            )
+            raw_params = (
+                graph_params if isinstance(graph_params, Mapping)
+                else (part.get("params") if isinstance(part.get("params"), Mapping) else None)
+            )
+            if raw_params:
+                for name, value in sorted(raw_params.items()):
+                    if not isinstance(value, (int, float)) or isinstance(value, bool):
+                        continue
+                    dotted = "%s.%s" % (pid, name)
+                    if free_set is not None and dotted not in free_set:
+                        continue
+                    if dotted in fixed_set:
+                        continue
+                    rng = (ranges or {}).get(dotted)
+                    if rng is None:
+                        continue
+                    lo, hi = _range_of(rng, float(value), _NullParam())
+                    out.append({"name": dotted, "min": lo, "max": hi,
+                                "type": "float", "unit": None,
+                                "part": pid, "param": name,
+                                "initial": float(value)})
     return out
 
 
@@ -1105,9 +1163,14 @@ def _patch_assembly(spec_obj: dict, params: dict) -> dict:
         for part in (out.get("model") or {}).get("parts") or []:
             if str(part.get("id")) != pid:
                 continue
-            part.setdefault("params", {})
-            part["params"][name] = (int(round(float(value)))
-                                    if float(value).is_integer() else float(value))
+            val = (int(round(float(value)))
+                   if float(value).is_integer() else float(value))
+            if isinstance(part.get("graph"), Mapping):
+                part["graph"].setdefault("params", {})
+                part["graph"]["params"][name] = val
+            else:
+                part.setdefault("params", {})
+                part["params"][name] = val
             break
     return out
 
@@ -1252,6 +1315,186 @@ def _assembly_variant(base_rec: dict, count: int, ranges: dict | None,
     return report
 
 
+_PERCEPTUAL_METRIC_PREFIXES = (
+    "xray_", "radar_", "sonar_", "skeleton_", "bottleneck_", "geodesic_",
+    "thin_wall_",
+)
+
+
+def _needs_perception_channels(targets, constraints, objective) -> list[str]:
+    names: set[str] = set()
+    for src in (targets, constraints):
+        if isinstance(src, Mapping):
+            names.update(str(k) for k in src.keys())
+    if isinstance(objective, str):
+        names.add(objective)
+    elif isinstance(objective, Mapping):
+        names.update(str(k) for k in objective.keys())
+    elif isinstance(objective, (list, tuple)):
+        for item in objective:
+            if isinstance(item, str):
+                names.add(item)
+            elif isinstance(item, Mapping) and item.get("metric"):
+                names.add(str(item["metric"]))
+    ch: set[str] = set()
+    for n in names:
+        if n.startswith("xray_"):
+            ch.add("sem_xray")
+        if n.startswith(("radar_", "sonar_")):
+            ch.add("radar")
+        if n.startswith(("skeleton_", "bottleneck_", "geodesic_", "thin_wall_")):
+            ch.add("pheromone")
+    return sorted(ch)
+
+
+def _graph_variables(graph_model: Mapping, ranges: dict | None, *,
+                     free=None, fixed=None) -> list[dict]:
+    base_params = dict(graph_model.get("params") or {})
+    free_set = set(free) if free else None
+    fixed_set = set(fixed) if fixed else set()
+    variables: list[dict] = []
+    # Explicit ranges take priority; fall back to +/-40% around numeric graph params
+    keys = list(ranges.keys()) if ranges else [
+        k for k, v in base_params.items()
+        if isinstance(v, (int, float)) and not isinstance(v, bool)
+    ]
+    for k in keys:
+        if k in fixed_set or (free_set is not None and k not in free_set):
+            continue
+        cur = base_params.get(k)
+        raw = (ranges or {}).get(k)
+        if isinstance(raw, Mapping):
+            lo, hi = float(raw.get("min", 0.0)), float(raw.get("max", 1.0))
+            typ = str(raw.get("type") or ("int" if isinstance(cur, int) and not isinstance(cur, bool) else "float"))
+        elif isinstance(raw, (list, tuple)) and len(raw) >= 2:
+            lo, hi = float(raw[0]), float(raw[1])
+            typ = str(raw[2]) if len(raw) >= 3 else ("int" if isinstance(cur, int) and not isinstance(cur, bool) else "float")
+        elif isinstance(cur, (int, float)) and not isinstance(cur, bool):
+            val = float(cur)
+            span = max(abs(val) * 0.4, 1.0)
+            lo, hi = val - span, val + span
+            typ = "int" if isinstance(cur, int) else "float"
+        else:
+            continue
+        init_v = float(cur) if isinstance(cur, (int, float)) and not isinstance(cur, bool) else 0.5 * (lo + hi)
+        variables.append({
+            "name": str(k), "min": lo, "max": hi, "type": typ,
+            "initial": max(lo, min(hi, init_v)),
+        })
+    return variables
+
+
+def _graph_variant(base_rec: dict | None, spec_obj: dict, count: int,
+                   ranges: dict | None, strategy: str, seed: int, objective,
+                   constraints, quality: str, *, targets: dict | None,
+                   max_evaluations: int | None, tolerance: float,
+                   initial: dict | None, pareto: bool,
+                   free=None, fixed=None,
+                   algebraic_constraints: list[str] | None = None) -> dict:
+    """First-class blank-slate parametric graph solver (Atta 1.3.1beta)."""
+    t0 = time.perf_counter()
+    graph_model = dict(spec_obj.get("model") or {})
+    variables = _graph_variables(graph_model, ranges, free=free, fixed=fixed)
+    if not variables:
+        raise AttaError(
+            "no_numeric_params",
+            "graph spec has no solvable numeric parameters",
+            path="ranges",
+            fix="add numeric keys to model.params and pass ranges={'param': [lo, hi]}",
+        )
+    base_params = dict(graph_model.get("params") or {})
+    cons = dict(spec_obj.get("constraints") or {})
+    cons.update(constraints or {})
+    need_wall = _mentions(targets, "min_wall_mm") or _mentions(cons, "min_wall_mm")
+    need_curv = _mentions(targets, "curvature_p95_deg") or _mentions(cons, "curvature_p95_deg")
+    perc_channels = _needs_perception_channels(targets, cons, objective)
+
+    init = dict(initial or {})
+    for v in variables:
+        init.setdefault(v["name"], v["initial"])
+
+    def evaluate(params):
+        merged_p = dict(base_params)
+        merged_p.update(params)
+        try:
+            mesh = features.evaluate(
+                graph_model.get("features") or [],
+                params=merged_p,
+                units=graph_model.get("units") or "mm",
+                output=graph_model.get("output"),
+                vars=graph_model.get("vars"),
+                macros=graph_model.get("macros"),
+            )
+            m = metrology.measure(mesh, wall=need_wall, dihedral=True, curvature=need_curv)
+            m["bbox_mm"] = metrology.bbox_mm(mesh)
+            if perc_channels:
+                from . import perception as _perc
+                p_out = _perc.perceive(mesh, views=("front",), res=40, channels=perc_channels)
+                m["perception"] = p_out
+            return {"ok": True, "metrics": m}
+        except AttaError as exc:
+            return {"ok": False, "metrics": {}, "error": exc.to_dict()}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "metrics": {},
+                    "error": {"code": "graph_build_failed",
+                              "message": "%s: %s" % (type(exc).__name__, exc)}}
+
+    budget = int(max_evaluations) if max_evaluations else max(48, min(240, 12 * count))
+    report = solvemod.solve(
+        evaluate,
+        variables=variables,
+        targets=targets,
+        constraints=cons or None,
+        algebraic_constraints=algebraic_constraints,
+        objective=objective,
+        strategy=("pareto" if pareto else _solve_strategy(strategy)),
+        count=count,
+        max_evaluations=budget,
+        seed=seed,
+        tolerance=tolerance,
+        initial=init,
+    )
+    report.update({
+        "base": (base_rec or {}).get("model_id"),
+        "kind": "graph",
+        "recipe": None,
+        "requested_strategy": strategy,
+        "variables": variables,
+        "perception_channels": perc_channels,
+        "ms": _ms(t0),
+    })
+
+    solution = report.get("solution")
+    if solution:
+        patched_spec = copy.deepcopy(spec_obj)
+        patched_params = dict(base_params)
+        patched_params.update(solution["params"])
+        patched_spec.setdefault("model", {})["params"] = patched_params
+        built = model(spec=patched_spec, quality=quality)
+        mid = built["model_id"]
+        solution.update({
+            "model_id": mid,
+            "model": built.get("model"),
+            "facts": built.get("facts"),
+            "verdict": None,
+        })
+        try:
+            ver = verify(model_id=mid, level="basic")
+            solution["verdict"] = ver.get("verdict")
+            solution["checks"] = ver.get("checks")
+            solution["issues"] = ver.get("issues")
+        except AttaError as exc:
+            solution["verdict"] = "error"
+            solution["error"] = exc.to_dict()
+        report["solution"] = solution
+        report["best"] = solution
+        report["model_id"] = mid
+        report["candidates"] = [solution]
+    else:
+        report["candidates"] = []
+    return report
+
+
 def variant(recipe: str | None = None, base: str | None = None,
             count: int = 6, ranges: dict | None = None,
             strategy: str = "lhs", seed: int = 42,
@@ -1264,9 +1507,28 @@ def variant(recipe: str | None = None, base: str | None = None,
             initial: dict | None = None,
             pareto: bool = False,
             free=None, fixed=None,
-            solve: bool = False) -> dict:
+            solve: bool = False,
+            spec: dict | None = None,
+            algebraic_constraints: list[str] | None = None) -> dict:
     t0 = time.perf_counter()
     base_rec = None
+    if spec is not None:
+        spec_kind = str((spec.get("model") or {}).get("kind") or "")
+        if spec_kind == "graph":
+            return _graph_variant(
+                None, spec, count, ranges, strategy, seed, objective, constraints,
+                quality, targets=targets, max_evaluations=max_evaluations,
+                tolerance=tolerance, initial=initial, pareto=pareto,
+                free=free, fixed=fixed, algebraic_constraints=algebraic_constraints,
+            )
+        if spec_kind == "assembly":
+            return _assembly_variant(
+                {"spec": spec, "model_id": None, "name": spec.get("name") or "assembly"},
+                count, ranges, strategy, seed, objective, constraints,
+                quality, targets=targets, max_evaluations=max_evaluations,
+                tolerance=tolerance, initial=initial, pareto=pareto,
+                free=free, fixed=fixed,
+            )
     if base:
         base_rec = _require_models(base)
         if base_rec.get("kind") == "assembly":
@@ -1276,10 +1538,18 @@ def variant(recipe: str | None = None, base: str | None = None,
                 tolerance=tolerance, initial=initial, pareto=pareto,
                 free=free, fixed=fixed,
             )
+        if base_rec.get("kind") == "graph":
+            return _graph_variant(
+                base_rec, base_rec.get("spec") or {}, count, ranges, strategy,
+                seed, objective, constraints, quality, targets=targets,
+                max_evaluations=max_evaluations, tolerance=tolerance,
+                initial=initial, pareto=pareto, free=free, fixed=fixed,
+                algebraic_constraints=algebraic_constraints,
+            )
         recipe = recipe or base_rec.get("recipe")
     if not recipe:
-        raise AttaError("bad_arguments", "atta_variant needs a recipe or base model_id",
-                        path="recipe", fix="pass recipe='product.mug'")
+        raise AttaError("bad_arguments", "atta_variant needs a spec, base model_id, or external recipe",
+                        path="spec", fix="pass spec={...} or base=<model_id>")
     mode = str(strategy or "lhs").strip().lower()
     if bool(solve or targets or pareto or mode not in {"lhs", "sample", "random"}):
         return _variant_solve(recipe, base_rec, count, ranges, strategy, seed,
@@ -1416,7 +1686,8 @@ def describe(model_id: str | None = None, probe: Any = None,
              wall: bool = False, curvature: bool = False,
              perceive: bool = False, views=None, res: int = 24,
              sections=None, compare_to: str | None = None,
-             trace: bool = False) -> dict:
+             trace: bool = False, channels=None,
+             braille: bool = False) -> dict:
     t0 = time.perf_counter()
     rec, mesh, finish = _load(model_id)
     f = factsmod.facts(mesh, rec, wall=wall, curvature=curvature)
@@ -1435,15 +1706,25 @@ def describe(model_id: str | None = None, probe: Any = None,
         sec_list = [float(s) for s in sections]
     pack = (perception.perceive(mesh, rec, views=view_list, res=int(res),
                                 sections=sec_list, wall=wall,
-                                curvature=curvature)
-            if perceive else None)
+                                curvature=curvature, channels=channels,
+                                braille=braille)
+            if (perceive or channels) else None)
+    asm_pack = None
+    if rec.get("kind") == "assembly" and (perceive or channels):
+        built_asm = assemblymod.build(rec.get("spec") or {},
+                                      quality=rec.get("quality") or "draft")
+        asm_views = list(view_list) if view_list else ["front", "top", "iso"]
+        asm_pack = assemblymod.perceive(
+            built_asm, views=asm_views, width=max(32, min(64, int(res) * 2)),
+            include_part_pheromone=(str(channels or "").lower() == "all"),
+        )
     trace_pack = perception.trace(rec, mesh) if trace else None
     diff_pack = None
     if compare_to:
         _, other_mesh, _ = _load(compare_to)
         diff_pack = perception.diff(other_mesh, mesh, views=view_list,
                                     res=int(res))
-    return {
+    out = {
         "status": "ok",
         "model_id": rec["model_id"],
         "model": _summary(rec),
@@ -1462,6 +1743,9 @@ def describe(model_id: str | None = None, probe: Any = None,
                  "atta_preview model_id=%s" % rec["model_id"]],
         "ms": _ms(t0),
     }
+    if asm_pack is not None:
+        out["assembly_perception"] = _jsonable(asm_pack)
+    return out
 
 
 def _assembly_summary(rec: dict) -> dict | None:
@@ -1480,6 +1764,7 @@ def _assembly_summary(rec: dict) -> dict | None:
         "clearance": asm.get("clearance"),
         "placements": rec.get("placements") or asm.get("placements"),
         "attachments": asm.get("attachments"),
+        "mass_properties": rec.get("mass_properties"),
     }
 
 
@@ -2403,6 +2688,7 @@ _TOOL_FUNCS = {
     "atta_model": "model", "atta_variant": "variant", "atta_describe": "describe",
     "atta_verify": "verify", "atta_preview": "preview", "atta_deliver": "deliver",
     "atta_conjure": "conjure", "atta_design": "design",
+    "atta_assembly": "assembly", "atta_seed": "seed",
 }
 
 
@@ -2625,6 +2911,484 @@ def design(model_id: str | None = None, *, rules=None, target_size_mm=None,
     return report
 
 
+def _resolve_assembly_input(model_id: str | None, spec: dict | None,
+                            quality: str | None) -> tuple[dict, str, str | None, str]:
+    """Return ``(spec_obj, quality, source_model_id, name)`` for assembly ops."""
+    if spec is not None:
+        if not isinstance(spec, Mapping):
+            raise AttaError("bad_arguments", "spec must be a JSON object",
+                            path="spec", fix='pass {"schema":"atta.spec/v3","model":{"kind":"assembly",...}}')
+        val = specmod.validate_spec(dict(spec))
+        if not val.get("ok"):
+            errs = val.get("errors") or []
+            msg = "; ".join(str(e.get("message") or e) for e in errs[:3]) or "invalid assembly spec"
+            raise AttaError("bad_spec", msg, path="spec",
+                            fix="fix validation errors using atta_spec(op='validate')")
+        norm = val["spec"]
+        if (norm.get("model") or {}).get("kind") != "assembly":
+            raise AttaError("not_an_assembly", "spec.model.kind must be 'assembly'",
+                            path="spec.model.kind", fix="pass an assembly spec or an assembly model_id")
+        q = _q(quality or norm.get("quality") or "draft")
+        return norm, q, None, str(norm.get("name") or "assembly")
+    rec = _require_models(model_id)
+    if rec.get("kind") != "assembly":
+        raise AttaError("not_an_assembly",
+                        "model %r is kind=%r, not an assembly" % (rec.get("model_id"), rec.get("kind")),
+                        path="model_id",
+                        fix="pass an assembly model_id or provide an inline assembly spec")
+    q = _q(quality or rec.get("quality") or "draft")
+    return dict(rec.get("spec") or {}), q, str(rec.get("model_id")), str(rec.get("name") or "assembly")
+
+
+def _apply_part_translation_mm(spec_obj: Mapping, part_id: str, delta_mm) -> dict:
+    """Return a copy of ``spec_obj`` with ``part_id``'s transform translated by ``delta_mm``."""
+    doc = copy.deepcopy(dict(spec_obj))
+    model = doc.setdefault("model", {})
+    dx, dy, dz = (float(delta_mm[0]), float(delta_mm[1]), float(delta_mm[2]))
+    for part in model.get("parts") or []:
+        if isinstance(part, dict) and str(part.get("id")) == str(part_id):
+            tf = dict(part.get("transform") or {})
+            base_t = list(tf.get("translate_mm") or [0.0, 0.0, 0.0])
+            tf["translate_mm"] = [
+                round(float(base_t[0]) + dx, 4),
+                round(float(base_t[1]) + dy, 4),
+                round(float(base_t[2]) + dz, 4),
+            ]
+            part["transform"] = tf
+            break
+    return doc
+
+
+def assembly(
+    op: str = "mass_properties",
+    model_id: str | None = None,
+    spec: dict | None = None,
+    *,
+    densities: dict | None = None,
+    gravity_axis=None,
+    support_band_mm: float = 1.0,
+    driver: dict | None = None,
+    check_collision: bool = True,
+    check_clearance: bool = True,
+    clearance_threshold_mm: float = 5.0,
+    max_nfev: int = 200,
+    tol_mm: float = 0.02,
+    tolerances: list | None = None,
+    measurement: dict | None = None,
+    monte_carlo: int = 0,
+    seed: int = 42,
+    fixed_part: str | None = None,
+    moving_part: str | None = None,
+    axis=None,
+    target_gap_mm: float = 0.0,
+    max_travel_mm: float = 200.0,
+    target_clearance_mm: float = 0.2,
+    max_iters: int = 8,
+    commit: bool = False,
+    quality: str | None = None,
+) -> dict:
+    """Advanced assembly analysis & repair operations.
+
+    Supported ``op`` values:
+    * ``mass_properties`` — exact tetrahedral mass, CoM, 3x3 inertia & tip-over stability.
+    * ``sweep_motion`` — warm-started closed-loop SE(3) kinematic motion sweep + dynamic clash.
+    * ``tolerance_stack`` — Jacobian Worst-Case + RSS (3-sigma) + optional Monte-Carlo stack-up.
+    * ``seat_contact`` — slide ``moving_part`` along ``axis`` to exact flush contact with ``fixed_part``.
+    * ``resolve_collisions`` — minimal-displacement collision repair for free parts.
+    """
+    t0 = time.perf_counter()
+    action = str(op or "mass_properties").strip().lower()
+    allowed = {"mass_properties", "sweep_motion", "tolerance_stack",
+               "seat_contact", "resolve_collisions"}
+    if action not in allowed:
+        raise AttaError("bad_arguments", "unknown assembly op: %r" % action,
+                        path="op", fix="use one of: " + ", ".join(sorted(allowed)))
+
+    spec_obj, q, src_id, name = _resolve_assembly_input(model_id, spec, quality)
+
+    if action == "mass_properties":
+        built = assemblymod.build(spec_obj, quality=q)
+        g_ax = tuple(float(x) for x in gravity_axis) if gravity_axis is not None else (0.0, 0.0, -1.0)
+        if len(g_ax) != 3:
+            raise AttaError("bad_arguments", "gravity_axis must have 3 numbers",
+                            path="gravity_axis", fix="pass [0, 0, -1]")
+        res = assemblymod.mass_properties(
+            built,
+            densities=densities,
+            gravity_axis=g_ax,
+            support_band_mm=float(support_band_mm),
+        )
+        return _jsonable({
+            "status": "ok",
+            "op": action,
+            "model_id": src_id,
+            **res,
+            "ms": _ms(t0),
+        })
+
+    if action == "sweep_motion":
+        if not isinstance(driver, Mapping) or not driver:
+            raise AttaError("bad_arguments", "sweep_motion requires a driver object",
+                            path="driver",
+                            fix='pass {"mate_id":"j1","field":"angle_deg","values":[0,60,120,180,240,300]}')
+        res = assemblymod.sweep_motion(
+            spec_obj,
+            driver,
+            quality=q,
+            check_collision=bool(check_collision),
+            check_clearance=bool(check_clearance),
+            clearance_threshold_mm=float(clearance_threshold_mm),
+            max_nfev=int(max_nfev),
+            tol_mm=float(tol_mm),
+        )
+        return _jsonable({
+            "status": "ok" if res.get("ok") else "failed",
+            "op": action,
+            "model_id": src_id,
+            **res,
+        })
+
+    if action == "tolerance_stack":
+        if not isinstance(tolerances, list) or not tolerances:
+            raise AttaError("bad_arguments", "tolerance_stack requires a non-empty tolerances list",
+                            path="tolerances",
+                            fix='pass [{"id":"t1","mate_id":"m1","field":"offset_mm","tol_mm":0.2}]')
+        if not isinstance(measurement, Mapping) or not measurement:
+            raise AttaError("bad_arguments", "tolerance_stack requires a measurement object",
+                            path="measurement",
+                            fix='pass {"kind":"bbox","axis":"z","min_limit_mm":30.0}')
+        res = assemblymod.tolerance_stack(
+            spec_obj,
+            tolerances,
+            measurement,
+            monte_carlo=max(0, int(monte_carlo)),
+            seed=int(seed),
+            quality=q,
+        )
+        return _jsonable({
+            "status": "ok",
+            "op": action,
+            "model_id": src_id,
+            **res,
+        })
+
+    if action == "seat_contact":
+        if not fixed_part or not moving_part:
+            raise AttaError("bad_arguments", "seat_contact requires fixed_part and moving_part",
+                            path="fixed_part",
+                            fix='pass fixed_part="<id>", moving_part="<id>"')
+        built = assemblymod.build(spec_obj, quality=q)
+        pmeshes = built.get("part_meshes") or {}
+        for pname, pkey in ((fixed_part, "fixed_part"), (moving_part, "moving_part")):
+            if str(pname) not in pmeshes:
+                raise AttaError("unknown_part", "part %r not in assembly" % pname,
+                                path=pkey, fix="use one of: " + ", ".join(sorted(pmeshes)))
+        ax = tuple(float(x) for x in axis) if axis is not None else (0.0, 0.0, -1.0)
+        if len(ax) != 3:
+            raise AttaError("bad_arguments", "axis must have 3 numbers",
+                            path="axis", fix="pass [0, 0, -1]")
+        res = assemblymod.seat_contact(
+            pmeshes[str(fixed_part)],
+            pmeshes[str(moving_part)],
+            axis=ax,
+            target_gap_mm=float(target_gap_mm),
+            max_travel_mm=float(max_travel_mm),
+            tol_mm=float(tol_mm),
+        )
+        payload = {k: v for k, v in res.items() if k != "mesh"}
+        committed_id = None
+        if commit and res.get("ok") and res.get("translate_mm") is not None:
+            patched_spec = _apply_part_translation_mm(spec_obj, str(moving_part), res["translate_mm"])
+            rebuilt = dict(built)
+            new_pmeshes = dict(pmeshes)
+            new_pmeshes[str(moving_part)] = res["mesh"]
+            rebuilt["part_meshes"] = new_pmeshes
+            rebuilt["mesh"] = assemblymod.concat(new_pmeshes.values())
+            rebuilt["metrics"] = _metrics(rebuilt["mesh"])
+            rebuilt["mass_properties"] = assemblymod.mass_properties(rebuilt)
+            asm_info = dict(built.get("assembly") or {})
+            asm_info["collision"] = assemblymod.collision_report(new_pmeshes)
+            asm_info["clearance"] = assemblymod.clearance_report(new_pmeshes)
+            rebuilt["assembly"] = asm_info
+            committed = _commit_assembly(rebuilt, patched_spec, name=f"{name}_seated", quality=q)
+            committed_id = committed["model_id"]
+        out = {
+            "status": "ok" if res.get("ok") else "failed",
+            "op": action,
+            "model_id": src_id,
+            "fixed_part": str(fixed_part),
+            "moving_part": str(moving_part),
+            **payload,
+            "ms": _ms(t0),
+        }
+        if committed_id is not None:
+            out["committed_model_id"] = committed_id
+        return _jsonable(out)
+
+    # action == "resolve_collisions"
+    built = assemblymod.build(spec_obj, quality=q)
+    res = assemblymod.resolve_collisions(
+        built,
+        target_clearance_mm=float(target_clearance_mm),
+        max_iters=int(max_iters),
+    )
+    payload = {k: v for k, v in res.items() if k not in ("parts", "part_meshes")}
+    committed_id = None
+    if commit and res.get("ok") and res.get("adjustments_mm"):
+        patched_spec = copy.deepcopy(dict(spec_obj))
+        for pid, delta_mm in (res.get("adjustments_mm") or {}).items():
+            patched_spec = _apply_part_translation_mm(patched_spec, pid, delta_mm)
+        new_pmeshes = res["part_meshes"]
+        rebuilt = dict(built)
+        rebuilt["parts"] = res["parts"]
+        rebuilt["part_meshes"] = new_pmeshes
+        rebuilt["mesh"] = assemblymod.concat(new_pmeshes.values())
+        rebuilt["metrics"] = _metrics(rebuilt["mesh"])
+        rebuilt["mass_properties"] = assemblymod.mass_properties(rebuilt)
+        asm_info = dict(built.get("assembly") or {})
+        asm_info["collision"] = assemblymod.collision_report(new_pmeshes)
+        asm_info["clearance"] = assemblymod.clearance_report(new_pmeshes)
+        rebuilt["assembly"] = asm_info
+        committed = _commit_assembly(rebuilt, patched_spec, name=f"{name}_repaired", quality=q)
+        committed_id = committed["model_id"]
+    out = {
+        "status": "ok" if res.get("ok") else "failed",
+        "op": action,
+        "model_id": src_id,
+        **payload,
+    }
+    if committed_id is not None:
+        out["committed_model_id"] = committed_id
+    return _jsonable(out)
+
+
+def seed(
+    op: str = "search",
+    *,
+    query: str | None = None,
+    seed: str | None = None,
+    kind: str | None = None,
+    domain: str | None = None,
+    process: str | None = None,
+    tags: list[str] | None = None,
+    genus: int | None = None,
+    genus_min: int | None = None,
+    genus_max: int | None = None,
+    symmetry: str | None = None,
+    cavity: str | None = None,
+    wall_min_mm: float | None = None,
+    wall_max_mm: float | None = None,
+    similar_to: Any = None,
+    limit: int = 8,
+    params: dict | None = None,
+    preset: str | None = None,
+    build: bool = True,
+    register: bool = False,
+    quality: str = "draft",
+    name: str | None = None,
+    spec: dict | None = None,
+    macro: dict | None = None,
+    model_id: str | None = None,
+    params_schema: dict | None = None,
+    summary: str = "",
+    constraints: list[str] | None = None,
+    presets: dict | None = None,
+    parent: str | None = None,
+    genus_rules: list[dict] | None = None,
+    thin_feature: bool = False,
+    dry_run: bool = False,
+    check_sensitivity: bool = True,
+    n_lhs: int = 6,
+    hub_root: str | None = None,
+) -> dict:
+    """ATTA-SEED v1 local decentralized seed hub verb.
+
+    Ops: ``search`` | ``inspect`` | ``sprout`` | ``eject`` | ``distill`` |
+    ``gate`` | ``delete`` | ``stats`` | ``rebuild_index``.
+    """
+    from . import seed_hub as hub
+    from . import seeds as seedsmod
+
+    t0 = time.perf_counter()
+    action = str(op or "search").strip().lower()
+    valid_ops = (
+        "search", "inspect", "sprout", "eject", "distill",
+        "gate", "delete", "stats", "rebuild_index",
+    )
+    if action not in valid_ops:
+        raise AttaError(
+            "bad_arg",
+            "unknown seed op %r (expected one of: %s)" % (action, ", ".join(valid_ops)),
+            path="op",
+            fix="use op='search' | 'inspect' | 'sprout' | 'eject' | 'distill' | 'stats'",
+        )
+
+    if action == "stats":
+        out = hub.stats(root=hub_root)
+        out["op"] = action
+        out["ms"] = _ms(t0)
+        return _jsonable(out)
+
+    if action == "rebuild_index":
+        out = hub.build_index(root=hub_root)
+        out["op"] = action
+        out["ms"] = _ms(t0)
+        return _jsonable(out)
+
+    if action == "search":
+        res = hub.search(
+            query=query,
+            kind=kind,
+            domain=domain,
+            process=process,
+            tags=tags,
+            genus=genus,
+            genus_min=genus_min,
+            genus_max=genus_max,
+            symmetry=symmetry,
+            cavity=cavity,
+            wall_min_mm=wall_min_mm,
+            wall_max_mm=wall_max_mm,
+            similar_to=similar_to,
+            limit=int(limit),
+            root=hub_root,
+        )
+        res["op"] = action
+        res["one_line"] = (
+            "seed search: %d/%d matched (%d shown)"
+            % (res["matched"], res["total_indexed"], res["shown"])
+        )
+        return _jsonable(res)
+
+    if action == "inspect":
+        if not seed:
+            raise AttaError("bad_arg", "inspect requires 'seed' (hash, name, or AS1 URI)",
+                            path="seed", fix="pass seed='<hash or name>'")
+        obj = hub.get_object(str(seed), root=hub_root)
+        if obj is None:
+            if str(seed).strip().startswith(seedsmod.SEED_PREFIX):
+                dec = seedsmod.decode_seed(str(seed))
+                tpl = dec["template"]
+                return _jsonable({
+                    "op": action,
+                    "hash": dec["hash"],
+                    "codon": dec["codon"],
+                    "inline": dec["inline"],
+                    "name": tpl["name"],
+                    "kind": tpl["kind"],
+                    "domain": tpl["domain"],
+                    "process": tpl["process"],
+                    "tags": tpl["tags"],
+                    "summary": tpl["summary"],
+                    "params": tpl["params"],
+                    "constraints": tpl["constraints"],
+                    "presets": tpl["presets"],
+                    "ms": _ms(t0),
+                })
+            raise AttaError("seed_not_found", "seed %r not found" % seed,
+                            path="seed", fix="run atta_seed(op='search') to list seeds")
+        tpl = obj["template"]
+        return _jsonable({
+            "op": action,
+            "hash": obj["hash"],
+            "seed_uri": obj.get("seed_uri"),
+            "name": tpl["name"],
+            "kind": tpl["kind"],
+            "domain": tpl["domain"],
+            "process": tpl["process"],
+            "tags": tpl["tags"],
+            "summary": tpl["summary"],
+            "parent": tpl.get("parent"),
+            "params": tpl["params"],
+            "constraints": tpl["constraints"],
+            "presets": tpl["presets"],
+            "phenotype": obj.get("phenotype"),
+            "quality_receipt": obj.get("quality_receipt"),
+            "ms": _ms(t0),
+        })
+
+    if action == "delete":
+        if not seed:
+            raise AttaError("bad_arg", "delete requires 'seed' (hash or name)", path="seed")
+        out = hub.delete_seed(str(seed), root=hub_root)
+        out["op"] = action
+        out["ms"] = _ms(t0)
+        return _jsonable(out)
+
+    # Helper hub proxy bound to hub_root if overridden
+    class _BoundHub:
+        @staticmethod
+        def get_object(key):
+            return hub.get_object(key, root=hub_root)
+
+    if action == "eject":
+        if not seed:
+            raise AttaError("bad_arg", "eject requires 'seed' (hash, name, or AS1 URI)", path="seed")
+        out = seedsmod.eject(str(seed), params=params, preset=preset, hub=_BoundHub)
+        out["op"] = action
+        out["ms"] = _ms(t0)
+        return _jsonable(out)
+
+    if action == "sprout":
+        if not seed:
+            raise AttaError("bad_arg", "sprout requires 'seed' (hash, name, or AS1 URI)", path="seed")
+        sp_out = seedsmod.sprout(str(seed), params=params, preset=preset, hub=_BoundHub)
+        if register and sp_out["kind"] == "part":
+            rec = seedsmod.register_as_recipe(str(seed), hub=_BoundHub)
+            sp_out["registered_recipe_id"] = rec.id
+        if build and sp_out["kind"] in ("part", "assembly"):
+            built = model(spec=sp_out["spec"], quality=quality, name=name or sp_out["name"])
+            sp_out["model_id"] = built["model_id"]
+            sp_out["facts"] = built.get("facts")
+            sp_out["one_line"] = built.get("one_line")
+            if sp_out["kind"] == "assembly" and "assembly" in built:
+                sp_out["assembly"] = built["assembly"]
+        sp_out["op"] = action
+        sp_out["ms"] = _ms(t0)
+        return _jsonable(sp_out)
+
+    # action in ("distill", "gate")
+    source_obj = macro if macro is not None else spec
+    src_name = name
+    if source_obj is None and model_id:
+        rec = state.get(model_id)
+        if not rec:
+            raise AttaError("no_models", "model %r not found" % model_id, path="model_id")
+        source_obj = rec.get("spec")
+        src_name = src_name or rec.get("name") or rec.get("model_id")
+    if source_obj is None:
+        raise AttaError(
+            "bad_arg",
+            "%s requires 'spec', 'macro', or 'model_id'" % action,
+            path="spec",
+            fix="pass spec={...}, macro={...}, or model_id='mdl_...'",
+        )
+    if not src_name:
+        raise AttaError("bad_arg", "%s requires 'name'" % action, path="name",
+                        fix="pass a unique seed name like 'enclosure_heatsink'")
+    res = hub.distill_and_store(
+        source_obj,
+        name=str(src_name),
+        kind=kind,
+        params=params_schema or params,
+        summary=summary,
+        domain=domain or "general",
+        process=process or "any",
+        tags=tags,
+        constraints=constraints,
+        presets=presets,
+        parent=parent,
+        genus_rules=genus_rules,
+        thin_feature=bool(thin_feature),
+        root=hub_root,
+        dry_run=(action == "gate" or bool(dry_run)),
+        check_sensitivity=bool(check_sensitivity),
+        n_lhs=int(n_lhs),
+    )
+    res["op"] = action
+    return _jsonable(res)
+
+
 def archetypes() -> dict:
     """The conjure archetype table, for ``atta_catalog``."""
     from . import conjure as conjuremod
@@ -2636,5 +3400,6 @@ def archetypes() -> dict:
 
 __all__ = [
     "QUALITY", "doctor", "catalog", "spec", "model", "variant", "describe",
-    "verify", "preview", "deliver", "run", "conjure", "design", "archetypes",
+    "verify", "preview", "deliver", "run", "conjure", "design", "assembly",
+    "seed", "archetypes",
 ]

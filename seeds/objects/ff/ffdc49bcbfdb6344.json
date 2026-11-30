@@ -1,0 +1,419 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "ffdc49bcbfdb6344",
+  "seed_uri": "AS1:G0.C2.K1t.L5.S50x88x13.W4.T5.9.P7@ffdc49bcbfdb6344~eNrNVkuS2jAQvYpLlUUyA8aAIYTKMbKbolzCbhsHW3LJMp9Q7LNM1ZwgN8gm29wmi7lFWrLlDwwDs0mys9Stp_e6W-0-EJ-zXAoaM5mT-QPJYuYJ697yE6CCMh_we2jPrI_WmhX-OgFPkB5JecEk-t1ZY9tBGzqH3rZjcO2JNrBIrsiiRwKe4iVkTpaC-muQ6BwBK3JPFAmoq9FnHbMAPTIqlJnRFHBF8xzSZbK3VzGLwEOCaEMXmuKpA6mJqkUAIS0SSeaO7SIZulNfM_xSNzv2qEfkPlOgYcKpuqNgMXqTNCVHvL5W2Iaa2pMKajiskFy19RKSjofswBg-7yuM0U0Y2w7GaFSBuE6FMnSvgej4t0EmUyPHMSjjK4GpstrlYhucieFyTZGurQ7I2EDYDcjsJZCjTj0wXLMiSXAlIAdVugdlEtyHPFdHg9TLBBY1Hs_9FaRUVZKU1BbgxxnYEtIsoRIGm6FyycBXxFIeQKI-QqCyELouD4SKqCw1vBeE3noDuwy_SL_M0mBk9ZsHcufYE9Tr9Bq_siAGI3LEMhc0iAtExKjn8RcoAXVFG88tHu_s6Sye7OkSOy5QdxyYjQTF8AxXAlMWQOAt-U6fe0FDLeH-v5Agrkmgu1ileI9-tZo20X55l2La2m0et-K_gjha6Qd6zrAW1zK2TqNiiFLQ_XLkGupLKgTU0ff3CbYyEJqBtn_mMYMA7THLirLV1gmrZVcgiwoF656zG6Q7F2W2lFT2s_6uBMkVxjrCNiFFAbUiLk4IVxoMvRVP4FptVe9DldPkmSfSOO55GOJGf9xNTqf2kPbUdi5kyPSoTn6GU6NGkc298wQhFmT42DV_ni5RYR35HtnQpIBO_B6q6kIBo1nPai0W6uoNbcTc9OzKyNz_88iIvx0Z8-A3iNIuMlN2TcIMQVN3QRyGgP8AH17XFt6WlDBWru28u7U91HFuzl6Ic_l76_YHx0S5HFvOm8Ormxq-oommcI37-LnnX7vihObYHyaX6Po0u9zLeCFPG1mZxVKkOnvSwprZLhI0W10a4PTU1prC9OhlZim3GYnUHGQmGz3OmPlEDyXVmDE-lpNDXs8f3UFA_fMHm7E2FGlKxR4tn7ZctyxrWUhp6YnT2saYeH0FLi1djT1Ll6l5tVbZuHsWZYGVS8gytJXBkDTSMTJTLFGTMFevS4OTWm8dvt_fvj59_4kfT48_nh5_qVBK9PWqkYTMQ5rkcPwDYW3BQg",
+  "template": {
+    "constraints": [
+      "pin_r + clearance + 1.8 < knuckle_r",
+      "mount_r * 3.0 < leaf_w",
+      "mount_r * 4.5 < length"
+    ],
+    "domain": "bracket",
+    "genus_rules": [],
+    "kind": "part",
+    "name": "assembly.hinge_pin",
+    "params": {
+      "clearance": {
+        "default": 0.4,
+        "max": 0.8,
+        "min": 0.2,
+        "type": "float",
+        "unit": "mm"
+      },
+      "knuckle_r": {
+        "default": 6.5,
+        "max": 11,
+        "min": 4.5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "leaf_t": {
+        "default": 4,
+        "max": 7,
+        "min": 2.5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "leaf_w": {
+        "default": 22,
+        "max": 40,
+        "min": 14,
+        "type": "float",
+        "unit": "mm"
+      },
+      "length": {
+        "default": 56,
+        "max": 100,
+        "min": 32,
+        "type": "float",
+        "unit": "mm"
+      },
+      "mount_r": {
+        "default": 2.6,
+        "max": 5,
+        "min": 1.5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "pin_r": {
+        "default": 3,
+        "max": 5.5,
+        "min": 1.8,
+        "type": "float",
+        "unit": "mm"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "fdm_print",
+    "schema": "atta.recipe.template/v1",
+    "spec": {
+      "model": {
+        "features": [
+          {
+            "args": {
+              "center": [
+                {
+                  "$expr": "-leaf_w/2 - knuckle_r*0.5"
+                },
+                0,
+                {
+                  "$expr": "leaf_t/2"
+                }
+              ],
+              "radius": 2,
+              "size": [
+                {
+                  "$param": "leaf_w"
+                },
+                {
+                  "$param": "length"
+                },
+                {
+                  "$param": "leaf_t"
+                }
+              ]
+            },
+            "id": "leaf_l",
+            "op": "rounded_box"
+          },
+          {
+            "args": {
+              "center": [
+                {
+                  "$expr": "leaf_w/2 + knuckle_r*0.5"
+                },
+                0,
+                {
+                  "$expr": "leaf_t/2"
+                }
+              ],
+              "radius": 2,
+              "size": [
+                {
+                  "$param": "leaf_w"
+                },
+                {
+                  "$param": "length"
+                },
+                {
+                  "$param": "leaf_t"
+                }
+              ]
+            },
+            "id": "leaf_r",
+            "op": "rounded_box"
+          },
+          {
+            "args": {
+              "axis": "y",
+              "center": [
+                0,
+                {
+                  "$expr": "-length/2"
+                },
+                {
+                  "$expr": "knuckle_r"
+                }
+              ],
+              "height": {
+                "$param": "length"
+              },
+              "radius": {
+                "$param": "knuckle_r"
+              },
+              "segments": 24
+            },
+            "id": "barrel",
+            "op": "cylinder"
+          },
+          {
+            "id": "joined",
+            "inputs": [
+              "leaf_l",
+              "leaf_r",
+              "barrel"
+            ],
+            "op": "union"
+          },
+          {
+            "args": {
+              "axis": "y",
+              "center": [
+                0,
+                0,
+                {
+                  "$expr": "knuckle_r"
+                }
+              ],
+              "radius": {
+                "$expr": "pin_r + clearance"
+              },
+              "through": true
+            },
+            "id": "bored",
+            "inputs": [
+              "joined"
+            ],
+            "op": "hole"
+          },
+          {
+            "args": {
+              "center": [
+                {
+                  "$expr": "-leaf_w*0.55 - knuckle_r*0.5"
+                },
+                {
+                  "$expr": "yoff"
+                },
+                -3
+              ],
+              "height": {
+                "$expr": "leaf_t + 6.0"
+              },
+              "radius": {
+                "$param": "mount_r"
+              },
+              "segments": 16
+            },
+            "id": "holes_l",
+            "op": "cylinder",
+            "repeat": {
+              "combine": "union",
+              "values": {
+                "$expr": "[-length*0.28, length*0.28]"
+              },
+              "var": "yoff"
+            }
+          },
+          {
+            "args": {
+              "center": [
+                {
+                  "$expr": "leaf_w*0.55 + knuckle_r*0.5"
+                },
+                {
+                  "$expr": "yoff"
+                },
+                -3
+              ],
+              "height": {
+                "$expr": "leaf_t + 6.0"
+              },
+              "radius": {
+                "$param": "mount_r"
+              },
+              "segments": 16
+            },
+            "id": "holes_r",
+            "op": "cylinder",
+            "repeat": {
+              "combine": "union",
+              "values": {
+                "$expr": "[-length*0.28, length*0.28]"
+              },
+              "var": "yoff"
+            }
+          },
+          {
+            "id": "leaves",
+            "inputs": [
+              "bored",
+              "holes_l",
+              "holes_r"
+            ],
+            "op": "difference"
+          },
+          {
+            "args": {
+              "axis": "y",
+              "center": [
+                0,
+                {
+                  "$expr": "-(length + 4.0)/2"
+                },
+                {
+                  "$expr": "knuckle_r"
+                }
+              ],
+              "height": {
+                "$expr": "length + 4.0"
+              },
+              "radius": {
+                "$param": "pin_r"
+              },
+              "segments": 20
+            },
+            "id": "pin",
+            "op": "cylinder"
+          },
+          {
+            "args": {
+              "axis": "y",
+              "center": [
+                0,
+                {
+                  "$expr": "-length/2 - 5.0"
+                },
+                {
+                  "$expr": "knuckle_r"
+                }
+              ],
+              "height": 3,
+              "radius": {
+                "$expr": "knuckle_r * 0.95"
+              },
+              "segments": 20
+            },
+            "id": "cap",
+            "op": "cylinder"
+          },
+          {
+            "id": "out",
+            "inputs": [
+              "leaves",
+              "pin",
+              "cap"
+            ],
+            "op": "union"
+          }
+        ],
+        "kind": "graph",
+        "params": {
+          "clearance": 0.4,
+          "knuckle_r": 6.5,
+          "leaf_t": 4,
+          "leaf_w": 22,
+          "length": 56,
+          "mount_r": 2.6,
+          "pin_r": 3
+        },
+        "units": "mm"
+      },
+      "schema": "atta.spec/v3"
+    },
+    "summary": "Two-leaf butt hinge with mounting holes, bored knuckle barrel, and stepped pin",
+    "tags": [
+      "assembly",
+      "door",
+      "hinge",
+      "knuckle",
+      "pin",
+      "合页",
+      "铰链"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "G0.C2.K1t.L5.S50x88x13.W4.T5.9.P7",
+    "vector": [
+      0.6569,
+      0.7481,
+      0.4398,
+      0.5739,
+      0.1477,
+      0.2838,
+      0.299,
+      0.5274,
+      0.0,
+      0.3042,
+      1.0,
+      0.5939
+    ],
+    "metrics": {
+      "genus": 0,
+      "symmetry": "C2",
+      "cavity": "through_passage",
+      "cavity_code": "1t",
+      "max_layers": 5,
+      "hollow_ratio": 0.5932,
+      "size_mm": [
+        50.5,
+        88.0,
+        13.0
+      ],
+      "wall_min_mm": 4.0,
+      "tortuosity": 5.939,
+      "volume_mm3": 16396.048,
+      "area_mm2": 10436.849,
+      "components": 1,
+      "n_tris": 1332,
+      "n_params": 7,
+      "bbox_fill": 0.2838,
+      "sphericity": 0.299,
+      "convexity": 0.5274
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:25:02",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "clearance",
+      "knuckle_r",
+      "leaf_t",
+      "leaf_w",
+      "length",
+      "mount_r",
+      "pin_r"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "clearance",
+          "knuckle_r",
+          "leaf_t",
+          "leaf_w",
+          "length",
+          "mount_r",
+          "pin_r"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "G0.C2.K1t.L5.S50x88x13.W4.T5.9.P7",
+        "wall_min_mm": 4.0
+      }
+    ],
+    "ms": 889.2
+  },
+  "signature": null
+}

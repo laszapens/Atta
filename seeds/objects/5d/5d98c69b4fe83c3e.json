@@ -1,0 +1,286 @@
+{
+  "schema": "atta.seed.object/v1",
+  "hash": "5d98c69b4fe83c3e",
+  "seed_uri": "AS1:G0.C4.K1t.L3.S47x47x176.W9.8.T3.0.P7@5d98c69b4fe83c3e~eNqVVUtu2zAQvQpBdNWoiuzEruNtjxEExlgaW0RJUSCpfGp4WXTZI3RToOvu2kWPk5yjM5RkRU4TpDtKHL6ZeXzzuJO5rXxwoKrg5fLyKpGFNfQllxJcXqqAeWgcykRusWr8yjUau8CPqioorAYXaLsCg0eH0o1uAhar3OrGVBRDoWDo9E6uweOq5FWBG2h0kMvJNJEGbuVyek4LrmCeyHBXM-pGW-AkTaUoUhoj94nMoT6GyHqIaQcxexkCqwBe-RFIli4WHUyWXiw6oCx9v3gOy0FQluFivysw9RFgNjsAZhcHwGz6OsBxeZP5MU1DXXSJA0huG_okEF_CJhwzNVCVZT1X2ctktThujNNTdTbvUCYvouyjCIh2uawarenLoUeW3o63nM3Rez5amFXt2n58XqIB1lYIkDrMVY1pQFNrCHh6PeGQGnOuy9gCNS82CKxAVuqONLmNHOaUF6n-yyzJkp18g7c1fXVaFKdiKvckaweFaiiebserTxgR-tCOAvFWTNM5cfLiTlT7AZ-wqUMVJ0ZTYyWVbWu-bLqngqZkbW_juddV-05k6SzWW6LaloFPjGspxYmYpBnfnCPwEKyJQX1Z_XXG_WDrpwjcTT8hfP-4NRht4nzRt9IFwk3fDdkJjtqgadAqNAWOkg-TwoMclfpkOyYNN8qHVYFbmphRUkqoqrqJrvWojKuuDm3XEeC1fJ6IgbVoLP-th9mzepiN9dD61iAH-lYB9HN6iDG2GTd8kFDPRQ_S908zZ6tYf2fTWwd1-U8PZuPtvJSH9-CJrRE-8rTWyHpPYiM6WEv0k4NBTFgfPPV-MI_REPO8nl6fxY3GGHB3tPNBg_cqBy3ad0M8ekvoZ_uKiBsVStG2L7iDRASo0VF4TJ8IqOjkGvLGi4HZANvI29Gblvcped2_Um12pkppDY4W919-P_z48_DtJ6-_fr___IvXxG0oVbXqvEYuN6A97v8CF2Jg6A",
+  "template": {
+    "constraints": [],
+    "domain": "architecture",
+    "genus_rules": [],
+    "kind": "part",
+    "name": "architecture.fluted_column",
+    "params": {
+      "base_h": {
+        "default": 12,
+        "max": 24,
+        "min": 6,
+        "type": "float",
+        "unit": "mm"
+      },
+      "cap_h": {
+        "default": 10,
+        "max": 22,
+        "min": 5,
+        "type": "float",
+        "unit": "mm"
+      },
+      "entasis": {
+        "default": 0.88,
+        "max": 0.98,
+        "min": 0.78,
+        "type": "float",
+        "unit": "ratio"
+      },
+      "flute_amp": {
+        "default": 0.05,
+        "max": 0.09,
+        "min": 0.02,
+        "type": "float",
+        "unit": "ratio"
+      },
+      "flutes": {
+        "default": 16,
+        "max": 24,
+        "min": 8,
+        "type": "int",
+        "unit": "count"
+      },
+      "shaft_h": {
+        "default": 110,
+        "max": 200,
+        "min": 50,
+        "type": "float",
+        "unit": "mm"
+      },
+      "shaft_r": {
+        "default": 18,
+        "max": 36,
+        "min": 10,
+        "type": "float",
+        "unit": "mm"
+      }
+    },
+    "parent": null,
+    "presets": {},
+    "process": "fdm_print",
+    "schema": "atta.recipe.template/v1",
+    "spec": {
+      "model": {
+        "features": [
+          {
+            "args": {
+              "center": [
+                0,
+                0,
+                {
+                  "$expr": "base_h / 2"
+                }
+              ],
+              "radius": 2,
+              "size": [
+                {
+                  "$expr": "shaft_r * 2.6"
+                },
+                {
+                  "$expr": "shaft_r * 2.6"
+                },
+                {
+                  "$param": "base_h"
+                }
+              ]
+            },
+            "id": "plinth",
+            "op": "rounded_box"
+          },
+          {
+            "args": {
+              "center": [
+                0,
+                0,
+                {
+                  "$expr": "base_h - 0.5"
+                }
+              ],
+              "height": {
+                "$expr": "shaft_h + 1.0"
+              },
+              "r_bottom": {
+                "$param": "shaft_r"
+              },
+              "r_top": {
+                "$expr": "shaft_r * entasis"
+              },
+              "segments": 48
+            },
+            "id": "shaft_raw",
+            "op": "cone"
+          },
+          {
+            "args": {
+              "amplitude": {
+                "$param": "flute_amp"
+              },
+              "count": {
+                "$param": "flutes"
+              },
+              "twist_deg": 0
+            },
+            "id": "shaft",
+            "inputs": [
+              "shaft_raw"
+            ],
+            "op": "lobes"
+          },
+          {
+            "args": {
+              "center": [
+                0,
+                0,
+                {
+                  "$expr": "base_h + shaft_h + cap_h / 2"
+                }
+              ],
+              "radius": 2,
+              "size": [
+                {
+                  "$expr": "shaft_r * 2.5"
+                },
+                {
+                  "$expr": "shaft_r * 2.5"
+                },
+                {
+                  "$param": "cap_h"
+                }
+              ]
+            },
+            "id": "capital",
+            "op": "rounded_box"
+          },
+          {
+            "id": "out",
+            "inputs": [
+              "plinth",
+              "shaft",
+              "capital"
+            ],
+            "op": "union"
+          }
+        ],
+        "kind": "graph",
+        "params": {
+          "base_h": 12,
+          "cap_h": 10,
+          "entasis": 0.88,
+          "flute_amp": 0.05,
+          "flutes": 16,
+          "shaft_h": 110,
+          "shaft_r": 18
+        },
+        "units": "mm"
+      },
+      "schema": "atta.spec/v3"
+    },
+    "summary": "Classical fluted architectural column with plinth base, tapered shaft, and abacus capital",
+    "tags": [
+      "architecture",
+      "classical",
+      "column",
+      "fluted",
+      "pillar",
+      "凹槽柱",
+      "古典柱"
+    ],
+    "thin_feature": false
+  },
+  "phenotype": {
+    "codon": "G0.C4.K1t.L3.S47x47x176.W9.8.T3.0.P7",
+    "vector": [
+      0.6445,
+      0.6445,
+      0.8627,
+      0.2659,
+      0.2659,
+      0.3507,
+      0.5322,
+      0.3838,
+      0.0,
+      0.4457,
+      1.0,
+      0.3032
+    ],
+    "metrics": {
+      "genus": 0,
+      "symmetry": "C4",
+      "cavity": "through_passage",
+      "cavity_code": "1t",
+      "max_layers": 3,
+      "hollow_ratio": 0.9488,
+      "size_mm": [
+        46.8,
+        46.8,
+        176.0
+      ],
+      "wall_min_mm": 9.78,
+      "tortuosity": 3.032,
+      "volume_mm3": 135185.569,
+      "area_mm2": 23937.018,
+      "components": 2,
+      "n_tris": 796,
+      "n_params": 7,
+      "bbox_fill": 0.3507,
+      "sphericity": 0.5322,
+      "convexity": 0.3838
+    }
+  },
+  "quality_receipt": {
+    "passed": true,
+    "checked_at": "2026-11-30T05:25:08",
+    "kernel_version": "1.3.1beta",
+    "cases_tested": 9,
+    "cases_passed": 9,
+    "sensitive_params": [
+      "base_h",
+      "cap_h",
+      "entasis",
+      "flute_amp",
+      "flutes",
+      "shaft_h",
+      "shaft_r"
+    ],
+    "dead_params": [],
+    "checks": [
+      {
+        "gate": "security",
+        "ok": true,
+        "errors": 0
+      },
+      {
+        "gate": "fuzz",
+        "ok": true,
+        "cases_tested": 9,
+        "cases_passed": 9
+      },
+      {
+        "gate": "sensitivity",
+        "ok": true,
+        "sensitive": [
+          "base_h",
+          "cap_h",
+          "entasis",
+          "flute_amp",
+          "flutes",
+          "shaft_h",
+          "shaft_r"
+        ],
+        "dead": []
+      },
+      {
+        "gate": "phenotype",
+        "ok": true,
+        "codon": "G0.C4.K1t.L3.S47x47x176.W9.8.T3.0.P7",
+        "wall_min_mm": 9.78
+      }
+    ],
+    "ms": 346.6
+  },
+  "signature": null
+}
