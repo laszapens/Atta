@@ -1,7 +1,7 @@
 {
   "name": "@atta/dsh-atta",
-  "version": "1.3.1-beta.0",
-  "description": "Atta v1.3.1-beta.0 — Blank-slate parametric CAD kernel: 70 pure geometry ops, Spec v3 vars/when/repeat/macros, 4-channel non-visual perception, RBF/SLSQP/NSGA-II solver, 20-mate SE(3) assembly, 52 bundled ATTA-SEED v1 local seeds. Fourteen geometry tools, no GUI.",
+  "version": "1.3.2-beta.0",
+  "description": "Atta v1.3.2-beta.0 (sculpt-prism) — Blank-slate parametric CAD, true Quad SubD, Scheme 4 sparse SDF sculpting, STM/laser/zebra micro-perception, 2.5D sculpting canvas, 77 pure geometry ops, 20-mate SE(3) assembly, 52 bundled ATTA-SEED v1 local seeds. Fifteen geometry tools, no GUI.",
   "type": "module",
   "main": "./lib/index.js",
   "exports": {

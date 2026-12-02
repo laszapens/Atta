@@ -1,16 +1,16 @@
 {
   "name": "atta",
-  "displayName": "Atta 1.3.1beta",
-  "version": "1.3.1-beta.0",
-  "description": "Atta 1.3.1beta blank-slate parametric CAD kernel: 70 pure geometry ops, declarative vars/when/repeat/macros, 4-channel non-visual perception, RBF/SLSQP/NSGA-II solver, 20-mate sparse Lie SE(3) assembly, ATTA-SEED v1 local seed hub, and 14 geometry tools.",
+  "displayName": "Atta 1.3.2beta",
+  "version": "1.3.2-beta.0",
+  "description": "Atta 1.3.2beta (sculpt-prism) blank-slate parametric CAD & sculpting kernel: 77 pure geometry ops, true Quad SubD + semi-sharp creases, Scheme 4 local ROI sparse SDF sculpting, STM/laser/zebra micro-perception, 2.5D sculpting canvas, 20-mate SE(3) assembly, ATTA-SEED v1 local seed hub, and 15 geometry tools.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Atta"
   },
   "repository": "https://github.com/laszapens/Atta",
   "suggestedPrompts": [
-    "运行 atta_doctor 确认 Atta 1.3.1beta 白板内核就绪",
-    "用 Spec v3 graph（vars/repeat/shell/boss/rib）从零设计一个带散热鳍片与安装柱的电子外壳，并用 channels='all' 做非视觉感知验收",
-    "构建一个闭环四连杆机构装配体，并用 atta_assembly 跑 360° 运动扫掠与公差堆栈分析"
+    "运行 atta_doctor 确认 Atta 1.3.2beta (sculpt-prism) 内核就绪",
+    "用 subd_cage + 方案 4 稀疏 SDF 雕刻构建带装配接口冻结保护的流线外壳，并用 atta_sculpt(op='micro_scan') 做 STM、激光曲率梳与 50ms 斑马纹诊断",
+    "用 atta_sculpt(op='canvas_export' -> 'canvas_apply') 在曲面上通过 2.5D 画布雕刻面板缝隙，并导出带 UV 与折痕的真四边资产"
   ]
 }

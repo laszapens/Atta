@@ -1,18 +1,18 @@
 {
   "name": "dev-atta-local",
-  "description": "Local development marketplace for the Atta 1.3.1beta blank-slate CAD plugin.",
+  "description": "Local development marketplace for the Atta 1.3.2beta (sculpt-prism) blank-slate CAD & sculpting plugin.",
   "plugins": [
     {
       "name": "atta",
       "source": "./atta",
-      "version": "1.3.1-beta.0",
-      "description": "Atta 1.3.1beta blank-slate parametric CAD kernel: 70 pure geometry ops, declarative vars/when/repeat/macros, 4-channel non-visual perception, RBF/SLSQP/NSGA-II solver, 20-mate sparse Lie SE(3) assembly, and 13 geometry tools.",
-      "displayName": "Atta 1.3.1beta",
+      "version": "1.3.2-beta.0",
+      "description": "Atta 1.3.2beta (sculpt-prism) blank-slate parametric CAD & sculpting kernel: 77 pure geometry ops, true Quad SubD + semi-sharp creases, Scheme 4 sparse SDF sculpting, STM/laser/zebra micro-perception, 2.5D surface canvas, 20-mate SE(3) assembly, and 15 geometry tools.",
+      "displayName": "Atta 1.3.2beta",
       "displayName_i18n": {
-        "zh-CN": "Atta 1.3.1beta 白板建模内核"
+        "zh-CN": "Atta 1.3.2beta 曲面雕刻与白板建模内核"
       },
       "description_i18n": {
-        "zh-CN": "面向 LLM 的白板参数化 CAD 内核：70 纯几何算子、声明式图语言、四通道非视觉感知、多目标约束求解与 20 副闭环 SE(3) 装配。"
+        "zh-CN": "面向 LLM 的白板参数化 CAD 与曲面雕刻内核：77 纯几何算子、真四边半锐化 SubD、局部稀疏 SDF 雕刻、STM/激光曲率/斑马纹微距感知、2.5D 表面画布与 20 副闭环 SE(3) 装配。"
       },
       "category": "developer-tools"
     }

@@ -1,18 +1,18 @@
-# Atta 1.3.1beta — Antigravity Workspace Installation Guide (Agent-Readable)
+# Atta 1.3.2beta — Antigravity Workspace Installation Guide (Agent-Readable)
 
-> This guide enables an LLM agent in **Google Antigravity** to mount **Atta 1.3.1beta** (`blank-slate-monster`) into any workspace in under 1 minute while keeping modeling artifacts isolated per workspace.
+> This guide enables an LLM agent in **Google Antigravity** to mount **Atta 1.3.2beta** (`sculpt-prism`) into any workspace in under 1 minute while keeping modeling artifacts isolated per workspace.
 
 ---
 
 ## 0. Highlights
 
-- **Version**: `1.3.1beta` (`codename: "blank-slate-monster"`)
+- **Version**: `1.3.2beta` (`codename: "sculpt-prism"`)
 - **Blank-Slate Kernel + Bundled Local Seeds**: `recipes.all_recipes() == []` in core; **52 verified `ATTA-SEED v1` seeds** (all 46 legacy v1.2.3beta recipes + 4 reusable `macro` genes + 2 SE(3) `assembly` seeds) ship in `<ATTA_ROOT>/seeds/` and are auto-mounted read-only out of the box via `atta_seed`.
-- **70 Pure Python Geometry Ops**: Including `rounded_box`, `shell`, `rib`, `boss`, `hole`, `slot`/`slot_cut`, `helix`, `gear_solid`, `twist`, `taper`, `bend`, `split_plane`, `offset`, `gyroid`, `sdf`, `text_engrave`, etc.
-- **Spec v3 Graph Language + Native 2D Constraint Sketch**: `params`, `vars`, `when`, `repeat`, `macros` (with `{"$seed": "..."}` local macro imports), bounded list-comprehension curves, and pure NumPy/SciPy `sketch_2d` (21 constraints + SVD DOF/conflict attribution + auto outer/hole loop extraction, native in `extrude`/`revolve`/`sweep` and `atta_spec(op="sketch")`).
-- **4-Channel Non-Visual Perception**: `atta_describe(..., perceive=True, channels="all", braille=True)` (SEM edge-depth + X-Ray CT thickness/layers + BVH radar tomography/sonar/FFT symmetry + tri-axis Reeb pheromone skeleton + assembly sonar).
-- **Monster Solver & 20-Mate SE(3) Assembly (`atta_assembly`)**: Algebraic pre-solver + RBF surrogate + SLSQP/COBYLA + NSGA-II Pareto + 20 industrial mates + sparse Lie SE(3) closed-loop solver + 360° `sweep_motion` + WC/RSS/MC `tolerance_stack` + `mass_properties` + `seat_contact` + `resolve_collisions`.
-- **14 MCP Geometry Tools**: `atta_doctor`, `atta_catalog`, `atta_spec`, `atta_model`, `atta_variant`, `atta_describe`, `atta_verify`, `atta_preview`, `atta_deliver`, `atta_run`, `atta_conjure`, `atta_design`, `atta_assembly`, `atta_seed`.
+- **77 Pure Python Geometry Ops**: All 70 v1.3.1beta ops plus 7 new surface/sculpt ops (`subd_cage`, `loft_spline`, `curve_network`, `stitch_patches`, `sculpt_field`, `canvas_sculpt`, `surface_displace`).
+- **True QuadMesh + DeRose Semi-Sharp SubD + Spline Surfaces**: True quad subdivision without diagonal ripples, Bicubic Hermite Coons, cubic Gordon, guide-rail spline loft, 2D-blueprint curve networks, curvature-adaptive NURBS, and G1 patch stitching.
+- **Scheme 4 Sparse SDF Sculpting + Scientific Micro-Perception (`atta_sculpt`)**: Local ROI 8x8x8 narrow-band sparse SDF with `freeze_ports` Wendland protection & Hermite QEF Dual Contouring, STM contact microscope, 3D laser curvature comb, 50ms headless MatCap/Zebra PNG optical scanner, 2.5D surface canvas, and unified `QuadAsset` export + Blender OpenVDB/QuadriFlow round-trip verification.
+- **4-Channel Non-Visual Perception & 20-Mate SE(3) Assembly (`atta_assembly`)**: Full SEM/X-Ray/BVH radar/Reeb perception + 360° `sweep_motion`, `tolerance_stack`, `mass_properties`, `seat_contact`, `resolve_collisions`.
+- **15 MCP Geometry Tools**: `atta_doctor`, `atta_catalog`, `atta_spec`, `atta_model`, `atta_variant`, `atta_describe`, `atta_verify`, `atta_preview`, `atta_deliver`, `atta_run`, `atta_conjure`, `atta_design`, `atta_assembly`, `atta_seed`, `atta_sculpt`.
 
 ---
 
@@ -44,13 +44,13 @@ python -m venv .venv
 ```json
 {
   "name": "atta",
-  "displayName": "Atta 1.3.1beta",
-  "version": "1.3.1-beta.0",
-  "description": "Atta 1.3.1beta blank-slate parametric CAD kernel: 70 pure geometry ops, declarative vars/when/repeat/macros, 4-channel non-visual perception, RBF/SLSQP/NSGA-II solver, 20-mate sparse Lie SE(3) assembly, ATTA-SEED v1 local seed hub, and 14 geometry tools.",
+  "displayName": "Atta 1.3.2beta",
+  "version": "1.3.2-beta.0",
+  "description": "Atta 1.3.2beta (sculpt-prism) blank-slate parametric CAD & sculpting kernel: 77 pure geometry ops, true Quad SubD + semi-sharp creases, Scheme 4 sparse SDF sculpting, STM/laser/zebra micro-perception, 2.5D surface canvas, 20-mate SE(3) assembly, ATTA-SEED v1 local seed hub, and 15 geometry tools.",
   "author": { "name": "Atta" },
   "suggestedPrompts": [
-    "Run atta_doctor to confirm Atta 1.3.1beta is ready",
-    "Search local seeds with atta_seed(op='search', query='enclosure') and compose a heatsink housing using $seed macros",
+    "Run atta_doctor to confirm Atta 1.3.2beta is ready",
+    "Build a subd_cage shell, sculpt grooves with freeze_ports via atta_sculpt(op='sculpt'), and inspect with micro_scan",
     "Build a closed-loop 4-bar linkage assembly and run 360-deg sweep_motion and tolerance_stack via atta_assembly"
   ]
 }
@@ -88,12 +88,13 @@ Replace `<ATTA_ROOT>` and `<NEW_WS>` with absolute paths (escape backslashes `\\
    ```bash
    PYTHONPATH=<ATTA_ROOT> ATTA_FAMILIES_STRICT=1 <PYTHON> -c "import atta; from atta import engine, recipes, features, assembly, seed_hub; d=engine.doctor(deep=True); print(atta.__version__, 'ok:', d['ok'], 'recipes:', len(recipes.all_recipes()), 'ops:', len(features.FEATURE_OPS), 'mates:', len(assembly.MATE_TYPES), 'seeds:', seed_hub.stats()['total'])"
    ```
-   Expected: `1.3.1beta ok: True recipes: 0 ops: 70 mates: 20 seeds: 52`.
+   Expected: `1.3.2beta ok: True recipes: 0 ops: 77 mates: 20 seeds: 52`.
 
 2. **MCP End-to-End Check**:
-   - Call `atta_doctor(deep=true)` → `version == "1.3.1beta"`, `ok == true`.
+   - Call `atta_doctor(deep=true)` → `version == "1.3.2beta"`, `ok == true`.
    - Call `atta_catalog` → `kernel_mode == "blank_slate"`, `recipes == []`.
    - Call `atta_seed(op="stats")` → confirms 52 bundled local seeds are ready.
+   - Call `atta_sculpt(op="micro_scan", channels="all")` → confirms STM microscope, laser curvature comb, and 50ms headless MatCap/Zebra optical scanner are ready.
 
 ---
 

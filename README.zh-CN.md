@@ -9,10 +9,10 @@ Python（numpy）把几何算出来、量一遍、检查一遍，然后才去渲
 包围盒、体积、壁厚、拓扑这些实际数字，不用对着截图猜形状；交付之前也能先确认它是不是
 一个闭合实体。
 
-**当前版本：atta-1.3.1beta（`blank-slate-monster`）**（Python 侧 `1.3.1b0`，插件包 `1.3.1-beta.0`）。
-14 个工具、0 个内核硬编码配方（纯白板内核）、**随仓附带 52 个本地 `ATTA-SEED v1` 认证种子**（完整保留全部 46 个旧版配方 + 4 个可复用 `macro` 局部特征基因 + 2 个 SE(3) `assembly` 装配）、70 个纯几何算子、20 种工业装配副、21 种 2D 约束草图约束、53 种材质。Blender 可选。
+**当前版本：atta-1.3.2beta（`sculpt-prism`）**（Python 侧 `1.3.2b0`，插件包 `1.3.2-beta.0`）。
+15 个工具、0 个内核硬编码配方（纯白板内核）、**随仓附带 52 个本地 `ATTA-SEED v1` 认证种子**（完整保留全部 46 个旧版配方 + 4 个可复用 `macro` 局部特征基因 + 2 个 SE(3) `assembly` 装配）、77 个纯几何算子、20 种工业装配副、21 种 2D 约束草图约束、53 种材质。Blender 可选。
 
-1.3.1beta 核心升级：纯白板内核 + 本地离线 [`ATTA-SEED v1`](docs/SEEDS.md) 种子库（`atta_seed` + 白板图 `$seed` 宏原位复用）、四通道非视觉 3D 感知（向量化 SEM/X-Ray CT、BVH 雷达/空腔声呐/FFT 对称谱、三轴 Reeb 信息素骨架、装配声呐）、声明式 Spec v3 控制流（`vars`/`when`/`repeat`/`macros` + 13 个工程算子）、零新依赖纯 NumPy/SciPy 2D 几何约束草图求解器（`sketch_2d`）、RBF/SLSQP/NSGA-II 白板多目标求解，以及 20 副稀疏 Lie SE(3) 高级装配分析（`atta_assembly`）。云端种子库与联网投稿功能暂缓开放，本版本保持纯本地离线稳健运行。完整说明见 [1.3.1beta 发布说明](docs/RELEASE-1.3.1beta.md)。
+1.3.2beta 核心升级：保持“纯三角面标尺 + 真四边造型资产”分离架构，新增 `QuadMesh` 与 DeRose-Kass-Truong (1998) 半锐化折痕 Catmull-Clark 真四边 SubD（`subd_cage`）、双三次 Hermite Coons / 三次样条 Gordon / 导向轨样条放样（`loft_spline`）/ 2D 三视图曲线网络（`curve_network`）、曲率自适应 NURBS 与多片 G1 缝合（`stitch_patches`）；构建 **方案 4 局部 ROI 8×8×8 稀疏窄带 SDF 雕刻引擎 + 向量化 Hermite QEF 保棱双轮廓提取 + 装配接口 `freeze_ports` 冻结保护**（`sculpt_field`）；引入 **科学微距感知体系**（离散指数映射 STM 贴面显微镜、3D 激光断面曲率梳、50ms 纯无头 MatCap 泥塑与 A 级斑马纹光学扫描仪）及 **2.5D 表面雕刻画布**（`canvas_sculpt`），并打通统一四边资产产出与 Blender OpenVDB/QuadriFlow 回流标尺验收（第 15 个 MCP 工具 **`atta_sculpt`**）。完整架构说明见 [HANDOFF_ATTA_1.3.2BETA.md](HANDOFF_ATTA_1.3.2BETA.md)。
 
 ## 基本思路
 
@@ -102,8 +102,11 @@ closed=yes; genus=1; comps=1; convex=0.19; sym=y; holes~1; dih95=3.7
 | `atta_design` | 检查设计规则和工艺约束（含 `stability`）。模型可能 verify 通过，但这里不通过。 |
 | `atta_assembly` | 高级 SE(3) 装配分析与修复（`mass_properties`、`sweep_motion`、`tolerance_stack`、`seat_contact`、`resolve_collisions`）。 |
 | `atta_seed` | 本地 `ATTA-SEED v1` 种子库（`search`/`inspect`/`sprout`/`eject`/`distill`/`gate`/`stats`/`delete`/`rebuild_index`），开箱自动挂载随仓 52 个本地种子。 |
+| `atta_sculpt` | 方案 4 局部 ROI 稀疏窄带 SDF 雕刻（含保特征切向光顺与跨材质语义 `tag` 权重扩散）、STM/激光曲率梳/50ms 光学微距感知、2.5D 画布雕刻与四边资产/Blender OpenVDB+QuadriFlow 回流验收。 |
 
 ## 不只是基本体
+
+- **Python SDK 速查表**：直连 `atta` 编写超复杂装配体或自定义雕刻/Blender 脚本？详见 [PYTHON_SDK.md](docs/PYTHON_SDK.md)（完整米制/毫米制边界、`mesh.is_watertight`、`sculpt` 全部笔刷参数、语义 `tag` 权重扩散与 `refine_quad` 顶点组传递）。
 
 - **精确 CAD 与草图**：`extrude`/`revolve` 支持声明式 2D `segments`（`line`/`arc`/`tangent_arc`/`circle`），
   primitives/`extrude`/`revolve` 支持面 `tags` 与 `common_edge_of`/`on_face`/`from_feature` 拓扑选边，

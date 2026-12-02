@@ -65,7 +65,8 @@ def _q(value) -> str:
 
 def _jsonable(value: Any):
     if isinstance(value, dict):
-        return {str(k): _jsonable(v) for k, v in value.items()}
+        return {str(k): _jsonable(v) for k, v in value.items()
+                if not (isinstance(k, str) and k.startswith("_"))}
     if isinstance(value, (list, tuple)):
         return [_jsonable(v) for v in value]
     if isinstance(value, np.generic):
@@ -116,8 +117,13 @@ def _require_models(model_id: str | None):
 
 
 def _load(model_id: str | None = None):
-    """Rebuild a record's geometry from its spec."""
+    """Rebuild a record's geometry from its spec (or cached sculpted/quad asset)."""
     rec = _require_models(model_id)
+    if rec.get("cached_mesh_key"):
+        cached = state.load_mesh(str(rec["cached_mesh_key"]))
+        if cached is not None:
+            finish = rec.get("finish") or _apply_finish({}, None, material=rec.get("material"))
+            return rec, cached, finish
     spec = rec.get("spec")
     if not isinstance(spec, dict):
         raise AttaError("bad_record", "model record has no spec to rebuild from",
@@ -3389,6 +3395,461 @@ def seed(
     return _jsonable(res)
 
 
+def _commit_sculpt_asset(
+    mesh: Mesh,
+    parent_rec: dict | None,
+    finish: dict,
+    *,
+    name: str,
+    op_label: str,
+    extra_meta: dict | None = None,
+) -> dict:
+    """Commit a sculpted / canvas-displaced / quad-refined mesh into workspace state."""
+    mesh_hash = mesh.hash()
+    cache_k = state.cache_key("sculpt_asset", op_label, mesh_hash)
+    state.save_mesh(cache_k, mesh)
+    metrics = _metrics(mesh)
+    geom_meta = _jsonable(dict(mesh.meta or {}))
+    if extra_meta:
+        geom_meta.update(_jsonable(extra_meta))
+    parent_spec = (parent_rec.get("spec") if isinstance(parent_rec, dict) else None) or {
+        "schema": specmod.SCHEMA,
+        "name": str(name),
+        "model": {"kind": "graph", "units": "mm", "features": []},
+        "quality": "draft",
+        "material": finish.get("material") or "clay",
+    }
+    record = {
+        "schema": state.SCHEMA,
+        "model_id": state.new_id(mesh_hash),
+        "name": str(name),
+        "kind": "sculpt_asset",
+        "recipe": None,
+        "parent_model_id": parent_rec.get("model_id") if isinstance(parent_rec, dict) else None,
+        "cached_mesh_key": cache_k,
+        "spec": _jsonable(parent_spec),
+        "spec_hash": specmod.spec_hash(parent_spec),
+        "mesh_hash": mesh_hash,
+        "params": {},
+        "geometry": geom_meta,
+        "preset": None,
+        "quality": (parent_rec.get("quality") if isinstance(parent_rec, dict) else "draft") or "draft",
+        "material": finish.get("material"),
+        "finish": _jsonable(finish),
+        "expected_genus": None,
+        "constraints": _jsonable(parent_spec.get("constraints") or {}),
+        "assumptions": [],
+        "metrics": _jsonable(metrics),
+        "objects": [str(name)],
+        "created": _now(),
+        "units": "mm",
+        "exact": False,
+        "artifacts": {},
+    }
+    record["facts"] = _facts(mesh, record, metrics)
+    record = _jsonable(record)
+    state.put(record)
+    return {
+        "model_id": record["model_id"],
+        "model": _summary(record),
+        "metrics": _jsonable(metrics),
+        "facts": record["facts"],
+    }
+
+
+def _scale_ports_mm(raw_ports) -> list[dict[str, Any]]:
+    from .families.surface_sculpt_ops import _scale_ports
+    return _scale_ports(raw_ports, 1e-3, "freeze_ports")
+
+
+def _scale_boxes_mm(raw_boxes) -> list[dict[str, Any]]:
+    from .families.surface_sculpt_ops import _scale_boxes
+    return _scale_boxes(raw_boxes, 1e-3, "freeze_boxes")
+
+
+def _resolve_sculpt_target(model_id: str | None, spec: dict | None):
+    if spec is not None:
+        comp = specmod.compile_spec(spec)
+        if not comp.get("ok"):
+            raise AttaError("bad_spec", "spec failed compilation", path="spec",
+                            fix="fix spec validation errors first",
+                            details=comp.get("errors"))
+        c = comp["compiled"]
+        if c["kind"] == "assembly":
+            built = assemblymod.build(spec, quality=c["quality"])
+            mesh = built["mesh"]
+        elif c["kind"] == "recipe":
+            r = recipes.get(c["recipe"])
+            mesh, _ = r.build_shape(c["params_m"], c["quality"])
+        else:
+            mesh = features.evaluate(
+                c["features"], params=c.get("params_m") or {},
+                units=c.get("units", "mm"), output=c.get("output"),
+                vars=c.get("vars"), macros=c.get("macros"),
+            )
+        finish = _apply_finish({}, spec.get("finish"), material=spec.get("material"))
+        rec = {"model_id": None, "name": spec.get("name") or "sculpt_spec",
+               "spec": spec, "quality": c["quality"], "finish": finish}
+        return rec, mesh, finish
+    return _load(model_id)
+
+
+def sculpt(
+    *,
+    op: str = "micro_scan",
+    model_id: str | None = None,
+    spec: dict | None = None,
+    reference_model_id: str | None = None,
+    # Scheme 4 sparse SDF sculpt args (mm)
+    ops: list[dict[str, Any]] | None = None,
+    voxel_size_mm: float | None = None,
+    roi_bbox_mm: list | None = None,
+    freeze_ports: list[dict[str, Any]] | None = None,
+    freeze_boxes: list[dict[str, Any]] | None = None,
+    qef_lambda: float = 0.05,
+    sharp_angle_deg: float = 35.0,
+    clamp_margin: float = 0.0,
+    post_smooth_iters: int = 2,
+    reproject_sdf: bool = False,
+    base_tag: str = "base",
+    band_voxels: int = 3,
+    max_bricks: int = 16000,
+    # STM / 2.5D canvas args (mm)
+    center_mm: list[float] | None = None,
+    radius_mm: float | None = None,
+    up_hint: list[float] | None = None,
+    canvas_spec: dict[str, Any] | None = None,
+    strokes: list[dict[str, Any]] | None = None,
+    heightmap: Any = None,
+    depth_mm: float = 2.0,
+    canvas_mode: str = "mesh",
+    vdm: bool = False,
+    max_edge_mm: float | None = None,
+    edge_falloff: float = 0.15,
+    # Micro-scan args
+    channels: Any = None,
+    grid_res: int = 48,
+    plane_origin_mm: list[float] | None = None,
+    plane_normal: list[float] | None = None,
+    roi_center_mm: list[float] | None = None,
+    roi_radius_mm: float | None = None,
+    views: Any = None,
+    modes: Any = None,
+    res: int = 384,
+    zebra_freq: float = 10.0,
+    # Quad asset args
+    backend: str = "auto",
+    refine: dict[str, Any] | None = None,
+    exports: dict[str, str] | None = None,
+    crease_angle_deg: float = 35.0,
+    uv_mode: str = "smart",
+    port_tol_mm: float = 0.5,
+    max_hausdorff_mm: float | None = None,
+    # Common flags
+    optical: bool = False,
+    commit: bool = False,
+    name: str | None = None,
+    outdir: str | None = None,
+) -> dict:
+    """Atta 1.3.2beta Sculpt, Scientific Micro-Perception, 2.5D Canvas & Quad Asset engine."""
+    from . import canvas2d as _c2d
+    from . import perception_micro as _pmicro
+    from . import quad_pipeline as _qpipe
+    from . import sculpt as _sc
+    from .families.surface_sculpt_ops import _scale_sculpt_op
+
+    t0 = time.perf_counter()
+    action = str(op or "micro_scan").strip().lower()
+    allowed = {"sculpt", "canvas_export", "canvas_apply", "micro_scan", "quad_asset"}
+    if action not in allowed:
+        raise AttaError("bad_arg", f"unknown sculpt op {action!r}", path="op",
+                        fix="use one of: " + ", ".join(sorted(allowed)))
+
+    rec, mesh, finish = _resolve_sculpt_target(model_id, spec)
+    ref_mesh = None
+    if reference_model_id:
+        _, ref_mesh, _ = _load(reference_model_id)
+
+    mid_tag = rec.get("model_id") or "inline"
+    work_out = Path(outdir) if outdir else state.out_dir(mid_tag, sub="sculpt")
+    work_out.mkdir(parents=True, exist_ok=True)
+    fports_m = _scale_ports_mm(freeze_ports)
+    fboxes_m = _scale_boxes_mm(freeze_boxes)
+
+    # ---- 1. Scheme 4 Sparse Narrow-Band SDF Sculpting ----
+    if action == "sculpt":
+        if not ops or not isinstance(ops, list):
+            raise AttaError("bad_arg", "op='sculpt' requires a non-empty ops list",
+                            path="ops", fix='pass ops=[{"op":"curve_carve",...}]')
+        scaled_ops = [_scale_sculpt_op(o, 1e-3, f"ops[{i}]") for i, o in enumerate(ops)]
+        vs_m = float(voxel_size_mm) * 1e-3 if voxel_size_mm is not None else None
+        roi_m = ([[float(v) * 1e-3 for v in c] for c in roi_bbox_mm]
+                 if roi_bbox_mm is not None else None)
+        res_sc = _sc.sculpt_mesh_roi(
+            mesh,
+            scaled_ops,
+            voxel_size=vs_m,
+            roi_bbox=roi_m,
+            freeze_ports=fports_m,
+            freeze_boxes=fboxes_m,
+            qef_lambda=float(qef_lambda),
+            sharp_angle_deg=float(sharp_angle_deg),
+            clamp_margin=float(clamp_margin),
+            post_smooth_iters=int(post_smooth_iters),
+            reproject_sdf=bool(reproject_sdf),
+            base_tag=str(base_tag or "base"),
+            band_voxels=int(band_voxels),
+            max_bricks=int(max_bricks),
+            port_tol_m=float(port_tol_mm) * 1e-3,
+        )
+        out_mesh = res_sc["mesh"]
+        payload: dict[str, Any] = {
+            "op": "sculpt",
+            "status": "ok" if res_sc["port_drift"]["passed"] else "degraded",
+            "source_model_id": rec.get("model_id"),
+            "sculpt": res_sc["info"],
+            "port_drift": res_sc["port_drift"],
+            "quad_stats": res_sc["quads"]["stats"],
+            "ms": _ms(t0),
+        }
+        if commit:
+            c_rec = _commit_sculpt_asset(
+                out_mesh, rec, finish,
+                name=name or f"{rec.get('name', 'part')}_sculpt",
+                op_label="sculpt",
+                extra_meta={"sculpt": res_sc["info"]},
+            )
+            payload.update(c_rec)
+        if optical:
+            opt = _pmicro.optical_scan(
+                out_mesh,
+                views=tuple(views) if views else ("iso", "front"),
+                modes=tuple(modes) if modes else ("matcap", "zebra"),
+                res=int(res),
+                outdir=str(work_out),
+                reference_mesh=mesh,
+                zebra_freq=float(zebra_freq),
+            )
+            payload["optical"] = opt
+            payload["images"] = opt.get("images", [])
+        return _jsonable(payload)
+
+    # ---- 2. STM 2.5D Surface Canvas Export ----
+    if action == "canvas_export":
+        c_m = [float(v) * 1e-3 for v in center_mm] if center_mm is not None else None
+        r_m = float(radius_mm) * 1e-3 if radius_mm is not None else max(float(mesh.bbox()["diag"]) * 0.2, 0.005)
+        guide_png = work_out / "stm_canvas_guide.png"
+        exp = _c2d.export_stm_canvas(
+            mesh,
+            center=c_m,
+            radius=r_m,
+            res=max(64, min(512, int(res if res <= 512 else 256))),
+            out_png=str(guide_png),
+            freeze_ports=fports_m,
+            up_hint=up_hint,
+        )
+        exp["op"] = "canvas_export"
+        exp["source_model_id"] = rec.get("model_id")
+        exp["ms"] = _ms(t0)
+        return _jsonable(exp)
+
+    # ---- 3. 2.5D Surface Canvas Apply (heightmap / strokes / VDM -> 3D) ----
+    if action == "canvas_apply":
+        cspec = canvas_spec
+        if cspec is None:
+            c_m = [float(v) * 1e-3 for v in center_mm] if center_mm is not None else None
+            r_m = float(radius_mm) * 1e-3 if radius_mm is not None else max(float(mesh.bbox()["diag"]) * 0.2, 0.005)
+            cspec = _c2d.export_stm_canvas(
+                mesh, center=c_m, radius=r_m, res=256, freeze_ports=fports_m, up_hint=up_hint
+            )["canvas_spec"]
+        source = strokes if strokes is not None else heightmap
+        if source is None:
+            raise AttaError("bad_arg", "canvas_apply requires 'strokes' or 'heightmap'",
+                            path="strokes", fix='pass strokes=[{"op":"line",...}] or heightmap=<png_path>')
+        out_mesh, rep = _c2d.apply_canvas_to_mesh(
+            mesh,
+            cspec,
+            source,
+            depth_mm=float(depth_mm),
+            mode=str(canvas_mode or "mesh"),
+            vdm=bool(vdm),
+            max_edge_mm=max_edge_mm,
+            freeze_ports=fports_m,
+            edge_falloff=float(edge_falloff),
+        )
+        drift = _sc.port_drift_check(mesh, out_mesh, fports_m, tol_m=float(port_tol_mm) * 1e-3)
+        payload = {
+            "op": "canvas_apply",
+            "status": "ok" if drift["passed"] else "degraded",
+            "source_model_id": rec.get("model_id"),
+            "canvas_report": rep,
+            "port_drift": drift,
+            "ms": _ms(t0),
+        }
+        if commit:
+            c_rec = _commit_sculpt_asset(
+                out_mesh, rec, finish,
+                name=name or f"{rec.get('name', 'part')}_canvas",
+                op_label="canvas_apply",
+                extra_meta={"canvas_sculpt": rep},
+            )
+            payload.update(c_rec)
+        if optical:
+            opt = _pmicro.optical_scan(
+                out_mesh,
+                views=tuple(views) if views else ("iso", "front"),
+                modes=tuple(modes) if modes else ("matcap", "zebra"),
+                res=int(res),
+                outdir=str(work_out),
+                reference_mesh=mesh,
+                zebra_freq=float(zebra_freq),
+            )
+            payload["optical"] = opt
+            payload["images"] = opt.get("images", [])
+        return _jsonable(payload)
+
+    # ---- 4. Scientific Micro-Perception (STM + Laser Curvature Comb + 50ms Optical) ----
+    if action == "micro_scan":
+        if channels is None:
+            ch_list = ["stm", "laser", "optical"]
+        elif isinstance(channels, str):
+            ch_list = (["stm", "laser", "optical"] if channels.strip().lower() == "all"
+                       else [c.strip().lower() for c in channels.split(",") if c.strip()])
+        else:
+            ch_list = [str(c).strip().lower() for c in channels]
+
+        images: list[dict[str, Any]] = []
+        result: dict[str, Any] = {
+            "op": "micro_scan",
+            "status": "ok",
+            "model_id": rec.get("model_id"),
+            "channels": ch_list,
+        }
+        bb = mesh.bbox()
+        diag = float(bb["diag"])
+
+        if "stm" in ch_list:
+            c_m = [float(v) * 1e-3 for v in center_mm] if center_mm is not None else None
+            r_m = float(radius_mm) * 1e-3 if radius_mm is not None else max(diag * 0.2, 0.005)
+            stm_png = work_out / "stm_height.png"
+            stm_res = _pmicro.stm_scan(
+                mesh,
+                center=c_m,
+                radius=r_m,
+                up_hint=up_hint,
+                grid_res=int(grid_res),
+                reference_mesh=ref_mesh,
+                out_png=str(stm_png),
+            )
+            result["stm"] = stm_res
+            if isinstance(stm_res.get("image"), dict):
+                images.append(stm_res["image"])
+
+        if "laser" in ch_list:
+            p_org = ([float(v) * 1e-3 for v in plane_origin_mm]
+                     if plane_origin_mm is not None else None)
+            p_nrm = tuple(float(v) for v in plane_normal) if plane_normal is not None else (0.0, 1.0, 0.0)
+            rc_m = ([float(v) * 1e-3 for v in roi_center_mm]
+                    if roi_center_mm is not None else None)
+            rr_m = float(roi_radius_mm) * 1e-3 if roi_radius_mm is not None else None
+            laser_png = work_out / "laser_comb.png"
+            laser_res = _pmicro.laser_profile(
+                mesh,
+                origin=p_org,
+                normal=p_nrm,
+                roi_center=rc_m,
+                roi_radius=rr_m,
+                out_png=str(laser_png),
+            )
+            result["laser"] = laser_res
+            if isinstance(laser_res.get("image"), dict):
+                images.append(laser_res["image"])
+
+        if "optical" in ch_list:
+            v_list = (
+                [v.strip() for v in views.split(",") if v.strip()]
+                if isinstance(views, str)
+                else list(views) if views else ["iso", "front"]
+            )
+            m_list = (
+                [m.strip() for m in modes.split(",") if m.strip()]
+                if isinstance(modes, str)
+                else list(modes) if modes else ["matcap", "zebra"]
+            )
+            rc_m = ([float(v) * 1e-3 for v in roi_center_mm]
+                    if roi_center_mm is not None else None)
+            rr_m = float(roi_radius_mm) * 1e-3 if roi_radius_mm is not None else None
+            opt_res = _pmicro.optical_scan(
+                mesh,
+                views=tuple(v_list),
+                modes=tuple(m_list),
+                res=int(res),
+                outdir=str(work_out),
+                roi_center=rc_m,
+                roi_radius=rr_m,
+                reference_mesh=ref_mesh,
+                zebra_freq=float(zebra_freq),
+            )
+            result["optical"] = opt_res
+            images.extend(opt_res.get("images") or [])
+
+        result["images"] = images
+        result["ms"] = _ms(t0)
+        return _jsonable(result)
+
+    # ---- 5. Unified Quad Asset Production & Round-Trip Ruler Verification ----
+    ref_cfg = dict(refine or {})
+    if "voxel_size_mm" in ref_cfg and "voxel_size_m" not in ref_cfg:
+        ref_cfg["voxel_size_m"] = float(ref_cfg.pop("voxel_size_mm")) * 1e-3
+    qa = _qpipe.build_quad_asset(
+        mesh,
+        backend=str(backend or "auto"),
+        refine=ref_cfg,
+        freeze_ports=fports_m,
+        exports=exports,
+        outdir=work_out,
+        name=name or str(rec.get("name") or mid_tag),
+        crease_angle_deg=float(crease_angle_deg),
+        uv_mode=str(uv_mode or "smart"),
+        port_tol_m=float(port_tol_mm) * 1e-3,
+        max_hausdorff_m=(float(max_hausdorff_mm) * 1e-3 if max_hausdorff_mm is not None else None),
+        base_mesh=ref_mesh,
+    )
+    payload = {
+        "op": "quad_asset",
+        "status": qa["roundtrip"]["verdict"],
+        "verdict": qa["roundtrip"]["verdict"],
+        "source_model_id": rec.get("model_id"),
+        "backend": qa["backend"],
+        "quad_stats": qa["quad_stats"],
+        "blender_stats": qa["blender_stats"],
+        "exports": qa["exports"],
+        "roundtrip": qa["roundtrip"],
+        "ms": _ms(t0),
+    }
+    if commit:
+        c_rec = _commit_sculpt_asset(
+            qa["mesh"], rec, finish,
+            name=name or f"{rec.get('name', 'part')}_quad",
+            op_label="quad_asset",
+            extra_meta={"quad_topology": qa["quad_stats"], "roundtrip": qa["roundtrip"]},
+        )
+        payload.update(c_rec)
+    if optical:
+        opt = _pmicro.optical_scan(
+            qa["mesh"],
+            views=tuple(views) if views else ("iso", "front"),
+            modes=tuple(modes) if modes else ("matcap", "zebra"),
+            res=int(res),
+            outdir=str(work_out),
+            reference_mesh=ref_mesh or mesh,
+            zebra_freq=float(zebra_freq),
+        )
+        payload["optical"] = opt
+        payload["images"] = opt.get("images", [])
+    return _jsonable(payload)
+
+
 def archetypes() -> dict:
     """The conjure archetype table, for ``atta_catalog``."""
     from . import conjure as conjuremod
@@ -3401,5 +3862,5 @@ def archetypes() -> dict:
 __all__ = [
     "QUALITY", "doctor", "catalog", "spec", "model", "variant", "describe",
     "verify", "preview", "deliver", "run", "conjure", "design", "assembly",
-    "seed", "archetypes",
+    "seed", "sculpt", "archetypes",
 ]

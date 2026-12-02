@@ -3705,6 +3705,50 @@ def _export_obj(target: Path) -> None:
         raise RuntimeError("OBJ export failed: %s" % (exc,)) from exc
 
 
+def _export_quad_obj(target: Path, *, export_materials: bool = False) -> None:
+    """Quad-preserving OBJ export with UVs and normals across Blender 3.x-5.x."""
+    kwarg_ladder = (
+        {"filepath": str(target), "export_selected_objects": True,
+         "apply_modifiers": True, "export_triangulated_mesh": False,
+         "export_uv": True, "export_normals": True,
+         "export_materials": bool(export_materials)},
+        {"filepath": str(target), "export_selected_objects": True,
+         "apply_modifiers": True, "export_triangulated_mesh": False,
+         "export_uv": True, "export_normals": True},
+        {"filepath": str(target), "export_selected_objects": True,
+         "apply_modifiers": True, "export_normals": True},
+        {"filepath": str(target), "export_selected_objects": True},
+    )
+    op = getattr(bpy.ops.wm, "obj_export", None)
+    if op is not None:
+        for kw in kwarg_ladder:
+            try:
+                op(**kw)
+                return
+            except TypeError:
+                continue
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError("Quad OBJ export failed: %s"
+                                   % (_err_text(exc),)) from exc
+    # Legacy <= 3.1 fallback
+    try:
+        bpy.ops.export_scene.obj(
+            filepath=str(target), use_selection=True,
+            use_mesh_modifiers=True, use_materials=bool(export_materials),
+            use_uvs=True, use_normals=True)
+        return
+    except TypeError:
+        try:
+            bpy.ops.export_scene.obj(filepath=str(target), use_selection=True)
+            return
+        except Exception as exc2:  # noqa: BLE001
+            raise RuntimeError("Quad OBJ export failed: %s"
+                               % (_err_text(exc2),)) from exc2
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError("Quad OBJ export failed: %s"
+                           % (_err_text(exc),)) from exc
+
+
 #: MTL statements this module guarantees for a textured material.  Blender's
 #: OBJ exporter writes ``map_Kd`` for a base-colour image and nothing for
 #: metallic/roughness, so those lines are appended here rather than hoped for.
@@ -4007,6 +4051,625 @@ def _texture_receipt(texture: dict | None) -> dict | None:
     }
 
 
+# ------------------------------------------------------------ quad refinement
+
+def _evaluate_freeze_ports(verts: np.ndarray,
+                           freeze_ports: list | None) -> np.ndarray:
+    """Compute per-vertex C2 Wendland keepout weights in [0, 1] (metres)."""
+    n = len(verts)
+    if n == 0 or not freeze_ports:
+        return np.zeros(n, dtype=np.float64)
+    weights = np.zeros(n, dtype=np.float64)
+    for port in freeze_ports:
+        if not isinstance(port, dict):
+            continue
+        origin = np.asarray(port.get("origin") or (0.0, 0.0, 0.0),
+                            dtype=np.float64).reshape(3)
+        axis = np.asarray(port.get("axis") or (0.0, 0.0, 1.0),
+                          dtype=np.float64).reshape(3)
+        ax_norm = float(np.linalg.norm(axis))
+        axis = axis / ax_norm if ax_norm > 1e-12 else np.array(
+            [0.0, 0.0, 1.0], dtype=np.float64)
+        radius = max(0.0, float(port.get("radius") or 0.0))
+        height = max(0.0, float(port.get("height") or 0.0))
+        falloff_raw = port.get("falloff")
+        falloff = (max(0.0, float(falloff_raw))
+                   if falloff_raw is not None
+                   else max(0.001, 0.25 * radius))
+        delta = verts - origin[None, :]
+        t = delta @ axis
+        perp = delta - t[:, None] * axis[None, :]
+        rho = np.linalg.norm(perp, axis=1)
+        axial_out = np.maximum(0.0, np.abs(t) - 0.5 * height)
+        radial_out = np.maximum(0.0, rho - radius)
+        sd = np.hypot(axial_out, radial_out)
+        if falloff > 1e-12:
+            u = np.clip(sd / falloff, 0.0, 1.0)
+            w = np.where(sd <= 0.0, 1.0, ((1.0 - u) ** 4) * (4.0 * u + 1.0))
+        else:
+            w = np.where(sd <= 1e-9, 1.0, 0.0)
+        weights = np.maximum(weights, w)
+    return np.clip(weights, 0.0, 1.0)
+
+
+def _snap_freeze_ports(obj, orig_bvh, freeze_ports: list | None, *,
+                       write_vgroup: bool = True) -> np.ndarray:
+    """Author ``atta_freeze_ports`` vertex group and snap weighted vertices."""
+    mesh = obj.data
+    n_v = len(mesh.vertices)
+    if n_v == 0:
+        return np.zeros(0, dtype=np.float64)
+    co = np.empty(n_v * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("co", co)
+    verts = co.reshape(-1, 3).astype(np.float64)
+    weights = _evaluate_freeze_ports(verts, freeze_ports)
+
+    if write_vgroup and freeze_ports:
+        vg = obj.vertex_groups.get("atta_freeze_ports")
+        if vg is not None:
+            obj.vertex_groups.remove(vg)
+        vg = obj.vertex_groups.new(name="atta_freeze_ports")
+        for vid in np.flatnonzero(weights > 0.0):
+            vg.add([int(vid)], float(weights[vid]), "REPLACE")
+
+    if orig_bvh is not None and np.any(weights > 0.0):
+        for vid in np.flatnonzero(weights > 0.0):
+            w = float(weights[vid])
+            p = verts[vid]
+            loc, _norm, _idx, _dist = orig_bvh.find_nearest(
+                Vector((float(p[0]), float(p[1]), float(p[2]))))
+            if loc is not None:
+                verts[vid] = (1.0 - w) * p + w * np.array(
+                    [loc.x, loc.y, loc.z], dtype=np.float64)
+        mesh.vertices.foreach_set("co", verts.reshape(-1).astype(np.float32))
+        mesh.update()
+    return weights
+
+
+def _extract_and_mark_creases(obj, crease_angle_deg: float, *,
+                              mark_seam: bool = False) -> list:
+    """Detect dihedral creases > ``crease_angle_deg`` and mark Blender attrs."""
+    import bmesh
+
+    mesh = obj.data
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    bm.edges.ensure_lookup_table()
+    thresh_rad = math.radians(max(0.0, float(crease_angle_deg)))
+    crease_pairs = set()
+    crease_edge_flags = [False] * len(bm.edges)
+
+    for idx, edge in enumerate(bm.edges):
+        if len(edge.link_faces) == 2:
+            angle = edge.calc_face_angle(0.0)
+            if angle > thresh_rad:
+                edge.smooth = False
+                if mark_seam:
+                    edge.seam = True
+                u = int(edge.verts[0].index)
+                v = int(edge.verts[1].index)
+                crease_pairs.add((min(u, v), max(u, v)))
+                crease_edge_flags[idx] = True
+            else:
+                edge.smooth = True
+
+    # Legacy Blender 3.x bmesh crease layer fallback when edge_creases_ensure absent.
+    if not hasattr(mesh, "edge_creases_ensure"):
+        layer = bm.edges.layers.crease.verify()
+        for idx, edge in enumerate(bm.edges):
+            edge[layer] = 1.0 if crease_edge_flags[idx] else 0.0
+
+    bm.to_mesh(mesh)
+    bm.free()
+
+    # Blender 4.0+/5.x float attribute ``crease_edge`` via edge_creases_ensure.
+    if hasattr(mesh, "edge_creases_ensure") and len(mesh.edges) > 0:
+        try:
+            ec = mesh.edge_creases_ensure()
+            vals = np.zeros(len(mesh.edges), dtype=np.float32)
+            for idx, is_crease in enumerate(crease_edge_flags):
+                if is_crease:
+                    vals[idx] = 1.0
+            ec.data.foreach_set("value", vals)
+        except Exception:  # noqa: BLE001
+            pass
+    mesh.update()
+
+    return [[int(u), int(v), 1.0] for (u, v) in sorted(crease_pairs)]
+
+
+def _quad_unwrap_uv(obj, uv_mode: str, degraded: list) -> bool:
+    """Author a clean UV layer according to ``uv_mode``."""
+    mesh = obj.data
+    mode = str(uv_mode or "smart").strip().lower()
+    if mode in ("none", "off", "skip"):
+        layer = mesh.uv_layers.active
+        return bool(layer is not None and len(mesh.loops) > 0
+                    and len(layer.data) == len(mesh.loops))
+
+    layer = mesh.uv_layers.get(ATTA_UV_LAYER)
+    if layer is None:
+        layer = mesh.uv_layers.new(name=ATTA_UV_LAYER)
+    mesh.uv_layers.active = layer
+    try:
+        layer.active_render = True
+    except Exception:  # noqa: BLE001
+        pass
+
+    if mode in ("box", "triplanar", "planar"):
+        proj = _uv_box_world(mesh, DEFAULT_UV_SCALE_MM, 0.0, (0.0, 0.0))
+        if len(proj["uvs"]) == len(mesh.loops) and len(mesh.loops) > 0:
+            layer.data.foreach_set(
+                "uv", proj["uvs"].reshape(-1).astype(np.float32))
+            mesh.update()
+            return True
+        return False
+
+    if mode in ("angle", "unwrap"):
+        has_seams = any(getattr(e, "use_seam", False) for e in mesh.edges)
+        if not has_seams:
+            _extract_and_mark_creases(obj, 35.0, mark_seam=True)
+            has_seams = any(getattr(e, "use_seam", False) for e in mesh.edges)
+        if not has_seams:
+            _extract_and_mark_creases(obj, 15.0, mark_seam=True)
+        res = _bpy_uv_project(obj, "unwrap", method="ANGLE_BASED", margin=0.02)
+        if not res.get("ok"):
+            degraded.append("uv angle unwrap failed (%s); fell back to smart"
+                            % (res.get("error") or "unknown",))
+            res = _bpy_uv_project(
+                obj, "smart_project", angle_limit=math.radians(66.0),
+                island_margin=0.02, correct_aspect=True)
+    else:
+        res = _bpy_uv_project(
+            obj, "smart_project", angle_limit=math.radians(66.0),
+            island_margin=0.02, correct_aspect=True)
+        if not res.get("ok"):
+            degraded.append("uv smart_project failed (%s); fell back to box"
+                            % (res.get("error") or "unknown",))
+            proj = _uv_box_world(mesh, DEFAULT_UV_SCALE_MM, 0.0, (0.0, 0.0))
+            if len(proj["uvs"]) == len(mesh.loops) and len(mesh.loops) > 0:
+                layer.data.foreach_set(
+                    "uv", proj["uvs"].reshape(-1).astype(np.float32))
+                mesh.update()
+                return True
+            return False
+
+    layer = mesh.uv_layers.active
+    return bool(layer is not None and len(mesh.loops) > 0
+                and len(layer.data) == len(mesh.loops))
+
+
+def _transfer_vertex_weights_bvh(obj, orig_verts: np.ndarray,
+                                 orig_tris: np.ndarray,
+                                 src_weights: dict) -> dict:
+    """Transfer named vertex weight maps onto remeshed ``obj`` via triangle BVH
+    barycentric interpolation, writing real Blender Vertex Groups for export."""
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+
+    if not src_weights or len(orig_verts) == 0 or len(orig_tris) == 0:
+        return {}
+
+    v_arr = np.asarray(orig_verts, dtype=np.float64)
+    t_arr = np.asarray(orig_tris, dtype=np.int64)
+    tri_bvh = BVHTree.FromPolygons(
+        [tuple(float(x) for x in v) for v in v_arr],
+        [tuple(int(i) for i in f) for f in t_arr],
+        all_triangles=True,
+    )
+
+    n_dst = len(obj.data.vertices)
+    if n_dst == 0:
+        return {k: np.zeros(0, dtype=np.float64) for k in src_weights}
+
+    # Query nearest source triangle & exact barycentric coordinates once for all dst verts
+    tri_ids = np.zeros(n_dst, dtype=np.int64)
+    bary = np.zeros((n_dst, 3), dtype=np.float64)
+    for vi, vert in enumerate(obj.data.vertices):
+        loc, _nrm, idx, _dist = tri_bvh.find_nearest(vert.co)
+        if loc is None or idx is None or idx < 0 or idx >= len(t_arr):
+            bary[vi, 0] = 1.0
+            continue
+        tri_ids[vi] = int(idx)
+        i0, i1, i2 = int(t_arr[idx, 0]), int(t_arr[idx, 1]), int(t_arr[idx, 2])
+        a = v_arr[i0]
+        b = v_arr[i1]
+        c = v_arr[i2]
+        p = np.array([float(loc.x), float(loc.y), float(loc.z)], dtype=np.float64)
+        v0 = b - a
+        v1 = c - a
+        v2 = p - a
+        d00 = float(v0 @ v0)
+        d01 = float(v0 @ v1)
+        d11 = float(v1 @ v1)
+        d20 = float(v2 @ v0)
+        d21 = float(v2 @ v1)
+        denom = d00 * d11 - d01 * d01
+        if abs(denom) > 1e-24:
+            bv = (d11 * d20 - d01 * d21) / denom
+            bw = (d00 * d21 - d01 * d20) / denom
+            bu = 1.0 - bv - bw
+            # Clamp cleanly to triangle simplex
+            bu = max(0.0, min(1.0, bu))
+            bv = max(0.0, min(1.0, bv))
+            bw = max(0.0, min(1.0, bw))
+            s = bu + bv + bw
+            if s > 1e-12:
+                bary[vi] = (bu / s, bv / s, bw / s)
+            else:
+                bary[vi] = (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+        else:
+            bary[vi] = (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+
+    t0 = t_arr[tri_ids, 0]
+    t1 = t_arr[tri_ids, 1]
+    t2 = t_arr[tri_ids, 2]
+    b0, b1, b2 = bary[:, 0], bary[:, 1], bary[:, 2]
+
+    out = {}
+    for wname, raw_w in src_weights.items():
+        w = np.asarray(raw_w, dtype=np.float64).reshape(-1)
+        if len(w) != len(v_arr):
+            continue
+        dst_w = np.clip(b0 * w[t0] + b1 * w[t1] + b2 * w[t2], 0.0, 1.0)
+        out[str(wname)] = dst_w
+        # Write as a real Blender Vertex Group so .blend exports carry semantic masks
+        vg = obj.vertex_groups.get(str(wname))
+        if vg is None:
+            vg = obj.vertex_groups.new(name=str(wname))
+        for vi in range(n_dst):
+            val = float(dst_w[vi])
+            if val > 1e-6:
+                vg.add([vi], val, "REPLACE")
+    return out
+
+
+def _refine_quad(job: Path, req: dict) -> dict:
+    """OpenVDB voxel remesh + smooth + subsurf + QuadriFlow + UV + port freeze."""
+    from mathutils.bvhtree import BVHTree
+
+    orig_verts, orig_faces, _finish, material_spec = _load(job)
+    src_vweights = {}
+    vw_path = job / "vertex_weights.npz"
+    if vw_path.is_file():
+        with np.load(vw_path) as vwd:
+            for k in vwd.files:
+                src_vweights[str(k)] = np.asarray(vwd[k], dtype=np.float64)
+    quad_path = job / "quad_faces.json"
+    input_polys = None
+    if quad_path.is_file():
+        qd = _read_json(quad_path, None)
+        if isinstance(qd, list) and len(qd) > 0:
+            input_polys = qd
+        elif isinstance(qd, dict):
+            cand = qd.get("quad_faces") or qd.get("faces")
+            if isinstance(cand, list) and len(cand) > 0:
+                input_polys = cand
+    init_polys = input_polys if input_polys is not None else orig_faces
+
+    _reset()
+    scene = bpy.context.scene
+    mesh = bpy.data.meshes.new("ATTA_REFINE_MESH")
+    mesh.from_pydata(
+        [tuple(float(x) for x in v) for v in orig_verts],
+        [],
+        [tuple(int(i) for i in f) for f in init_polys],
+    )
+    mesh.validate(verbose=False)
+    mesh.update()
+
+    obj = bpy.data.objects.new("ATTA_REFINE_MODEL", mesh)
+    scene.collection.objects.link(obj)
+    view_layer = bpy.context.view_layer
+    for other in list(bpy.context.selected_objects):
+        try:
+            other.select_set(False)
+        except Exception:  # noqa: BLE001
+            pass
+    view_layer.objects.active = obj
+    obj.select_set(True)
+
+    refine = dict(req.get("refine") or {})
+    freeze_ports = req.get("freeze_ports")
+    if freeze_ports is None:
+        freeze_ports = refine.get("freeze_ports")
+    freeze_ports = list(freeze_ports or [])
+
+    orig_bvh = None
+    if freeze_ports and len(orig_verts) > 0 and len(init_polys) > 0:
+        orig_bvh = BVHTree.FromPolygons(
+            [tuple(float(x) for x in v) for v in orig_verts],
+            [tuple(int(i) for i in f) for f in init_polys],
+            all_triangles=False,
+        )
+
+    degraded = []
+    voxel_remeshed = False
+    voxel_size_m = refine.get("voxel_size_m")
+    if voxel_size_m is not None and float(voxel_size_m) > 0.0:
+        mod = obj.modifiers.new("atta_voxel_remesh", "REMESH")
+        mod.mode = "VOXEL"
+        mod.voxel_size = float(voxel_size_m)
+        if hasattr(mod, "use_smooth_shade"):
+            mod.use_smooth_shade = True
+        _apply_modifier(obj, mod.name)
+        voxel_remeshed = True
+
+    smooth_iters = int(refine.get("smooth_iters") or 0)
+    if smooth_iters > 0:
+        mod = obj.modifiers.new("atta_corrective_smooth", "CORRECTIVE_SMOOTH")
+        mod.iterations = smooth_iters
+        mod.factor = float(refine.get("smooth_factor", 0.45))
+        if hasattr(mod, "use_only_smooth"):
+            mod.use_only_smooth = True
+        _apply_modifier(obj, mod.name)
+
+    # Pre-snap before QuadriFlow so frozen port faces keep sharp reference shape.
+    if freeze_ports and (voxel_remeshed or smooth_iters > 0):
+        _snap_freeze_ports(obj, orig_bvh, freeze_ports, write_vgroup=False)
+
+    subsurf_levels = int(refine.get("subsurf_levels") or 0)
+    if subsurf_levels > 0:
+        mod = obj.modifiers.new("atta_subsurf", "SUBSURF")
+        mod.subdivision_type = "CATMULL_CLARK"
+        mod.levels = subsurf_levels
+        mod.render_levels = subsurf_levels
+        _apply_modifier(obj, mod.name)
+
+    crease_angle_deg = float(refine.get("crease_angle_deg", 35.0))
+    use_quadriflow = bool(refine.get("quadriflow", True))
+    target_faces = max(4, int(refine.get("target_faces", 2000)))
+    preserve_sharp = bool(refine.get("preserve_sharp", True))
+    preserve_boundary = bool(refine.get("preserve_boundary", True))
+    use_mesh_symmetry = bool(refine.get("use_mesh_symmetry", False))
+
+    quadriflow_used = False
+    quadriflow_fallback = False
+    if use_quadriflow:
+        if preserve_sharp and crease_angle_deg > 0.0:
+            _extract_and_mark_creases(obj, crease_angle_deg, mark_seam=False)
+        try:
+            if bpy.context.mode != "OBJECT":
+                bpy.ops.object.mode_set(mode="OBJECT")
+        except Exception:  # noqa: BLE001
+            pass
+        view_layer.objects.active = obj
+        obj.select_set(True)
+
+        qf_kwargs_list = (
+            {
+                "use_mesh_symmetry": use_mesh_symmetry,
+                "use_preserve_sharp": preserve_sharp,
+                "use_preserve_boundary": preserve_boundary,
+                "smooth_normals": True,
+                "mode": "FACES",
+                "target_faces": target_faces,
+            },
+            {
+                "use_mesh_symmetry": use_mesh_symmetry,
+                "use_preserve_sharp": preserve_sharp,
+                "use_preserve_boundary": preserve_boundary,
+                "mode": "FACES",
+                "target_faces": target_faces,
+            },
+            {
+                "mode": "FACES",
+                "target_faces": target_faces,
+            },
+        )
+        qf_err = None
+        override = getattr(bpy.context, "temp_override", None)
+        for qkw in qf_kwargs_list:
+            try:
+                if override is not None:
+                    with override(object=obj, active_object=obj,
+                                  selected_objects=[obj],
+                                  selected_editable_objects=[obj]):
+                        op_res = bpy.ops.object.quadriflow_remesh(**qkw)
+                else:
+                    op_res = bpy.ops.object.quadriflow_remesh(**qkw)
+                if op_res is None or "FINISHED" in op_res:
+                    quadriflow_used = True
+                    qf_err = None
+                    break
+                qf_err = RuntimeError("quadriflow_remesh returned %r" % (op_res,))
+                break
+            except TypeError as exc:
+                qf_err = exc
+                continue
+            except Exception as exc:  # noqa: BLE001
+                qf_err = exc
+                break
+
+        if not quadriflow_used:
+            degraded.append("quadriflow_remesh failed (%s); fell back to "
+                            "tris_convert_to_quads" % (_err_text(qf_err),))
+            try:
+                bpy.ops.object.mode_set(mode="EDIT")
+                bpy.ops.mesh.select_all(action="SELECT")
+                bpy.ops.mesh.tris_convert_to_quads()
+                quadriflow_fallback = True
+            except Exception as fb_exc:  # noqa: BLE001
+                degraded.append("tris_convert_to_quads fallback failed: %s"
+                                % (_err_text(fb_exc),))
+            finally:
+                try:
+                    bpy.ops.object.mode_set(mode="OBJECT")
+                except Exception:  # noqa: BLE001
+                    pass
+
+    if len(obj.data.polygons) == 0 or len(obj.data.vertices) == 0:
+        raise RuntimeError("refine_quad produced an empty mesh")
+
+    if freeze_ports:
+        freeze_weights = _snap_freeze_ports(
+            obj, orig_bvh, freeze_ports, write_vgroup=True)
+    else:
+        freeze_weights = np.zeros(len(obj.data.vertices), dtype=np.float64)
+
+    transferred_vweights = {}
+    if src_vweights:
+        transferred_vweights = _transfer_vertex_weights_bvh(
+            obj, orig_verts, orig_faces, src_vweights)
+
+    uv_mode = str(refine.get("uv_mode", "smart") or "smart").strip().lower()
+    if crease_angle_deg > 0.0:
+        creases = _extract_and_mark_creases(
+            obj, crease_angle_deg, mark_seam=(uv_mode in ("angle", "unwrap")))
+        _shade_smooth(obj, crease_angle_deg)
+    else:
+        creases = []
+        _shade_flat(obj)
+
+    has_uv = _quad_unwrap_uv(obj, uv_mode, degraded)
+
+    # Attach material so GLB/OBJ exports carry clean Principled BSDF metadata.
+    if not obj.data.materials:
+        try:
+            mat, _missing, _tex_facts = _make_material(
+                material_spec or dict(FALLBACK_MATERIAL))
+            obj.data.materials.append(mat)
+        except Exception:  # noqa: BLE001
+            pass
+
+    view_layer.update()
+
+    # Extract final mesh arrays via foreach_get.
+    final_mesh = obj.data
+    n_v = len(final_mesh.vertices)
+    n_p = len(final_mesh.polygons)
+    n_l = len(final_mesh.loops)
+
+    co = np.empty(n_v * 3, dtype=np.float32)
+    final_mesh.vertices.foreach_get("co", co)
+    out_verts = co.reshape(-1, 3).astype(np.float64)
+
+    loop_start = np.empty(n_p, dtype=np.int32)
+    loop_total = np.empty(n_p, dtype=np.int32)
+    final_mesh.polygons.foreach_get("loop_start", loop_start)
+    final_mesh.polygons.foreach_get("loop_total", loop_total)
+    loop_vert = np.empty(n_l, dtype=np.int32)
+    final_mesh.loops.foreach_get("vertex_index", loop_vert)
+
+    quad_faces = [
+        [int(v) for v in loop_vert[int(s):int(s) + int(t)]]
+        for s, t in zip(loop_start, loop_total)
+    ]
+    uv_loops = [
+        list(range(int(s), int(s) + int(t)))
+        for s, t in zip(loop_start, loop_total)
+    ]
+
+    final_mesh.calc_loop_triangles()
+    n_t = len(final_mesh.loop_triangles)
+    tri_idx = np.empty(n_t * 3, dtype=np.int32)
+    final_mesh.loop_triangles.foreach_get("vertices", tri_idx)
+    out_tris = tri_idx.reshape(-1, 3).astype(np.int64)
+
+    out_uvs = None
+    if has_uv and final_mesh.uv_layers.active is not None:
+        uv_arr = np.empty(n_l * 2, dtype=np.float32)
+        final_mesh.uv_layers.active.data.foreach_get("uv", uv_arr)
+        out_uvs = uv_arr.reshape(-1, 2).astype(np.float64)
+
+    n_quads = int(sum(1 for f in quad_faces if len(f) == 4))
+    n_tris_poly = int(sum(1 for f in quad_faces if len(f) == 3))
+    n_ngons = int(sum(1 for f in quad_faces if len(f) > 4))
+    quad_ratio = float(n_quads) / float(n_p) if n_p > 0 else 0.0
+
+    stats = {
+        "n_verts": int(n_v),
+        "n_polys": int(n_p),
+        "n_quads": n_quads,
+        "n_tris": n_tris_poly,
+        "n_ngons": n_ngons,
+        "n_triangulated": int(n_t),
+        "quad_ratio": round(quad_ratio, 6),
+        "n_creases": int(len(creases)),
+        "has_uv": bool(has_uv),
+        "quadriflow_used": bool(quadriflow_used),
+        "quadriflow_fallback": bool(quadriflow_fallback),
+        "voxel_remeshed": bool(voxel_remeshed),
+        "vertex_weight_groups": sorted(transferred_vweights.keys()),
+    }
+
+    exports_req = dict(req.get("exports") or {})
+    exports_out = {}
+    if exports_req:
+        try:
+            if bpy.context.mode != "OBJECT":
+                bpy.ops.object.mode_set(mode="OBJECT")
+        except Exception:  # noqa: BLE001
+            pass
+        view_layer.objects.active = obj
+        obj.select_set(True)
+        for fmt, raw_path in exports_req.items():
+            if not raw_path:
+                continue
+            fmt_l = str(fmt).strip().lower()
+            target = Path(str(raw_path)).expanduser().resolve()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            entry = {
+                "format": fmt_l,
+                "path": str(target),
+                "abs_path": str(target),
+            }
+            try:
+                if fmt_l == "obj":
+                    _export_quad_obj(
+                        target, export_materials=bool(obj.data.materials))
+                elif fmt_l == "glb":
+                    entry["gltf"] = _export_glb(target, expect_textures=False)
+                elif fmt_l == "blend":
+                    bpy.ops.wm.save_as_mainfile(filepath=str(target), copy=True)
+                elif fmt_l == "stl":
+                    _export_stl(target)
+                else:
+                    raise ValueError("unsupported export format %r" % (fmt_l,))
+                entry.update({
+                    "ok": True,
+                    "bytes": target.stat().st_size,
+                    "sha256": _sha256(target),
+                })
+            except Exception as exc:  # noqa: BLE001
+                err_msg = "%s: %s" % (type(exc).__name__, _err_text(exc))
+                entry.update({"ok": False, "error": err_msg})
+                degraded.append("export %s failed: %s" % (fmt_l, err_msg))
+            exports_out[fmt_l] = entry
+
+    out_npz = job / "refined_out.npz"
+    npz_payload = {
+        "verts": out_verts,
+        "tri_faces": out_tris,
+        "freeze_weights": np.asarray(freeze_weights, dtype=np.float64),
+    }
+    if out_uvs is not None:
+        npz_payload["uvs"] = out_uvs
+    for wname, warr in transferred_vweights.items():
+        npz_payload["vw__" + str(wname)] = np.asarray(warr, dtype=np.float64)
+    np.savez_compressed(out_npz, **npz_payload)
+
+    out_quads = job / "refined_quads.json"
+    quads_payload = json.dumps({
+        "quad_faces": quad_faces,
+        "creases": creases,
+        "uv_loops": uv_loops if has_uv else None,
+        "stats": stats,
+    })
+    out_quads.write_text(quads_payload, encoding="utf-8")
+
+    return {
+        "ok": all(v.get("ok", True) for v in exports_out.values())
+        if exports_out else True,
+        "stats": stats,
+        "exports": exports_out,
+        "out_npz": str(out_npz),
+        "out_quads": str(out_quads),
+        "blender": bpy.app.version_string,
+        "degraded": degraded,
+    }
+
+
 # ------------------------------------------------------------------- protocol
 
 def _handle(req: dict) -> dict:
@@ -4029,9 +4692,11 @@ def _handle(req: dict) -> dict:
         return _shoot(job, req)
     if op in ("bake", "bake_maps"):
         return _bake(job, req)
+    if op == "refine_quad":
+        return _refine_quad(job, req)
     return {"ok": False, "error": "unknown op %r" % (op,),
-            "fix": "use ping, render, render_parts, shoot, eval, export, bake "
-                   "or shutdown"}
+            "fix": "use ping, render, render_parts, shoot, eval, export, bake, "
+                   "refine_quad or shutdown"}
 
 
 def main(argv=None) -> int:

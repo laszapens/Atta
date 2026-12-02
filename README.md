@@ -11,12 +11,12 @@ numbers back (bounding box, volume, wall thickness, topology) instead of having
 to judge a screenshot, and it can confirm the part is a closed solid before it
 says it's done.
 
-**Current release: atta-1.3.1beta (`blank-slate-monster`)** (`1.3.1b0` on the Python side,
-`1.3.1-beta.0` for the plugin packages). 14 tools, 0 built-in core recipes (blank-slate kernel),
+**Current release: atta-1.3.2beta (`sculpt-prism`)** (`1.3.2b0` on the Python side,
+`1.3.2-beta.0` for the plugin packages). 15 tools, 0 built-in core recipes (blank-slate kernel),
 **52 bundled local `ATTA-SEED v1` seeds** (preserving all 46 legacy recipes + 4 reusable `macro` genes + 2 SE(3) `assembly` seeds),
-70 pure geometry ops, 20 assembly mates, 21 2D sketch constraints, 53 materials. Blender is optional.
+77 pure geometry ops, 20 assembly mates, 21 2D sketch constraints, 53 materials. Blender is optional.
 
-New in 1.3.1beta: blank-slate kernel with bundled offline [`ATTA-SEED v1`](docs/SEEDS.md) local seed hub (`atta_seed` + inline `$seed` macro composition), 4-channel non-visual 3D perception (vectorized SEM/X-Ray CT, BVH-accelerated radar/sonar/FFT symmetry, tri-axis Reeb pheromone skeleton, assembly sonar), declarative Spec v3 `vars`/`when`/`repeat`/`macros` + 13 engineering ops, pure-NumPy/SciPy 2D constraint sketch solver (`sketch_2d`), RBF/SLSQP/NSGA-II solver on blank-slate graphs, and 20-mate sparse Lie SE(3) assembly analysis (`atta_assembly`). Cloud seed federation is intentionally deferred for a future release. Full details are in the [1.3.1beta release notes](docs/RELEASE-1.3.1beta.md).
+New in 1.3.2beta: true `QuadMesh` + DeRose-Kass-Truong (1998) semi-sharp Catmull-Clark SubD (`subd_cage`), Bicubic Hermite Coons / cubic spline Gordon / guide-rail `loft_spline` / 2D-blueprint `curve_network`, curvature-adaptive NURBS + `stitch_patches`, **Scheme 4 local ROI 8×8×8 sparse narrow-band SDF sculpting + batched SVD Hermite QEF Dual Contouring + assembly `freeze_ports`** (`sculpt_field`), **scientific micro-perception** (Discrete Exponential Map STM contact microscope, 3D laser line curvature comb, 50ms headless MatCap clay & Class-A Zebra stripe optical scanner), **2.5D surface sculpting canvas** (`canvas_sculpt`), and unified `QuadAsset` production with Blender 5.2.3 OpenVDB/QuadriFlow round-trip ruler verification — all exposed through the 15th MCP tool **`atta_sculpt`**. See [HANDOFF_ATTA_1.3.2BETA.md](HANDOFF_ATTA_1.3.2BETA.md).
 
 ## How it works
 
@@ -110,8 +110,11 @@ Each CLI verb is also exposed as an agent tool with an `atta_` prefix.
 | `atta_design` | Design-rule checks (`stability`, `printability`, `moldability`, `machinability`, etc.), separate from geometric validity. |
 | `atta_assembly` | Advanced SE(3) assembly analysis & repair (`mass_properties`, `sweep_motion`, `tolerance_stack`, `seat_contact`, `resolve_collisions`). |
 | `atta_seed` | Local `ATTA-SEED v1` seed hub (`search`, `inspect`, `sprout`, `eject`, `distill`, `gate`, `stats`, `delete`, `rebuild_index`); auto-mounts 52 bundled local seeds. |
+| `atta_sculpt` | Scheme 4 local ROI sparse SDF sculpting (with tangential fairing & semantic `tag` weight diffusion), STM/laser/50ms optical micro-perception, 2.5D canvas sculpting, and QuadAsset + Blender OpenVDB/QuadriFlow round-trip verification. |
 
 ## Beyond primitives
+
+- **Python SDK Quick Reference**: Scripting complex multi-part assemblies or custom sculpt/Blender pipelines directly against `atta`? See [PYTHON_SDK.md](docs/PYTHON_SDK.md) for exact metre/mm conventions, `mesh.is_watertight`, all `sculpt` brush schemas, semantic `tag` weight diffusion, and `refine_quad`.
 
 - **Exact CAD & 2D sketches**: typed 2D `segments` (`line`/`arc`/`tangent_arc`/`circle`),
   KCL-style face `tags` + `common_edge_of` / `on_face` / `from_feature` edge

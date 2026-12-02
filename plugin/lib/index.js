@@ -66,7 +66,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url)) // .../plugin/lib
 const NL = String.fromCharCode(10)
-const VERSION = '1.3.1-beta.0'
+const VERSION = '1.3.2-beta.0'
 const PLUGIN_NAME = '@atta/dsh-atta'
 const DIAGNOSTIC_TOOL = 'atta_plugin_status'
 
@@ -88,6 +88,7 @@ const TOOL_TIMEOUT_MS = {
   atta_design: 300000,
   atta_assembly: 600000,
   atta_seed: 300000,
+  atta_sculpt: 600000,
 }
 const DIAGNOSTIC_TIMEOUT_MS = 10000
 
@@ -108,6 +109,7 @@ const CONCURRENT = {
   atta_design: true,
   atta_assembly: false,
   atta_seed: false,
+  atta_sculpt: false,
 }
 
 const TOOL_NAMES = Object.keys(TOOL_TIMEOUT_MS)
@@ -1025,6 +1027,9 @@ function humanSummary(name, result, attached) {
     case 'atta_seed':
       return 'seed op=' + String(data.op || '?') +
         (data.one_line ? '; ' + String(data.one_line) : (data.name ? ' name=' + String(data.name) : ''))
+    case 'atta_sculpt':
+      return 'sculpt op=' + String(data.op || '?') + ' status=' + String(data.status || '?') +
+        (data.model_id ? ' model_id=' + String(data.model_id) : '')
     default:
       return ''
   }
@@ -1288,6 +1293,43 @@ function toolSpecs() {
         check_sensitivity: { type: 'boolean', default: true, description: 'distill/gate: run OAT parameter sensitivity check' },
         n_lhs: { type: 'integer', default: 6, description: 'distill/gate: LHS fuzz sample count' },
         hub_root: { type: 'string', description: 'optional seed hub directory override' },
+      },
+    },
+    {
+      name: 'atta_sculpt',
+      description:
+        '[Atta v' + VERSION + '] Atta 1.3.2beta sculpt, scientific micro-perception, 2.5D surface canvas, and unified quad asset tool: op=sculpt (Scheme 4 local ROI sparse narrow-band SDF + Hermite QEF Dual Contouring + freeze_ports), canvas_export (STM 2D mm guide PNG), canvas_apply (2D strokes/heightmap/VDM -> 3D), micro_scan (STM microscope + laser curvature comb + 50ms headless MatCap/Zebra PNGs), quad_asset (true QuadMesh + creases + weights + UV + Round-Trip Verify).',
+      parameters: {
+        op: { type: 'string', enum: ['sculpt', 'canvas_export', 'canvas_apply', 'micro_scan', 'quad_asset'], default: 'micro_scan', description: 'sculpt | canvas_export | canvas_apply | micro_scan | quad_asset' },
+        model_id: { type: 'string', description: 'target model id (defaults to latest model)' },
+        spec: { ...JSON_OBJECT, description: 'optional inline Spec v3' },
+        reference_model_id: { type: 'string', description: 'reference model id for STM residual/deviation/round-trip verify' },
+        ops: { type: 'array', items: JSON_OBJECT, description: 'sculpt: declarative brush ops list (mm)' },
+        voxel_size_mm: { type: 'number', description: 'sculpt: sparse narrow-band voxel size mm' },
+        roi_bbox_mm: { type: 'array', description: 'sculpt: local ROI bbox [[xmin,ymin,zmin],[xmax,ymax,zmax]] mm' },
+        freeze_ports: { type: 'array', items: JSON_OBJECT, description: 'assembly port keepout freeze zones (mm)' },
+        freeze_boxes: { type: 'array', items: JSON_OBJECT, description: 'box keepout freeze zones (mm)' },
+        center_mm: { type: 'array', items: { type: 'number' }, description: 'STM/canvas center point mm' },
+        radius_mm: { type: 'number', description: 'STM/canvas flatten radius mm' },
+        canvas_spec: { ...JSON_OBJECT, description: 'canvas_apply: coordinate frame spec from canvas_export' },
+        strokes: { type: 'array', items: JSON_OBJECT, description: 'canvas_apply: 2D vector drawing commands (mm)' },
+        heightmap: { description: 'canvas_apply: PNG path or 2D/3D numeric heightmap/VDM' },
+        depth_mm: { type: 'number', default: 2.0, description: 'canvas_apply: displacement depth mm' },
+        canvas_mode: { type: 'string', enum: ['mesh', 'sdf'], default: 'mesh', description: 'canvas_apply mode' },
+        vdm: { type: 'boolean', default: false, description: 'canvas_apply: interpret RGB as tangent-space VDM' },
+        channels: { description: 'micro_scan: stm | laser | optical | all' },
+        views: { description: 'optical: view list (iso/front/top/...)' },
+        modes: { description: 'optical: matcap | zebra | curvature | deviation' },
+        res: { type: 'integer', default: 384, description: 'optical/canvas image resolution px' },
+        backend: { type: 'string', enum: ['auto', 'native', 'blender'], default: 'auto', description: 'quad_asset backend' },
+        refine: { ...JSON_OBJECT, description: 'quad_asset: OpenVDB/QuadriFlow/Subsurf refine options' },
+        exports: { ...JSON_OBJECT, description: 'quad_asset: export paths map {obj, glb, blend}' },
+        uv_mode: { type: 'string', enum: ['smart', 'angle', 'box', 'none'], default: 'smart', description: 'quad_asset UV mode' },
+        port_tol_mm: { type: 'number', default: 0.5, description: 'port freeze drift tolerance mm' },
+        optical: { type: 'boolean', default: false, description: 'attach 50ms MatCap/Zebra diagnostic PNGs' },
+        commit: { type: 'boolean', default: false, description: 'commit resulting sculpted/quad asset as new model_id' },
+        name: { type: 'string', description: 'committed asset name' },
+        outdir: { type: 'string', description: 'output directory for diagnostic PNGs / exports' },
       },
     },
 
