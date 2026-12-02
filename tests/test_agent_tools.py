@@ -28,6 +28,7 @@ EXPECTED = [
     "atta_design",
     "atta_assembly",
     "atta_seed",
+    "atta_sculpt",
 ]
 
 
@@ -143,6 +144,7 @@ def test_success_envelope_and_lazy_engine_monkeypatch(monkeypatch):
     ("atta_run", {"steps": [{"tool": "atta_doctor"}]}),
     ("atta_assembly", {"op": "mass_properties"}),
     ("atta_seed", {"op": "search", "query": "gear"}),
+    ("atta_sculpt", {"op": "micro_scan", "channels": "all"}),
 ])
 def test_all_twelve_handlers_dispatch(monkeypatch, name, args):
     calls = []

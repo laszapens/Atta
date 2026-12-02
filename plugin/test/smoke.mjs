@@ -108,13 +108,13 @@ for (const seam of ['losslessSanitize', 'resolveDefineTool', 'resolveRoot', 'res
 describe('2. tool naming (must never collide with another plugin in the profile)')
 
 const specs = typeof I.toolSpecs === 'function' ? I.toolSpecs() : []
-check('declares exactly 14 geometry tools', specs.length === 14,
+check('declares exactly 15 geometry tools', specs.length === 15,
   'got ' + String(specs.length))
 check('every tool name starts with atta_',
   specs.every((s) => s.name.startsWith('atta_')),
   specs.map((s) => s.name).filter((n) => !n.startsWith('atta_')).join(','))
 check('the geometry surface stays in one atta_* namespace',
-  specs.filter((s) => s.name.startsWith('atta_')).length === 14,
+  specs.filter((s) => s.name.startsWith('atta_')).length === 15,
   'atta=' + String(specs.filter((s) => s.name.startsWith('atta_')).length))
 check('no tool name uses the blender_ prefix (reference plugin owns it)',
   specs.every((s) => !s.name.startsWith('blender_')))
@@ -356,7 +356,7 @@ describe('5. registered surface (through a stand-in host defineTool)')
 {
   const { ctx, registered } = fakeContext()
   mod.apply(ctx, {}, { defineTool: fakeDefineTool })
-  check('all 14 tools registered', registered.length === 14, 'got ' + String(registered.length))
+  check('all 15 tools registered', registered.length === 15, 'got ' + String(registered.length))
   check('registered names match the declared specs',
     JSON.stringify(registered.map((t) => t.name).sort()) === JSON.stringify(specs.map((s) => s.name).sort()))
   check('every tool declares an executable execute()',
@@ -634,7 +634,7 @@ if (!realHost) {
   try { mod.apply(realCtx, {}, { defineTool: realHost.tools.defineTool }) } catch (error) { applyThrew = error }
   check('apply() registers the surface through the REAL defineTool', applyThrew === null,
     applyThrew ? String(applyThrew.message).slice(0, 200) : '')
-  check('all 14 tools survive real defineTool validation', realRegistered.length === 14,
+  check('all 15 tools survive real defineTool validation', realRegistered.length === 15,
     'registered=' + String(realRegistered.length))
   check('the real host compiled a parameter schema for every tool',
     realRegistered.every((t) => t.parameters && t.parameters.type === 'object'))
@@ -733,7 +733,7 @@ describe('8c. coexistence with the reference blender plugin (one shared profile)
 
   mod.apply(makeSharedCtx('atta'), {}, { defineTool: fakeDefineTool })
   const attaNames = [...shared.keys()].filter((n) => n.startsWith('atta_'))
-  check('atta registers its 14 atta_* tools into a shared registry', attaNames.length === 14,
+  check('atta registers its 15 atta_* tools into a shared registry', attaNames.length === 15,
     'got ' + String(attaNames.length))
 
   // The reference plugin's namespace appears in the same registry.
@@ -750,7 +750,7 @@ describe('8c. coexistence with the reference blender plugin (one shared profile)
   check('a second atta copy in the same profile does not throw', threw === null,
     threw ? String(threw.message).slice(0, 160) : '')
   check('the second copy adds only the diagnostic, not duplicates',
-    [...shared.keys()].filter((n) => n.startsWith('atta_')).length === 15,
+    [...shared.keys()].filter((n) => n.startsWith('atta_')).length === 16,
     [...shared.keys()].filter((n) => n.startsWith('atta_')).length + ' atta_* names')
   check('the duplicate is explained in the log',
     shared.log.some((line) => /ALREADY LOADED/.test(line)), shared.log.join(' | ').slice(0, 200))
@@ -768,7 +768,7 @@ describe('8c. coexistence with the reference blender plugin (one shared profile)
 // ── 9. package manifest contract ─────────────────────────────────────────────
 describe('9. package manifest (what the DSH plugin manager actually reads)')
 
-check('version is 1.3.1-beta.0', PKG.version === '1.3.1-beta.0' && I.VERSION === PKG.version, String(PKG.version) + ' / ' + String(I.VERSION))
+check('version is 1.3.2-beta.0', PKG.version === '1.3.2-beta.0' && I.VERSION === PKG.version, String(PKG.version) + ' / ' + String(I.VERSION))
 check('package is ESM ("type": "module")', PKG.type === 'module', String(PKG.type))
 check('main points at the shipped entry', PKG.main === './lib/index.js', String(PKG.main))
 check('declares dsh.bundle.patch', Boolean(PKG.dsh && PKG.dsh.bundle && PKG.dsh.bundle.patch))

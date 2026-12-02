@@ -81,6 +81,11 @@ class Mesh:
     def topology(self) -> dict:
         return topology(self)
 
+    @property
+    def is_watertight(self) -> bool:
+        """Convenience alias for ``self.topology()['closed']`` (closed 2-manifold)."""
+        return bool(topology(self)["closed"])
+
     def oriented(self) -> "Mesh":
         return oriented(self)
 

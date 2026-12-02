@@ -40,8 +40,8 @@ from .finish import normalize_finish
 
 __all__ = [
     "BlenderError", "BlenderRuntime", "available", "blender_version",
-    "find_blender", "runtime", "RENDER_VIEWS", "RENDER_ENGINES", "BAKE_TYPES",
-    "texturelib",
+    "find_blender", "refine_quad", "runtime", "RENDER_VIEWS",
+    "RENDER_ENGINES", "BAKE_TYPES", "texturelib",
 ]
 
 #: Engines the worker accepts on a ``render``/``render_parts``/``shoot`` request.
@@ -1046,6 +1046,103 @@ class BlenderRuntime:
             self._job_material(job) or {})
         return response
 
+    # ----------------------------------------------------------- quad refine
+
+    def refine_quad(self, mesh: Mesh, *, refine: dict | None = None,
+                    exports: dict | None = None,
+                    freeze_ports: list | None = None,
+                    quad_faces: list | None = None,
+                    vertex_weights: dict[str, np.ndarray] | None = None,
+                    finish: dict | None = None,
+                    workdir=None,
+                    timeout: float = 180.0) -> dict:
+        """Refine a mesh via Blender OpenVDB + QuadriFlow + UV + port freeze.
+
+        All coordinates and lengths are in METRES (+Z up) and DEGREES.
+        Optional ``vertex_weights`` (``name -> (len(mesh.verts),)`` float in
+        ``[0, 1]``) are barycentrically transferred across remeshing onto
+        real Blender Vertex Groups (preserved in ``.blend``) and returned
+        under ``vertex_weights``.
+        Returns ``{mesh, quad_faces, verts, creases, uvs, uv_loops,
+        freeze_weights, vertex_weights, stats, exports, degraded, blender, job}``.
+        """
+        if not isinstance(mesh, Mesh):
+            raise TypeError("mesh must be a Mesh")
+        if len(mesh.verts) == 0 or len(mesh.faces) == 0:
+            raise ValueError("mesh must not be empty")
+        norm = normalize_finish(finish)
+        job = self._write_job(mesh, norm, workdir)
+        if quad_faces is not None:
+            (job / "quad_faces.json").write_text(json.dumps({"quad_faces": [list(map(int, f)) for f in quad_faces]}), encoding="utf-8")
+        if vertex_weights:
+            vw_clean = {}
+            n_v_in = len(mesh.verts)
+            for wname, raw_w in vertex_weights.items():
+                arr = np.ascontiguousarray(raw_w, dtype=np.float64).reshape(-1)
+                if len(arr) == n_v_in:
+                    vw_clean[str(wname)] = np.clip(arr, 0.0, 1.0)
+            if vw_clean:
+                np.savez_compressed(job / "vertex_weights.npz", **vw_clean)
+        payload = {
+            "op": "refine_quad",
+            "dir": str(job),
+            "refine": dict(refine or {}),
+            "exports": {str(k): str(v) for k, v in (exports or {}).items()
+                        if v is not None},
+            "freeze_ports": list(freeze_ports or []),
+        }
+        response = self.request(
+            payload, timeout=max(float(timeout or self.timeout), 180.0))
+
+        out_npz = Path(str(response["out_npz"]))
+        out_quads = Path(str(response["out_quads"]))
+        out_vertex_weights: dict[str, np.ndarray] = {}
+        with np.load(out_npz) as data:
+            verts = np.asarray(data["verts"], dtype=np.float64)
+            tri_faces = np.asarray(data["tri_faces"], dtype=np.int64)
+            uvs = (np.asarray(data["uvs"], dtype=np.float64)
+                   if "uvs" in data else None)
+            freeze_weights = (np.asarray(data["freeze_weights"],
+                                         dtype=np.float64)
+                              if "freeze_weights" in data
+                              else np.zeros(len(verts), dtype=np.float64))
+            for key in data.files:
+                if key.startswith("vw__"):
+                    wname = key[4:]
+                    out_vertex_weights[wname] = np.asarray(data[key], dtype=np.float64)
+
+        quads_doc = json.loads(out_quads.read_text(encoding="utf-8"))
+        out_quad_faces = quads_doc.get("quad_faces") or []
+        creases = quads_doc.get("creases") or []
+        uv_loops = quads_doc.get("uv_loops")
+        stats = dict(response.get("stats") or quads_doc.get("stats") or {})
+
+        refined_mesh = Mesh(
+            verts,
+            tri_faces,
+            {
+                "kind": "refined_quad",
+                "job": str(job),
+                "stats": stats,
+                "exact": False,
+            },
+        )
+        return {
+            "mesh": refined_mesh,
+            "quad_faces": out_quad_faces,
+            "verts": verts,
+            "creases": creases,
+            "uvs": uvs,
+            "uv_loops": uv_loops,
+            "freeze_weights": freeze_weights,
+            "vertex_weights": out_vertex_weights,
+            "stats": stats,
+            "exports": response.get("exports") or {},
+            "degraded": list(response.get("degraded") or []),
+            "blender": response.get("blender"),
+            "job": str(job),
+        }
+
     # -------------------------------------------------------------- context
 
     def __enter__(self):
@@ -1075,3 +1172,18 @@ def runtime(root=None, *, timeout: float = _WORKER_TIMEOUT) -> BlenderRuntime:
             _RUNTIME = BlenderRuntime(root=root, timeout=timeout)
             atexit.register(_RUNTIME.close)
         return _RUNTIME
+
+
+def refine_quad(mesh: Mesh, *, refine: dict | None = None,
+                exports: dict | None = None,
+                freeze_ports: list | None = None,
+                quad_faces: list | None = None,
+                vertex_weights: dict[str, np.ndarray] | None = None,
+                finish: dict | None = None,
+                workdir=None,
+                timeout: float = 180.0) -> dict:
+    """Convenience wrapper calling ``runtime().refine_quad(...)``."""
+    return runtime().refine_quad(
+        mesh, refine=refine, exports=exports, freeze_ports=freeze_ports,
+        quad_faces=quad_faces, vertex_weights=vertex_weights, finish=finish,
+        workdir=workdir, timeout=timeout)

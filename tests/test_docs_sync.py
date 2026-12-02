@@ -37,11 +37,11 @@ def _semver_from_pep440(py_ver: str) -> str:
 
 
 def test_package_and_plugin_versions_match():
-    assert version.VERSION == "1.3.1beta"
+    assert version.VERSION == "1.3.2beta"
     pep_ver = _pyproject_version()
-    assert pep_ver == "1.3.1b0"
+    assert pep_ver == "1.3.2b0"
     js_ver = _semver_from_pep440(pep_ver)
-    assert js_ver == "1.3.1-beta.0"
+    assert js_ver == "1.3.2-beta.0"
 
     root_pkg = json.loads(_read("package.json"))
     plugin_pkg = json.loads(_read("plugin/package.json"))
@@ -62,21 +62,23 @@ def test_package_and_plugin_versions_match():
 
 def test_live_engine_counts():
     cat = engine.catalog()
-    assert len(tools.TOOLS) == 14
+    assert len(tools.TOOLS) == 15
     assert "atta_assembly" in tools.TOOL_BY_NAME
     assert "atta_seed" in tools.TOOL_BY_NAME
+    assert "atta_sculpt" in tools.TOOL_BY_NAME
     assert cat["kernel_mode"] == "blank_slate"
     assert len(cat["recipes"]) == 0
     assert len(cat["materials"]) == 53
-    assert len(cat["features"]) >= 70
+    assert len(cat["features"]) >= 77
     assert len(assembly.MATE_TYPES) == 20
 
 
-def test_install_and_handoff_guides_match_v131():
+def test_install_and_handoff_guides_match_v132():
     install_md = _read("INSTALL_ANTIGRAVITY.md")
-    handoff_md = _read("HANDOFF_ATTA_1.3.1BETA.md")
+    handoff_md = _read("HANDOFF_ATTA_1.3.2BETA.md")
     for text in (install_md, handoff_md):
-        assert "1.3.1beta" in text
-        assert "70" in text
+        assert "1.3.2beta" in text
+        assert "77" in text
         assert "20" in text
         assert "atta_assembly" in text
+        assert "atta_sculpt" in text

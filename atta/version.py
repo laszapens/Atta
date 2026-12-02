@@ -8,5 +8,5 @@ SCHEMA_DELIVER = "atta.deliver/v3"
 SCHEMA_PREVIEW = "atta.preview/v3"
 SCHEMA_TOOLS = "atta.tools/v3"
 
-VERSION = "1.3.1beta"
-CODENAME = "blank-slate-monster"
+VERSION = "1.3.2beta"
+CODENAME = "sculpt-prism"

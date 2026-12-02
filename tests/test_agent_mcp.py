@@ -27,6 +27,7 @@ TOOL_NAMES = [
     "atta_design",
     "atta_assembly",
     "atta_seed",
+    "atta_sculpt",
 ]
 
 

@@ -497,6 +497,81 @@ TOOLS: list[dict] = [
             "hub_root": {**_STR, "description": "可选覆盖种子库目录（默认工作区 .atta/seeds）"},
         }),
     },
+    {
+        "name": "atta_sculpt",
+        "description": (
+            "Atta 1.3.2beta 精细雕刻、科学微距感知、2.5D 表面画布与四边资产工具："
+            "op='sculpt' 执行方案 4 局部 ROI 稀疏窄带 SDF 雕刻 + 端口冻结保护 + Hermite QEF 保棱双轮廓提取；"
+            "op='canvas_export' 用离散指数映射（STM）将弯曲局部展平为带红框端口禁区的 2D 毫米画布 PNG；"
+            "op='canvas_apply' 将 2D 矢量笔画/高度图/RGB VDM 投影回 3D 表面雕刻；"
+            "op='micro_scan' 运行 STM 贴面微距探针、激光断面曲率梳（G1/G2 顺滑评分）与 50ms 纯无头 MatCap 泥塑/斑马纹光学扫描（PNG 自动回传多模态视觉）；"
+            "op='quad_asset' 产出真四边形+半锐化折痕+顶点权重+UV 资产（支持纯无头 native 或 Blender OpenVDB/QuadriFlow 后端）并执行回流标尺验收。"
+        ),
+        "inputSchema": _obj({
+            "op": {
+                "type": "string",
+                "enum": ["sculpt", "canvas_export", "canvas_apply", "micro_scan", "quad_asset"],
+                "default": "micro_scan",
+                "description": "sculpt | canvas_export | canvas_apply | micro_scan | quad_asset",
+            },
+            "model_id": {**_STR, "description": "目标模型 id（省略时默认最近模型）"},
+            "spec": _SPEC,
+            "reference_model_id": {**_STR, "description": "参考基准模型 id（用于 STM 残差、偏差热力图或回流标尺对比）"},
+            "ops": {"type": "array", "items": _JSON,
+                    "description": "sculpt: 声明式雕刻笔刷列表（smooth_union/smooth_subtract/curve_carve/curve_ridge/clay_blob/inflate/dent/pinch_crease/local_smooth/procedural_micro/relief_2d，单位 mm）"},
+            "voxel_size_mm": {"type": "number", "description": "sculpt: 稀疏窄带体素尺寸 mm"},
+            "roi_bbox_mm": {"type": "array", "description": "sculpt: 局部精修包围盒 [[xmin,ymin,zmin],[xmax,ymax,zmax]] mm"},
+            "freeze_ports": {"type": "array", "items": _JSON,
+                             "description": "装配接口冻结保护区 [{\"id\",\"origin\":[x,y,z],\"axis\":[dx,dy,dz],\"radius\":r,\"height\":h,\"falloff\":f}] mm"},
+            "freeze_boxes": {"type": "array", "items": _JSON,
+                             "description": "冻结保护盒 [{\"min\":[...],\"max\":[...],\"falloff\":f}] mm"},
+            "qef_lambda": {"type": "number", "default": 0.05, "description": "sculpt: Dual Contouring QEF 正则化系数"},
+            "sharp_angle_deg": {"type": "number", "default": 35.0, "description": "sculpt: 锐利折痕提取二面角阈值 deg"},
+            "clamp_margin": {"type": "number", "default": 0.0, "description": "sculpt: QEF 单元格钳位余量（0.0=安全内缩防细槽自交）"},
+            "post_smooth_iters": {**_INT, "default": 2, "description": "sculpt: 保特征纯切向光顺迭代次数（0 禁用，消除体素等高线阶梯纹且零体积收缩）"},
+            "reproject_sdf": {**_BOOL, "default": False, "description": "sculpt: 光顺后是否显式牛顿回投影到三线性 SDF=0"},
+            "base_tag": {**_STR, "default": "base", "description": "sculpt: 基础主体语义标签名（配合 op.tag 实现跨部件平滑权重扩散）"},
+            "band_voxels": {**_INT, "default": 3, "description": "sculpt: 窄带半宽体素层数（2..12）"},
+            "max_bricks": {**_INT, "default": 16000, "description": "sculpt: 8x8x8 稀疏砖块上限"},
+            "center_mm": {"type": "array", "items": {"type": "number"}, "description": "STM/canvas: 曲面目标中心点 [x,y,z] mm"},
+            "radius_mm": {"type": "number", "description": "STM/canvas: 展平半径 mm"},
+            "up_hint": {"type": "array", "items": {"type": "number"}, "description": "STM/canvas: 切空间上方向参考矢量"},
+            "canvas_spec": {**_JSON, "description": "canvas_apply: canvas_export 返回的坐标帧规格（省略时按 center_mm/radius_mm 自动建立）"},
+            "strokes": {"type": "array", "items": _JSON, "description": "canvas_apply: 2D 矢量雕刻指令（line/polyline/arc/circle/rect/polygon/noise，单位 mm）"},
+            "heightmap": {"type": ["string", "array"],
+                          "description": "canvas_apply: 2D 高度图/VDM 的 PNG 路径或数值二维数组"},
+            "depth_mm": {"type": "number", "default": 2.0, "description": "canvas_apply: 位移最大深度 mm"},
+            "canvas_mode": {"type": "string", "enum": ["mesh", "sdf"], "default": "mesh",
+                            "description": "canvas_apply: mesh（自适应局部细分位移）| sdf（投影入稀疏 SDF）"},
+            "vdm": {**_BOOL, "default": False, "description": "canvas_apply: true 时按切空间 RGB 矢量位移图（支持倒扣）解析"},
+            "max_edge_mm": {"type": "number", "description": "canvas_apply: 局部 ROI 自适应细分最大边长 mm"},
+            "edge_falloff": {"type": "number", "default": 0.15, "description": "canvas_apply: 画布边缘柔化衰减比例"},
+            "channels": {"type": ["string", "array"],
+                         "description": "micro_scan: 诊断通道 stm | laser | optical | all（默认全部）"},
+            "grid_res": {**_INT, "default": 48, "description": "micro_scan/stm: STM 采样网格分辨率"},
+            "plane_origin_mm": {"type": "array", "items": {"type": "number"}, "description": "micro_scan/laser: 激光剖切平面原点 mm"},
+            "plane_normal": {"type": "array", "items": {"type": "number"}, "description": "micro_scan/laser: 激光剖切平面法向"},
+            "roi_center_mm": {"type": "array", "items": {"type": "number"}, "description": "micro_scan: 局部聚焦中心 mm"},
+            "roi_radius_mm": {"type": "number", "description": "micro_scan: 局部聚焦半径 mm"},
+            "views": {"type": ["string", "array"], "description": "optical: 视角列表（iso/front/top/right 等）"},
+            "modes": {"type": ["string", "array"], "description": "optical: 渲染诊断模式（matcap/zebra/curvature/deviation）"},
+            "res": {**_INT, "default": 384, "description": "optical/canvas: 图像分辨率像素"},
+            "zebra_freq": {"type": "number", "default": 10.0, "description": "optical/zebra: 斑马纹条纹频率"},
+            "backend": {"type": "string", "enum": ["auto", "native", "blender"], "default": "auto",
+                        "description": "quad_asset: 后端选择 auto | native（纯无头）| blender（OpenVDB+QuadriFlow）"},
+            "refine": {**_JSON, "description": "quad_asset: 精修参数（voxel_size_mm/smooth_iters/subsurf_levels/quadriflow/target_faces/preserve_sharp）"},
+            "exports": {**_JSON, "description": "quad_asset: 导出路径字典 {\"obj\":..., \"glb\":..., \"blend\":...}"},
+            "crease_angle_deg": {"type": "number", "default": 35.0, "description": "quad_asset: 折痕边提取角度阈值 deg"},
+            "uv_mode": {"type": "string", "enum": ["smart", "angle", "box", "none"], "default": "smart",
+                        "description": "quad_asset: UV 展开模式"},
+            "port_tol_mm": {"type": "number", "default": 0.5, "description": "端口冻结漂移验收容差 mm"},
+            "max_hausdorff_mm": {"type": "number", "description": "quad_asset: 可选包络最大 Hausdorff 漂移上限 mm"},
+            "optical": {**_BOOL, "default": False, "description": "true 时顺带生成 50ms 泥塑/斑马纹 PNG 供多模态查看"},
+            "commit": {**_BOOL, "default": False, "description": "true 时将雕刻/精修产物提交为工作区新 model_id"},
+            "name": {**_STR, "description": "提交产物名称"},
+            "outdir": {**_STR, "description": "诊断 PNG / 导出文件目录"},
+        }),
+    },
 ]
 
 _VERSION_TAG = "[Atta v%s] " % VERSION
@@ -519,6 +594,7 @@ DEFAULT_TIMEOUTS: dict[str, float] = {
     "atta_run": 1800.0,
     "atta_assembly": 600.0,
     "atta_seed": 300.0,
+    "atta_sculpt": 600.0,
 }
 
 _KNOWN_LIST = ", ".join(TOOL_NAMES)
@@ -1146,6 +1222,34 @@ def _seed(engine, args: dict) -> dict:
     return engine.seed(**kwargs)
 
 
+def _sculpt(engine, args: dict) -> dict:
+    kwargs: dict[str, Any] = {"op": args.get("op", "micro_scan")}
+    for key in (
+        "model_id", "spec", "reference_model_id", "ops", "roi_bbox_mm",
+        "freeze_ports", "freeze_boxes", "base_tag", "center_mm", "up_hint",
+        "canvas_spec", "strokes", "heightmap", "canvas_mode", "channels",
+        "plane_origin_mm", "plane_normal", "roi_center_mm", "views", "modes",
+        "backend", "refine", "exports", "uv_mode", "name", "outdir",
+    ):
+        if key in args:
+            kwargs[key] = args[key]
+    for key in (
+        "voxel_size_mm", "qef_lambda", "sharp_angle_deg", "clamp_margin",
+        "radius_mm", "depth_mm", "max_edge_mm", "edge_falloff",
+        "roi_radius_mm", "zebra_freq", "crease_angle_deg", "port_tol_mm",
+        "max_hausdorff_mm",
+    ):
+        if key in args:
+            kwargs[key] = float(args[key])
+    for key in ("post_smooth_iters", "band_voxels", "max_bricks", "grid_res", "res"):
+        if key in args:
+            kwargs[key] = int(args[key])
+    for key in ("reproject_sdf", "vdm", "optical", "commit"):
+        if key in args:
+            kwargs[key] = bool(args[key])
+    return engine.sculpt(**kwargs)
+
+
 _HANDLERS = {
     "atta_doctor": _doctor,
     "atta_catalog": _catalog,
@@ -1161,6 +1265,7 @@ _HANDLERS = {
     "atta_design": _design,
     "atta_assembly": _assembly,
     "atta_seed": _seed,
+    "atta_sculpt": _sculpt,
 }
 
 
