@@ -262,9 +262,115 @@ def test_blender_free_hard_surface_and_organic_workflows(out_dir: Path | None = 
     return results
 
 
+def test_zero_engine_coupling_and_thin_facade():
+    import ast
+
+    engine_importers = []
+    for p in sorted((REPO / "atta").rglob("*.py")):
+        if p.name == "engine.py":
+            continue
+        tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    if a.name == "atta.engine" or a.name.endswith(".engine"):
+                        engine_importers.append((str(p.relative_to(REPO)), node.lineno, a.name))
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                names = [a.name for a in node.names]
+                if mod == "atta.engine" or mod.endswith(".engine") or (
+                    "engine" in names and mod in ("", "atta")
+                ):
+                    engine_importers.append(
+                        (str(p.relative_to(REPO)), node.lineno, f"from {mod} import {names}")
+                    )
+
+    assert engine_importers == [], f"Remaining engine.py couplings: {engine_importers}"
+    engine_lines = len((REPO / "atta" / "engine.py").read_text(encoding="utf-8").splitlines())
+    assert engine_lines < 300, f"engine.py should be a thin facade (<300 lines), got {engine_lines}"
+
+    # Verify thin facade backwards compatibility in an isolated subprocess
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO)
+    env["ATTA_BLENDER"] = str(REPO / "__nonexistent_blender__")
+    env["ATTA_HOME"] = str(Path(tempfile.mkdtemp(prefix="atta_facade_")))
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from atta import engine; d = engine.doctor(); s = engine.seed(op='stats'); "
+            "assert d['ok'] and d['version'] == '1.3.5alpha0' and s['total'] == 52; "
+            "print(d['version'], s['total'])",
+        ],
+        capture_output=True, text=True, env=env, check=True,
+    )
+    return {
+        "engine_importers_outside_facade": engine_importers,
+        "engine_facade_lines": engine_lines,
+        "facade_compat": proc.stdout.strip(),
+    }
+
+
+def test_workspace_plugin_mcp_launch():
+    cfg_path = REPO.parent / ".agents" / "plugins" / "atta" / "mcp_config.json"
+    if not cfg_path.is_file():
+        return {"skipped": True}
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))["mcpServers"]["atta"]
+    env = dict(os.environ)
+    env.update(cfg["env"])
+    env["ATTA_HOME"] = str(Path(tempfile.mkdtemp(prefix="atta_ws_mcp_")))
+
+    reqs = "\n".join([
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}),
+        json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "atta_module", "arguments": {"action": "doctor"}}}),
+        json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "atta_module", "arguments": {"action": "enable", "module": "sculpt"}}}),
+        json.dumps({"jsonrpc": "2.0", "id": 5, "method": "tools/list"}),
+    ]) + "\n"
+
+    proc = subprocess.run(
+        [cfg["command"], *cfg["args"]],
+        input=reqs, capture_output=True, text=True, env=env, check=True, timeout=30,
+    )
+    msgs = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    by_id = {m["id"]: m for m in msgs if "id" in m}
+    notifs = [m for m in msgs if "id" not in m]
+
+    srv = by_id[1]["result"]["serverInfo"]
+    caps = by_id[1]["result"]["capabilities"]
+    t_init = by_id[2]["result"]["tools"]
+    doc_res = json.loads(by_id[3]["result"]["content"][0]["text"])
+    en_res = json.loads(by_id[4]["result"]["content"][0]["text"])
+    t_after = by_id[5]["result"]["tools"]
+
+    assert srv["version"] == "1.3.5alpha0", f"Wrong version loaded: {srv}"
+    assert caps["tools"]["listChanged"] is True
+    assert [t["name"] for t in t_init] == ["atta_model", "atta_inspect", "atta_deliver", "atta_module"]
+    assert doc_res["ok"] and doc_res["data"]["version"] == "1.3.5alpha0"
+    assert any(n.get("method") == "notifications/tools/list_changed" for n in notifs)
+    assert len(t_after) == 5
+    return {
+        "serverInfo": srv,
+        "listChanged": caps["tools"]["listChanged"],
+        "initial_tools": [t["name"] for t in t_init],
+        "initial_schema_chars": len(json.dumps(t_init, ensure_ascii=False)),
+        "doctor_ok": doc_res["ok"],
+        "enabled_sculpt_skill_chars": len(en_res["data"]["skill"]),
+        "after_enable_tools": [t["name"] for t in t_after],
+    }
+
+
 if __name__ == "__main__":
     cold = test_cold_start_and_token_budget()
+    decouple = test_zero_engine_coupling_and_thin_facade()
+    ws_mcp = test_workspace_plugin_mcp_launch()
     out_dir = REPO / "_e2e_verify"
     out_dir.mkdir(parents=True, exist_ok=True)
     e2e = test_blender_free_hard_surface_and_organic_workflows(out_dir=out_dir)
-    print(json.dumps({"cold_start": cold, "e2e": e2e}, indent=2, ensure_ascii=False))
+    print(json.dumps({
+        "cold_start": cold,
+        "decoupling": decouple,
+        "workspace_mcp": ws_mcp,
+        "e2e": e2e,
+    }, indent=2, ensure_ascii=False))

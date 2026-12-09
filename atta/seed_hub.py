@@ -846,8 +846,8 @@ def _resolve_similarity_vector(similar_to: Any, root: Path) -> list[float] | Non
                 return [float(x) for x in v]
         # Try workspace model_id
         if s.startswith("mdl_"):
-            from . import engine as eng
-            mesh, _ = eng._load(s)
+            from .core import kernel as _kernel
+            _, mesh, _ = _kernel.load_model(s)
             return seedsmod.extract_phenotype(mesh)["vector"]
     return None
 
