@@ -2,7 +2,7 @@
 
 `ATTA-SEED v1` stores reusable parametric CAD designs as **pure declarative JSON programs** (zero executable Python, zero RCE risk), paired with objective **4-channel non-visual phenotype passports**.
 
-> **v1.3.1beta Scope**: Runs 100% locally and offline. This repository ships with **52 verified seeds** in [`seeds/`](../seeds/) — including all **46 legacy v1.2.3beta recipes**, **4 reusable `macro` feature genes**, and **2 SE(3)-mated `assembly` seeds**. Cloud/remote seed federation is intentionally deferred for future releases.
+> **v1.3.x Scope (current: `v1.3.2beta`)**: Runs 100% locally and offline. This repository ships with **52 verified seeds** in [`seeds/`](../seeds/) — including all **46 legacy v1.2.3beta recipes**, **4 reusable `macro` feature genes**, and **2 SE(3)-mated `assembly` seeds**. Cloud/remote seed federation is intentionally deferred for future releases.
 
 ---
 

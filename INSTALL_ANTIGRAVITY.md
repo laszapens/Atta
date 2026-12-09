@@ -101,4 +101,4 @@ Replace `<ATTA_ROOT>` and `<NEW_WS>` with absolute paths (escape backslashes `\\
 ## 4. Troubleshooting
 
 - **`atta_*` tools missing**: Check paths in `.agents/plugins/atta/plugin.json` and `mcp_config.json`, enable `atta` in the Plugins panel, and reload the session.
-- **`unknown_recipe` error**: Expected in 1.3.1beta's blank-slate kernel. Use `kind: "graph"` / `kind: "assembly"`, or sprout any legacy recipe from the bundled local seed hub via `atta_seed(op="sprout", seed="product.mug")`.
+- **`unknown_recipe` error**: Expected in 1.3.2beta's blank-slate kernel (`0` built-in recipes). Use `kind: "graph"` / `kind: "assembly"`, or sprout any legacy recipe from the bundled local seed hub via `atta_seed(op="sprout", seed="product.mug")`.

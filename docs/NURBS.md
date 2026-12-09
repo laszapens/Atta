@@ -25,6 +25,16 @@ copied third-party NURBS source or new dependency.
 | `max_refinements` | 8 | Global bisections after initial grid; 0..16 |
 | `fail_on_tolerance` | true | Raise `nurbs_tolerance_unmet` if the sampled target was not reached |
 | `flip` | false | Reverse every triangle's winding |
+| `adaptive` | false | Enable curvature-adaptive span refinement (`v1.3.2beta`) instead of uniform global bisection |
+
+## Multi-patch stitching (`v1.3.2beta`)
+
+To join multiple sampled NURBS or freeform patches along shared boundaries with
+explicit G1 continuity telemetry, use the graph op `stitch_patches` or call
+`atta.nurbs.stitch_nurbs_patches(patches, tol=1e-5, close_tolerance=None, g1_angle_tol_deg=5.0)`
+directly. It welds boundary vertices within `tol`, reports seam vertex/edge
+counts and G1 normal-angle errors across stitched seams, and returns
+`(Mesh, report)`.
 
 Model units default to **mm**. `control_points` and `tolerance` are converted
 **once in the family prepare boundary**, using the model's unit scale. Knots,

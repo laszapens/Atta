@@ -37,20 +37,29 @@ The full suite takes about four minutes, mostly in the two solver tests.
 
 | You want to | Change |
 |---|---|
-| add a shape family (recipe) | a new file in `atta/families/<category>.py` |
-| add a feature-graph op | `atta/features.py`, or `register_op` from a family |
+| add a reusable parametric design (seed) | distill a declarative `ATTA-SEED v1` seed via `atta_seed(op="distill")` (core is blank-slate: `0` built-in recipes; see [docs/SEEDS.md](docs/SEEDS.md)) |
+| add a feature-graph op | `atta/features.py`, `atta/ops_engineering.py`, or `register_op` from a module in `atta/families/` |
+| 2D constraint sketch solver | `atta/sketch2d.py` |
+| QuadMesh, SubD, spline surfaces & sculpting | `atta/quadmesh.py`, `atta/subdiv.py`, `atta/surfaces.py`, `atta/nurbs.py`, `atta/sculpt.py`, `atta/canvas2d.py`, `atta/quad_pipeline.py`, `atta/families/surface_sculpt_ops.py` |
+| 4-channel & micro-perception | `atta/perception.py`, `atta/perception_xray.py`, `atta/perception_radar.py`, `atta/perception_pheromone.py`, `atta/assembly_perception.py`, `atta/perception_micro.py` |
 | solver behaviour | `atta/solve.py` |
-| assembly mates / DOF / collisions | `atta/assembly.py` |
-| B-rep / STEP | `atta/brep.py` |
+| assembly mates / DOF / kinematics / tolerances | `atta/assembly.py`, `atta/assembly_advanced.py` |
+| local seed hub & gate | `atta/seeds.py`, `atta/seed_hub.py` |
+| B-rep / STEP & 2D drawings | `atta/brep.py`, `atta/drawing.py` |
 | image analysis | `atta/vision.py` |
-| Blender worker protocol | `atta/blender/worker.py` |
-| the public tool surface | `atta/agent/tools.py` (currently twelve tools; please don't add more lightly) |
+| Blender worker protocol & `refine_quad` | `atta/blender/worker.py`, `atta/blender/runtime.py` |
+| the public tool surface | `atta/agent/tools.py` (currently **15** tools; please don't add more lightly) |
 
-## Adding a recipe
+## Blank-slate kernel & reusable designs (`ATTA-SEED v1`)
 
-A family is one file. `atta/families/__init__.py` discovers every module in that
-package with `pkgutil` and imports it, so **creating the file is the whole
-registration step** — there is no list to edit and no import to add.
+Since `v1.3.1beta`, Atta's core is a **blank-slate kernel** (`len(recipes.all_recipes()) == 0`).
+Do **not** add hard-coded `@recipe` families to `atta/families/` for general designs —
+author reusable `part`, `macro`, and `assembly` designs as zero-RCE declarative
+`ATTA-SEED v1` seeds and validate them through the 4-stage `seed_gate`
+(`atta_seed(op="distill")`; see [docs/SEEDS.md](docs/SEEDS.md)).
+
+Runtime dynamic recipe slots (`atta.recipes.register` / `unregister` / `clear`)
+remain supported for external host extensions that follow the builder contract below:
 
 ```python
 # atta/families/product.py  (or any new module in that package)
@@ -179,9 +188,9 @@ python3 -m atta --json model --spec '{"schema":"atta.spec/v3","name":"w",
 
 ## Tests
 
-- `python3 -m pytest` — everything. 278 tests, about 4 minutes.
-- `python3 -m pytest tests/test_families.py tests/test_coverage_gate.py -q` —
-  the two shape gates; run these first after adding a recipe.
+- `ATTA_FAMILIES_STRICT=1 python3 -m pytest tests -q --tb=short` — full Python test suite (54 test modules across kernel, blank-slate ops, 2D sketches, 4-channel & micro-perception, solver, SE(3) assembly, `ATTA-SEED v1`, QuadMesh/SubD/sculpting, and Blender round-trip).
+- `node plugin/test/smoke.mjs` — Node DSH plugin smoke suite (including manifest/shim parity).
+- `ATTA_FAMILIES_STRICT=1 python3 scripts/verify_seed_feasibility.py` — local bundled seed hub verification.
 - `python3 -m pytest tests/test_preview_visual.py -q` — needs Blender.
 - `python3 scripts/run_bench.py --out /tmp/bench.json` — the held-out
   generalization bench over `corpus/bench/generalization_v1.json`.

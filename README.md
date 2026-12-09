@@ -53,13 +53,19 @@ Needs **Python ≥ 3.10**. The core dependencies (`numpy`, `scipy`, `trimesh`,
 ## Quickstart
 
 ```bash
-python3 -m atta doctor --deep                 # 1. check the environment
-python3 -m atta catalog --verbose             # 2. list what it can build (46 recipes)
-python3 -m atta model --recipe product.mug    # 3. build a draft (well under a second)
-python3 -m atta describe --wall               # 4. read the measurements
-python3 -m atta perceive --res 24             # 5. look at it as ASCII, no render
-python3 -m atta verify --level standard       # 6. pass / degraded / fail
+python3 -m atta doctor --deep                                # 1. check the environment
+python3 -m atta catalog --verbose                            # 2. list ops (77), materials (53), views & formats
+python3 -m atta model --spec-file examples/bracket/spec.json # 3. build a blank-slate graph draft (<1s)
+python3 -m atta describe --wall                              # 4. read the measurements
+python3 -m atta perceive --res 24                            # 5. look at it as ASCII, no render
+python3 -m atta verify --level standard                      # 6. pass / degraded / fail
 ```
+
+> Looking for legacy parametric designs such as `product.mug`? Atta 1.3.x ships a
+> blank-slate kernel (`0` built-in recipes) paired with **52 verified local
+> `ATTA-SEED v1` seeds** in `seeds/`. Sprout any of them via
+> `atta_seed(op="sprout", seed="product.mug", build=True)` (or
+> `python3 -m atta tool atta_seed --args '{"op":"sprout","seed":"product.mug"}'`).
 
 `model` prints a `model_id`, and later commands default to the most recent
 model, so you don't need to pass it around. Add `--json` to any command to get
@@ -140,24 +146,10 @@ The CLI also has two commands that aren't tools: `perceive` (short for
 
 ## Spec v3
 
-Specs are JSON. There are three model kinds; `recipe` is the simplest.
-
-```json
-{
-  "schema": "atta.spec/v3",
-  "name": "mug-01",
-  "model": {"kind": "recipe", "id": "product.mug", "preset": "nominal",
-            "params": {"height": 95, "wall": 3.2, "handle_enabled": true}},
-  "quality": "draft",
-  "material": "ceramic",
-  "finish": {"bevel_mm": 0.6, "smooth_deg": 35},
-  "constraints": {"bbox": {"z": [80, 120]}, "min_wall_mm": 2.4}
-}
-```
-
-```bash
-python3 -m atta model --spec-file examples/mug/spec.json
-```
+Specs are JSON. There are three model kinds: `graph` (the primary blank-slate
+representation), `assembly` (multi-part SE(3) assemblies), and `recipe` (kept as
+a dynamic runtime extension slot; all 46 legacy recipes now ship as declarative
+`ATTA-SEED v1` seeds in `seeds/`).
 
 A `graph` spec is a DAG of feature ops. All arguments are in **mm**:
 
@@ -183,20 +175,32 @@ python3 -m atta model --spec-file examples/bracket/spec.json
 python3 -m atta deliver --formats step          # analytic B-rep, no Blender needed
 ```
 
-The 56+ ops cover primitives (`box`, `cylinder`, `sphere`, `cone`, `torus`,
-`polyhedron`, `heightmap`), `revolve`/`loft`/`loft2`/`sweep`/`sweep2`/`pipe`,
-Coons and Gordon patches, `nurbs_surface`, `extrude`/`projection_extrude`,
-`thicken`, booleans + `hull`/`minkowski`, patterns, `transform`/`mirror`/
-`deform`/`morph`, `fillet`/`chamfer`, `offset`/`repair`/`subdivide`, implicit
-`gyroid`/`sdf`/`sdf_blend`/`field_tree`, `shape_grammar`/`lsystem`, text, and
-the bio morphology set (`capsid`, `branch_tree`, `pyramidal_neuron`,
-`diatom_frustule`, `perforated_valve`, `perforated_cylinder`, `lattice_shell`,
-`pore_field_shell`, `ring_stack`, `skeleton`, `silhouette`). Arguments can
-reference parameters with `{"$param": "w"}` or `{"$expr": "w/2 + 4"}`.
+The **77 pure geometry ops** cover primitives (`box`, `cylinder`, `sphere`, `cone`,
+`torus`, `polyhedron`, `heightmap`), engineering ops (`rounded_box`, `slot`,
+`slot_cut`, `hole`, `rib`, `boss`, `shell`, `helix`, `gear_solid`, `twist`,
+`taper`, `bend`, `split_plane`), curves/surfaces & sculpting (`revolve`, `loft`,
+`loft2`, `loft_spline`, `sweep`, `sweep2`, `pipe`, `coons`, `gordon`,
+`curve_network`, `nurbs_surface`, `stitch_patches`, `subd_cage`, `sculpt_field`,
+`canvas_sculpt`, `surface_displace`, `extrude`, `projection_extrude`, `thicken`),
+booleans + `hull`/`minkowski`, patterns, `transform`/`mirror`/`deform`/`morph`,
+`fillet`/`chamfer`, `offset`/`repair`/`subdivide`, implicit `gyroid`/`sdf`/
+`sdf_blend`/`field_tree`, `shape_grammar`/`lsystem`, `macro` (including
+`{"$seed": "..."}` local seed imports), text, and the bio morphology set
+(`capsid`, `branch_tree`, `pyramidal_neuron`, `diatom_frustule`,
+`perforated_valve`, `perforated_cylinder`, `lattice_shell`, `pore_field_shell`,
+`ring_stack`, `skeleton`, `silhouette`). Graph specs also support topological
+`vars`, conditional `when`, declarative `repeat` loops, native 2D constraint
+sketches (21 constraint types), and `{"$param": "w"}` / `{"$expr": "w/2 + 4"}`.
 `atta_catalog --verbose` lists the required and optional keys for every op.
 
-The third kind, `assembly`, adds `parts[]`, ports and 13 mate types. It's solved
-in SE(3), with DOF taken from the Jacobian rank; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §8.
+`kind: "assembly"` adds `parts[]`, oriented `ports`, nested `subassembly`
+support, and **20 industrial mate types** solved via sparse Lie-algebra SE(3)
+least-squares with Jacobian-rank DOF and advanced kinematic/tolerance analysis
+through `atta_assembly`; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+Runtime recipe plugins can still use `kind: "recipe"`, or sprout any of the 52
+bundled seeds directly via `atta_seed(op="sprout", seed="product.mug")` (or
+`eject` to an editable `graph` spec).
 
 ## Connecting an agent
 
@@ -281,7 +285,7 @@ curl -s localhost:8765/health
 curl -s localhost:8765/tools
 curl -s "localhost:8765/manifest?format=openai"
 curl -s -X POST localhost:8765/call -H 'content-type: application/json' \
-     -d '{"tool":"atta_model","args":{"recipe":"product.mug"}}'
+     -d '{"tool":"atta_seed","args":{"op":"sprout","seed":"product.mug","build":true}}'
 ```
 
 It listens on loopback only and has no authentication. It's meant for local
@@ -291,16 +295,19 @@ agents, so don't expose the port.
 
 | Capability | Without Blender | With Blender |
 |---|---|---|
-| `doctor`, `catalog`, `spec` | yes | yes |
-| `model`, `variant`, `describe`, `perceive`, `verify`, `run` | yes | yes |
+| `doctor`, `catalog`, `spec`, `seed`, `assembly` | yes | yes |
+| `model`, `variant`, `describe`, `perceive`, `verify`, `design`, `run` | yes | yes |
+| `sculpt` (`sculpt`, `canvas_*`, `micro_scan`, `quad_asset` native) | yes | yes |
+| `sculpt` (`quad_asset` with `backend="blender"` OpenVDB/QuadriFlow) | falls back to native (`backend="auto"`) or errors | yes |
 | `deliver --formats step` (graph specs + `build123d`) | yes | yes |
 | `deliver --formats dxf,svg_drawing` | yes (OCCT HLR or `mesh_hlr`) | yes |
 | `deliver --formats glb,obj,stl,blend` | no (each file reports `blender_unavailable`, `status: "partial"`) | yes |
-| `preview` (any mode) | no (`blender_unavailable`) | yes |
+| `preview` (any mode) | no (`blender_unavailable`; use `describe --perceive` or `atta_sculpt(op="micro_scan")`) | yes |
 
 Without Blender, `deliver` still verifies and writes the manifest; formats it
 couldn't export are marked `blender_unavailable` with a `fix`. `preview` has no
-fallback and just returns the error, so use `describe --perceive` instead.
+Blender-free studio fallback and returns the error, so use `describe --perceive`
+or `atta_sculpt(op="micro_scan")` (50ms headless MatCap/Zebra PNGs) instead.
 
 Atta looks for Blender on `PATH`. Set `ATTA_BLENDER=/path/to/blender` to pin a
 specific build. If that path doesn't resolve, Atta reports Blender as missing
@@ -310,9 +317,9 @@ rather than falling back to another one. `doctor` shows what it found.
 
 | Symptom | Cause and fix |
 |---|---|
-| `blender_unavailable` | Blender isn't installed or isn't on `PATH`. Geometry, measurements, verify and `perceive` still work. You only need Blender (or `ATTA_BLENDER`) for renders and mesh export; `deliver --formats step` doesn't need it. |
+| `blender_unavailable` | Blender isn't installed or isn't on `PATH`. Geometry, measurements, verify, `perceive`, and `micro_scan` still work. You only need Blender (or `ATTA_BLENDER`) for studio renders, mesh export, and Blender-side QuadriFlow refinement; `deliver --formats step` doesn't need it. |
 | `no_models` | No model in the workspace yet, or `ATTA_HOME` points somewhere else. Run `model` first, or pass a `model_id` from an earlier result. |
-| `unknown_recipe` | Typo in the id. The error's `fix` lists all 46 valid ids; `catalog` shows their parameters. |
+| `unknown_recipe` | Expected in Atta 1.3.x's blank-slate kernel (`0` built-in recipes). Build directly with `kind: "graph"` / `kind: "assembly"`, or sprout any of the 52 bundled seeds via `atta_seed(op="sprout", seed="product.mug")` (use `atta_seed(op="search")` to browse). |
 | Build returns `status: "repaired"` | A parameter was out of range and got clamped. Check `applied_patches` / `issues`: the model you got isn't exactly what you asked for. |
 | `deliver` returns `status: "blocked"` | `verify` didn't pass. Fix the first item in `verify.issues` (it has a `fix`) and rebuild. `degraded` needs `allow_degraded=true`. |
 | Host plugin can't `import atta` | The host uses a different Python than your venv. Point `ATTA_PYTHON` at the venv's python, or run `pip install -e .` with the host's interpreter. |
@@ -321,26 +328,31 @@ rather than falling back to another one. `doctor` shows what it found.
 More docs: [`ARCHITECTURE.md`](docs/ARCHITECTURE.md) (how the layers fit together),
 [`LLM_NATIVE.md`](docs/LLM_NATIVE.md) (design rules for the agent-facing side),
 [`INTERFACES.md`](docs/INTERFACES.md) (internal API contract),
-[`QUALITY.md`](docs/QUALITY.md) (what the quality checks look at), and
-[`SHAPE_COVERAGE.md`](docs/SHAPE_COVERAGE.md) (what each recipe covers and
-what's still missing).
+[`PYTHON_SDK.md`](docs/PYTHON_SDK.md) (direct Python scripting cheat sheet),
+[`SEEDS.md`](docs/SEEDS.md) (local `ATTA-SEED v1` seed hub),
+[`QUALITY.md`](docs/QUALITY.md) (what the quality checks look at),
+[`ROADMAP.md`](docs/ROADMAP.md) (milestones and next steps),
+[`RELEASE-1.3.2beta.md`](docs/RELEASE-1.3.2beta.md),
+[`INSTALL_ANTIGRAVITY.md`](INSTALL_ANTIGRAVITY.md), and
+[`SHAPE_COVERAGE.md`](docs/SHAPE_COVERAGE.md) (legacy recipe coverage archive & generalization benches).
 
 ## Repository layout
 
 ```
 atta/            the Python package (numpy kernel + Blender backend + agent layer)
-  families/      one auto-discovered module per shape category
-  agent/         tool contracts, MCP, HTTP, manifests, host installers
+  families/      auto-discovered pure geometry op modules (blank-slate: 0 built-in recipes)
+  agent/         15 tool contracts, MCP, HTTP, manifests, host installers
   blender/       the only place that imports bpy
-tests/           unit, contract and end-to-end tests
-examples/        mug and bracket specs plus a batch pipeline
-docs/            architecture, interfaces, LLM design notes, roadmap, coverage, quality
+seeds/           52 bundled read-only ATTA-SEED v1 local seeds (part, macro, assembly)
+tests/           unit, contract, sculpt, seed, and end-to-end tests
+examples/        graph, kernel showcase, and batch pipeline specs
+docs/            architecture, interfaces, SDK, seeds, LLM design notes, roadmap, releases
   assets/        logo
 plugin/          DSH plugin (the package: lib, skills, bundle patch)
-plugins/         ZCode plugin + local marketplace
+plugins/         ZCode & Antigravity plugin definitions + local marketplace
 package.json     root install shim for the DSH plugin (see DSH above)
 corpus/bench/    held-out generalization cases
-scripts/         maintainer tools (benchmark runner, corpus validator)
+scripts/         maintainer tools (benchmark runner, seed verification, corpus validator)
 ```
 
 ## Contributing
