@@ -1,18 +1,20 @@
 # -*- coding: utf-8 -*-
-"""Manifests for OpenAI, Anthropic, MCP and generic hosts.
+"""Manifests for OpenAI, Anthropic, MCP, and generic hosts.
 
-All four are projections of :data:`atta.agent.tools.TOOLS`; there is no second
-list to maintain.
+All four are dynamic projections of :func:`atta.agent.tools.tool_schemas`.
 """
 
 from __future__ import annotations
 
-from atta.version import VERSION
+from atta.core.registry import REGISTRY
+from atta.version import CODENAME, VERSION
 
-from .tools import DEFAULT_TIMEOUTS, TOOLS, tool_schemas
+from .tools import DEFAULT_TIMEOUTS, tool_schemas
+
+__all__ = ["build_manifest"]
 
 
-def _openai() -> list[dict]:
+def _openai(profile: str | None = None) -> list[dict]:
     return [
         {
             "type": "function",
@@ -22,26 +24,30 @@ def _openai() -> list[dict]:
                 "parameters": tool["inputSchema"],
             },
         }
-        for tool in TOOLS
+        for tool in tool_schemas(profile=profile)
     ]
 
 
-def _anthropic() -> list[dict]:
+def _anthropic(profile: str | None = None) -> list[dict]:
     return [
         {
             "name": tool["name"],
             "description": tool["description"],
             "input_schema": tool["inputSchema"],
         }
-        for tool in TOOLS
+        for tool in tool_schemas(profile=profile)
     ]
 
 
-def _generic() -> dict:
+def _generic(profile: str | None = None) -> dict:
+    tools = tool_schemas(profile=profile)
     return {
-        "schema": "atta.agent/v1",
+        "schema": "atta.agent/v2",
         "name": "atta",
         "version": VERSION,
+        "codename": CODENAME,
+        "profile": profile or REGISTRY.active_profile(),
+        "enabled_modules": REGISTRY.enabled_modules() if profile is None else None,
         "tools": [
             {
                 "name": tool["name"],
@@ -50,33 +56,28 @@ def _generic() -> dict:
                 "long": tool["name"] in DEFAULT_TIMEOUTS,
                 "timeout_s": DEFAULT_TIMEOUTS.get(tool["name"]),
             }
-            for tool in TOOLS
+            for tool in tools
         ],
         "call": {
             "module": "atta.agent.tools:call_tool",
-            "python": "python3 -m atta.agent call <tool> --args-file <json>",
             "cli": "python3 -m atta --json tool <tool> --args-file <json>",
-            "mcp_stdio": "python3 -m atta.agent.mcp",
+            "mcp_stdio": "python3 -m atta.agent.mcp --profile core",
             "http": "POST /call {tool, args} | POST /mcp <json-rpc>",
         },
     }
 
 
-def build_manifest(fmt: str = "generic"):
-    """Return the tool list in the requested host format."""
+def build_manifest(fmt: str = "generic", *, profile: str | None = None):
+    """Return the tool manifest in the requested host format."""
     key = str(fmt or "generic").strip().lower()
     if key in {"openai", "function", "functions"}:
-        return _openai()
+        return _openai(profile=profile)
     if key in {"anthropic", "claude"}:
-        return _anthropic()
+        return _anthropic(profile=profile)
     if key in {"mcp", "raw"}:
-        return tool_schemas()
+        return tool_schemas(profile=profile)
     if key in {"generic", "json"}:
-        return _generic()
+        return _generic(profile=profile)
     raise ValueError(
-        "unknown manifest format %r (supported: openai, anthropic, mcp, generic)"
-        % (fmt,)
+        f"unknown manifest format {fmt!r} (supported: openai, anthropic, mcp, generic)"
     )
-
-
-__all__ = ["build_manifest"]

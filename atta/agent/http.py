@@ -1,28 +1,27 @@
 # -*- coding: utf-8 -*-
-"""HTTP bridge for the ten tools.
+"""Loopback HTTP/JSON bridge for Atta's 4 core tools + dynamic Lego modules.
 
-    python3 -m atta.agent.http --port 8765
+    python3 -m atta.agent.http --port 8765 [--profile core]
 
     GET  /health
-    GET  /tools
-    GET  /manifest?format=openai|anthropic|mcp|generic
+    GET  /tools[?profile=...]
+    GET  /manifest?format=openai|anthropic|mcp|generic[&profile=...]
     POST /call   {"tool": "...", "args": {...}}
                  {"name": "...", "arguments": {...}}
     POST /mcp    one JSON-RPC 2.0 request
-
-The listener is always 127.0.0.1 and has no authentication: it is a local
-agent bridge, not a network service.
 """
 
 from __future__ import annotations
 
 import argparse
-import json
-import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+import sys
 from urllib.parse import parse_qs, urlparse
 
-from atta.version import VERSION
+from atta.core.registry import PROFILES, REGISTRY
+from atta.version import CODENAME, VERSION
 
 from .manifest import build_manifest
 from .mcp import process_request
@@ -41,8 +40,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "atta-agent/" + VERSION
     protocol_version = "HTTP/1.1"
 
-    # -- plumbing ---------------------------------------------------------
-    def log_message(self, fmt, *args):  # noqa: A003 - keep stdout clean
+    def log_message(self, fmt, *args):  # noqa: A003
         print("[atta.http] " + (fmt % args), file=sys.stderr, flush=True)
 
     def _send(self, status: int, payload, *, content_type: str =
@@ -66,17 +64,15 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.headers.get("Content-Length")
         try:
             length = int(raw or 0)
-        except ValueError:
-            raise ValueError("bad Content-Length")
+        except ValueError as exc:
+            raise ValueError("bad Content-Length") from exc
         if length <= 0:
             raise ValueError("empty body")
         if length > MAX_BODY:
             raise ValueError("body too large")
         data = self.rfile.read(length)
-        value = json.loads(data.decode("utf-8"))
-        return value
+        return json.loads(data.decode("utf-8"))
 
-    # -- routes -----------------------------------------------------------
     def do_OPTIONS(self):  # noqa: N802
         self.send_response(204)
         self.send_header("Allow", "GET, POST, OPTIONS")
@@ -88,47 +84,63 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):  # noqa: N802
         url = urlparse(self.path)
+        qs = parse_qs(url.query)
+        profile_q = (qs.get("profile") or [None])[0]
+
         if url.path == "/health":
             self._send(200, {
                 "ok": True,
                 "name": "atta",
                 "version": VERSION,
+                "codename": CODENAME,
+                "profile": REGISTRY.active_profile(),
+                "enabled_modules": REGISTRY.enabled_modules(),
                 "tools": len(tool_schemas()),
             })
             return
+
         if url.path == "/tools":
-            self._send(200, tool_schemas())
-            return
-        if url.path == "/manifest":
-            fmt = (parse_qs(url.query).get("format") or ["generic"])[0]
             try:
-                self._send(200, build_manifest(fmt))
-            except ValueError as exc:
-                self._send(400, {"ok": False,
-                                 "error": _error("bad_format", str(exc),
-                                                 path="format",
-                                                 fix="openai|anthropic|mcp|generic")})
+                self._send(200, tool_schemas(profile=profile_q))
+            except Exception as exc:  # noqa: BLE001
+                self._send(400, {"ok": False, "error": _error("bad_profile", str(exc), path="profile")})
             return
-        self._send(404, {"ok": False,
-                         "error": _error("not_found", "not found: %s" % url.path,
-                                         path="path", fix="GET /health /tools /manifest")})
+
+        if url.path == "/manifest":
+            fmt = (qs.get("format") or ["generic"])[0]
+            try:
+                self._send(200, build_manifest(fmt, profile=profile_q))
+            except Exception as exc:  # noqa: BLE001
+                self._send(400, {
+                    "ok": False,
+                    "error": _error("bad_format", str(exc), path="format",
+                                    fix="openai|anthropic|mcp|generic"),
+                })
+            return
+
+        self._send(404, {
+            "ok": False,
+            "error": _error("not_found", f"not found: {url.path}", path="path",
+                            fix="GET /health /tools /manifest"),
+        })
 
     def do_POST(self):  # noqa: N802
         url = urlparse(self.path)
         try:
             body = self._read_json()
         except Exception as exc:  # noqa: BLE001
-            self._send(400, {"ok": False,
-                             "error": _error("bad_request", "bad JSON body: %s" % exc,
-                                             path="body",
-                                             fix="send {tool,args} or {name,arguments}")})
+            self._send(400, {
+                "ok": False,
+                "error": _error("bad_request", f"bad JSON body: {exc}", path="body",
+                                fix="send {tool,args} or {name,arguments}"),
+            })
             return
         if not isinstance(body, dict):
-            self._send(400, {"ok": False,
-                             "error": _error("bad_request",
-                                             "body must be a JSON object",
-                                             path="body",
-                                             fix='send {"tool":"atta_doctor","args":{}}')})
+            self._send(400, {
+                "ok": False,
+                "error": _error("bad_request", "body must be a JSON object", path="body",
+                                fix='send {"tool":"atta_module","args":{"action":"doctor"}}'),
+            })
             return
 
         if url.path == "/call":
@@ -141,9 +153,7 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": False,
                     "tool": None,
                     "data": None,
-                    "error": _error("bad_request", "tool/name required",
-                                    path="tool",
-                                    fix='send {"tool":"atta_doctor","args":{}}'),
+                    "error": _error("bad_request", "tool/name required", path="tool"),
                     "ms": 0.0,
                 })
                 return
@@ -154,8 +164,7 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": False,
                     "tool": tool,
                     "data": None,
-                    "error": _error("bad_arguments", "args/arguments must be an object",
-                                    path="args", fix='send {"args":{}}'),
+                    "error": _error("bad_arguments", "args/arguments must be an object", path="args"),
                     "ms": 0.0,
                 })
                 return
@@ -169,8 +178,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, {
                     "jsonrpc": "2.0",
                     "id": body.get("id"),
-                    "error": {"code": -32603,
-                              "message": "internal error: %s" % type(exc).__name__},
+                    "error": {"code": -32603, "message": f"internal error: {type(exc).__name__}"},
                 })
                 return
             if response is None:
@@ -179,9 +187,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, response)
             return
 
-        self._send(404, {"ok": False,
-                         "error": _error("not_found", "not found: %s" % url.path,
-                                         path="path", fix="POST /call or POST /mcp")})
+        self._send(404, {
+            "ok": False,
+            "error": _error("not_found", f"not found: {url.path}", path="path",
+                            fix="POST /call or POST /mcp"),
+        })
 
 
 def main(argv=None) -> int:
@@ -190,16 +200,24 @@ def main(argv=None) -> int:
                         help="only 127.0.0.1/localhost is accepted")
     parser.add_argument("--port", type=int, default=8765,
                         help="0 picks a free port and prints the real address")
+    parser.add_argument(
+        "--profile",
+        default=None,
+        choices=sorted(PROFILES),
+        help="initial module profile (default: ATTA_PROFILE or 'core')",
+    )
     args = parser.parse_args(argv)
 
     if args.host not in {LOOPBACK_HOST, "localhost"}:
-        raise SystemExit(
-            "refusing to bind %r: the Atta bridge is loopback-only" % args.host)
+        raise SystemExit(f"refusing to bind {args.host!r}: the Atta bridge is loopback-only")
+
+    chosen = args.profile or os.environ.get("ATTA_PROFILE") or "core"
+    REGISTRY.apply_profile(chosen, silent=True)
 
     server = ThreadingHTTPServer((LOOPBACK_HOST, int(args.port)), Handler)
     server.daemon_threads = True
     host, port = server.server_address[0], server.server_address[1]
-    print("http://%s:%d" % (host, port), flush=True)
+    print(f"http://{host}:{port}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

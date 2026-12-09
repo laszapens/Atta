@@ -8,5 +8,5 @@ SCHEMA_DELIVER = "atta.deliver/v3"
 SCHEMA_PREVIEW = "atta.preview/v3"
 SCHEMA_TOOLS = "atta.tools/v3"
 
-VERSION = "1.3.2beta"
-CODENAME = "sculpt-prism"
+VERSION = "1.3.5alpha0"
+CODENAME = "gauss-core"
