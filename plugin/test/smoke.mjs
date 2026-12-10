@@ -540,7 +540,7 @@ check('plugin does not hard-code the checkout root in the shipped entry', (() =>
 describe('8. engine round trip (needs python + importable atta)')
 
 function findWorkingPython() {
-  const probe = 'import atta,atta.cli,sys;sys.stdout.write(atta.__version__)'
+  const probe = 'import atta,atta.cli,numpy,sys;sys.stdout.write(atta.__version__)'
   for (const cmd of ['python3', 'python']) {
     try {
       const out = execFileSync(cmd, ['-c', probe], {

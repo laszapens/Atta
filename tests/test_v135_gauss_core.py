@@ -133,9 +133,13 @@ def test_blender_free_hard_surface_and_organic_workflows(out_dir: Path | None = 
     for fmt in ("glb", "3mf", "stl", "obj", "step", "dxf", "svg_drawing"):
         fmeta = files_by_fmt[fmt]
         assert Path(fmeta["path"]).exists() and fmeta["bytes"] > 100
-    for fmt in ("glb", "3mf", "stl", "obj"):
+    import zipfile
+    for fmt in ("glb", "stl", "obj"):
         reloaded = trimesh.load(files_by_fmt[fmt]["path"])
         assert reloaded is not None
+    with zipfile.ZipFile(files_by_fmt["3mf"]["path"], "r") as zf:
+        assert "3D/3dmodel.model" in zf.namelist()
+        assert b"<triangle" in zf.read("3D/3dmodel.model")
     results["hard_surface"] = {
         "model_id": mid1,
         "volume_mm3": r_mod["data"]["facts"]["volume_mm3"],

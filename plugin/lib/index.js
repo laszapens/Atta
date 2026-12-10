@@ -460,7 +460,7 @@ const schemasteryResolve = { via: null, tried: [] }
 //          assumed: `python3` on PATH may be a different environment than the
 //          one where atta's dependencies (numpy, trimesh) live.
 
-const PYTHON_PROBE = 'import atta, sys; sys.stdout.write(atta.__version__)'
+const PYTHON_PROBE = 'import atta, numpy, sys; sys.stdout.write(atta.__version__)'
 const PYTHON_PROBE_TIMEOUT_MS = 20000
 
 /**
