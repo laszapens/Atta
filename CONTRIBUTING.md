@@ -48,7 +48,9 @@ The full suite takes about four minutes, mostly in the two solver tests.
 | B-rep / STEP & 2D drawings | `atta/brep.py`, `atta/drawing.py` |
 | image analysis | `atta/vision.py` |
 | Blender worker protocol & `refine_quad` | `atta/blender/worker.py`, `atta/blender/runtime.py` |
-| the public tool surface | `atta/agent/tools.py` (currently **15** tools; please don't add more lightly) |
+| core kernel, native export, preview & bevel policy | `atta/core/kernel.py`, `atta/core/export.py`, `atta/core/preview.py`, `atta/core/bevel_policy.py`, `atta/core/registry.py` |
+| 7 lazy Lego modules (`assembly`..`blender_studio`) | `atta/modules/*.py` & `atta/skills/*.md` (never import `atta.engine`!) |
+| the public tool surface | `atta/agent/tools.py` (**4 core tools** + 7 progressive module tools; keep core <= 4) |
 
 ## Blank-slate kernel & reusable designs (`ATTA-SEED v1`)
 
@@ -188,7 +190,7 @@ python3 -m atta --json model --spec '{"schema":"atta.spec/v3","name":"w",
 
 ## Tests
 
-- `ATTA_FAMILIES_STRICT=1 python3 -m pytest tests -q --tb=short` — full Python test suite (54 test modules across kernel, blank-slate ops, 2D sketches, 4-channel & micro-perception, solver, SE(3) assembly, `ATTA-SEED v1`, QuadMesh/SubD/sculpting, and Blender round-trip).
+- `ATTA_FAMILIES_STRICT=1 python3 -m pytest tests -q --tb=short` — full Python test suite (across `atta/core/`, blank-slate ops, 2D sketches, 4-channel & micro-perception, solver, SE(3) assembly, `ATTA-SEED v1`, QuadMesh/SubD/sculpting, `gauss-core` decoupling/E2E, and optional Blender round-trip).
 - `node plugin/test/smoke.mjs` — Node DSH plugin smoke suite (including manifest/shim parity).
 - `ATTA_FAMILIES_STRICT=1 python3 scripts/verify_seed_feasibility.py` — local bundled seed hub verification.
 - `python3 -m pytest tests/test_preview_visual.py -q` — needs Blender.

@@ -1,11 +1,11 @@
-# Atta 1.2.3beta — Antigravity Plugin
+# Atta 1.3.5beta (`gauss-core`) — Antigravity Plugin
 
 This directory holds the Antigravity plugin manifest template (`plugin.json`).
 The installer materializes a full Antigravity plugin folder (by default
-`~/.gemini/config/plugins/atta/`) containing:
+`~/.gemini/config/plugins/atta/` or `<workspace>/.agents/plugins/atta/`) containing:
 
 - `plugin.json` — copied from `plugins/antigravity/plugin.json`
-- `mcp_config.json` — stdio MCP entry with absolute `python`, `ATTA_ROOT`, `PYTHONPATH`
+- `mcp_config.json` — stdio MCP entry (`--profile core` by default) with absolute `python`, `ATTA_ROOT`, `PYTHONPATH`
 - `assets/logo.svg` — copied from `docs/assets/mark.svg`
 - `skills/atta/` — synced from `plugin/skills/atta/` (`SKILL.md` and `references/*.md`)
 

@@ -114,8 +114,9 @@ def test_showcase_delivery_roundtrip_and_manifest(showcase):
     assert len(scene.graph.nodes_geometry) == 4
     assert len(scene.geometry) == 4
     assert all(mesh.is_watertight for mesh in scene.geometry.values())
+    # glTF 2.0 is +Y up ([x, z, -y] from Atta's +Z up)
     assert scene.bounds * 1000 == pytest.approx(
-        np.array([[-30, -20, -5], [54, 20, 20]]), abs=1e-4)
+        np.array([[-30, -5, -20], [54, 20, 20]]), abs=1e-4)
 
 
 def test_showcase_delivery_respects_failed_verification(showcase):

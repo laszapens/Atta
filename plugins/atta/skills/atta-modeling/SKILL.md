@@ -1,9 +1,9 @@
 ---
 name: atta-modeling
-description: Use Atta 1.2.3beta through its twelve MCP tools for parametric 3D modeling, exact CAD, sampled NURBS, bounded fields, multi-part assemblies, bio morphology, 2D DXF/SVG drawings, measured inspection, verification and GLB/OBJ/STL/STEP delivery. Trigger when the user asks to create, edit, solve, assemble, inspect, validate or export a 3D model, or mentions Atta, CAD parts, mates, DOF, STEP, DXF, or "make it printable". For camera, texture or look work use the separate basid program.
+description: Use Atta 1.3.5beta (gauss-core) through its 4 core MCP tools (atta_model, atta_inspect, atta_deliver, atta_module) and 7 lazy Lego modules for zero-Blender parametric 3D modeling, exact CAD, NURBS/SubD, SDF sculpting, multi-part assemblies, 2D DXF/SVG drawings, measured inspection, native_numpy previews, verification, and GLB/3MF/STL/OBJ/STEP delivery. Trigger when the user asks to create, edit, solve, assemble, sculpt, inspect, validate, or export a 3D model.
 ---
 
-# Atta 1.2.3beta — modeling with receipts
+# Atta 1.3.5beta (`gauss-core`) — modeling with receipts
 
 This is the **ZCode routing stub**. The authoritative procedure lives in one place:
 
@@ -16,11 +16,12 @@ is specific to the ZCode/MCP host.
 
 ## The surface
 
-Twelve geometry MCP tools, named `mcp__atta__<verb>`:
+Four core MCP tools (`mcp__atta__<verb>`) in the default `core` profile:
 
-`atta_doctor` · `atta_catalog` · `atta_spec` · `atta_model` · `atta_variant`
-`atta_describe` · `atta_verify` · `atta_preview` · `atta_deliver` · `atta_run`
-`atta_conjure` · `atta_design`
+`atta_model` · `atta_inspect` · `atta_deliver` · `atta_module`
+
+Seven on-demand lazy Lego modules can be queried via `atta_module(action="skill"|"call"|"enable")`:
+`assembly` (`atta_assembly`) · `solver` (`atta_solve`) · `sculpt` (`atta_sculpt`) · `perception` (`atta_perceive`) · `seeds` (`atta_seed`) · `design` (`atta_design`) · `blender_studio` (`atta_studio`).
 
 Same verbs, arguments and envelopes as the DSH plugin — both are shells over the
 one Python engine. `atta_conjure` invents a plausible build from a semantic label

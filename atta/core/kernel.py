@@ -249,8 +249,20 @@ def load_model_with_parts(
         finish = rec.get("finish") or normalize_finish(
             spec_obj.get("finish"), material=spec_obj.get("material")
         )
-        part_meshes = (built.get("assembly") or {}).get("part_meshes")
-        return rec, built["mesh"], finish, part_meshes
+        raw_pm = built.get("part_meshes") or (built.get("assembly") or {}).get("part_meshes")
+        parts_out: Any = raw_pm
+        if isinstance(raw_pm, Mapping):
+            part_objs = built.get("parts") or {}
+            parts_out = []
+            for pid, pmesh in raw_pm.items():
+                pobj = part_objs.get(pid) if isinstance(part_objs, Mapping) else None
+                pmat = getattr(pobj, "material", None) if pobj is not None else None
+                parts_out.append({
+                    "id": str(pid),
+                    "mesh": pmesh,
+                    "material": pmat or spec_obj.get("material"),
+                })
+        return rec, built["mesh"], finish, parts_out
 
     if c["kind"] == "recipe":
         recipes = importlib.import_module("atta.recipes")
@@ -504,6 +516,7 @@ def _commit_graph(
         "name": record["name"],
         "kind": kind,
         "facts": record["facts"],
+        "metrics": record["metrics"],
         "bbox_mm": record["metrics"].get("bbox_mm"),
         "volume_mm3": record["metrics"].get("volume_mm3"),
         "topology": record["metrics"].get("topology"),
@@ -562,7 +575,7 @@ def model(
                 path="spec",
                 fix="pass spec={'points': ..., 'segments': ..., 'constraints': ...}",
             )
-        solved = sketch2d.diagnose_sketch(dict(sketch_obj))
+        solved = sketch2d.solve_sketch(dict(sketch_obj), include_ascii=True)
         return jsonable({"op": "sketch", **solved, "ms": _ms(t0)})
 
     # Resolve base spec (either passed directly or loaded from model_id / last)
@@ -1111,13 +1124,26 @@ def inspect(
         "status": status,
         "model_id": rec["model_id"],
         "name": rec.get("name"),
+        "model": {
+            "model_id": rec["model_id"],
+            "name": rec.get("name"),
+            "kind": rec.get("kind"),
+            "spec_hash": rec.get("spec_hash"),
+            "mesh_hash": rec.get("mesh_hash"),
+            "material": rec.get("material"),
+            "quality": rec.get("quality"),
+        },
         "facts": facts_card,
+        "geometry": jsonable(mesh.meta),
+        "metrics": rec.get("metrics"),
         "verify": ver_out,
         "probes": probe_out,
         "diff": diff_out,
         "preview": preview_out,
         "ms": _ms(t0),
     }
+    if rec.get("kind") == "assembly" or rec.get("assembly"):
+        out["assembly"] = jsonable(rec.get("assembly"))
     if ver_out:
         out["verdict"] = ver_out.get("verdict")
     if images:
@@ -1188,6 +1214,7 @@ def deliver(
     out_path.mkdir(parents=True, exist_ok=True)
 
     files: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
     images: list[dict[str, Any]] = []
 
     if core_formats:
@@ -1211,24 +1238,30 @@ def deliver(
                 entry.setdefault("format", str(fmt_key))
                 entry.setdefault("ok", True)
                 files.append(entry)
+                if entry.get("format") == "step" and entry.get("omitted"):
+                    for om in entry.get("omitted") or []:
+                        if isinstance(om, Mapping):
+                            errors.append({"format": "step", **jsonable(om)})
         else:
             for row in raw_files:
                 entry = jsonable(row) if isinstance(row, Mapping) else {"path": str(row)}
                 entry.setdefault("ok", True)
                 files.append(entry)
+                if entry.get("format") == "step" and entry.get("omitted"):
+                    for om in entry.get("omitted") or []:
+                        if isinstance(om, Mapping):
+                            errors.append({"format": "step", **jsonable(om)})
         raw_errs = exp_res.get("errors") or {}
         if isinstance(raw_errs, Mapping):
             for fmt_key, err_obj in raw_errs.items():
-                files.append({
+                errors.append({
                     "format": str(fmt_key),
-                    "ok": False,
                     "error": jsonable(err_obj),
                 })
         elif isinstance(raw_errs, list):
             for err_obj in raw_errs:
                 entry = jsonable(err_obj) if isinstance(err_obj, Mapping) else {"error": str(err_obj)}
-                entry["ok"] = False
-                files.append(entry)
+                errors.append(entry)
 
     if blend_wanted or studio_render:
         studio = importlib.import_module("atta.modules.blender_studio")
@@ -1239,7 +1272,11 @@ def deliver(
                 "name": stem,
             })
             for row in b_res.get("files") or []:
-                files.append(jsonable(row))
+                entry = jsonable(row)
+                if entry.get("ok") is False:
+                    errors.append(entry)
+                else:
+                    files.append(entry)
         if studio_render:
             r_res = studio.dispatch("render", {
                 "model_id": rec["model_id"],
@@ -1248,8 +1285,19 @@ def deliver(
             })
             images.extend(_extract_image_list(r_res))
 
-    errors = [f for f in files if f.get("ok") is False]
     bevel_info = _check_bevel(finish)
+
+    step_row = next((f for f in files if f.get("format") == "step" and f.get("ok") is not False), None)
+    brep_summary = None
+    if step_row is not None and (
+        step_row.get("volume_mm3") is not None or step_row.get("engine") is not None
+    ):
+        brep_summary = {
+            "volume_mm3": step_row.get("volume_mm3"),
+            "engine": step_row.get("engine"),
+            "ops": step_row.get("ops"),
+        }
+    backend_tag = "brep+mesh" if step_row is not None else "native"
 
     manifest = {
         "schema": SCHEMA_DELIVER,
@@ -1286,6 +1334,7 @@ def deliver(
     out: dict[str, Any] = {
         "status": status,
         "model_id": rec["model_id"],
+        "backend": backend_tag,
         "files": files,
         "errors": errors,
         "manifest_path": str(mpath),
@@ -1294,9 +1343,43 @@ def deliver(
         "bevel_policy": bevel_info,
         "ms": _ms(t0),
     }
+    if brep_summary is not None:
+        out["brep"] = brep_summary
     if images:
         out["images"] = images
     return out
+
+
+def catalog(verbose: bool = False) -> dict[str, Any]:
+    """Return kernel capability catalog (blank-slate ops, materials, formats, modules)."""
+    from atta import assembly as _asm
+    from atta import features, materials, recipes
+    from . import export as _export_mod
+    from .preview import PREVIEW_MODES
+
+    if verbose:
+        features.load_all_ops()
+    feats = (
+        {k: dict(v) for k, v in features.FEATURE_OPS.items()}
+        if verbose
+        else sorted(features.FEATURE_OPS.keys())
+    )
+    mats = (
+        materials.catalog() if hasattr(materials, "catalog") else sorted(materials.PRESETS.keys())
+    )
+    return {
+        "version": VERSION,
+        "codename": CODENAME,
+        "kernel_mode": "blank_slate",
+        "recipes": [r.id for r in recipes.all_recipes()],
+        "features": feats,
+        "materials": mats,
+        "mates": sorted(_asm.MATE_TYPES),
+        "formats": list(_export_mod.ALL_FORMATS),
+        "native_formats": list(_export_mod.NATIVE_MESH_FORMATS),
+        "preview_modes": list(PREVIEW_MODES),
+        "modules": REGISTRY.list_modules(),
+    }
 
 
 # --------------------------------------------------------------------------- #

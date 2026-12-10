@@ -1,6 +1,6 @@
 # Core Skill (`core` profile — 4 Tools)
 
-Zero-Blender parametric CAD & SDF core (`1.3.5alpha0`, `gauss-core`). Public units: **mm + deg**, `+Z` up, base `z=0`. Blank-slate kernel (`recipes == []`).
+Zero-Blender parametric CAD & SDF core (`1.3.5beta`, `gauss-core`). Public units: **mm + deg**, `+Z` up, base `z=0`. Blank-slate kernel (`recipes == []`).
 
 ## 1. `atta_model` — Build, Patch, Validate, Sketch
 - `op`: `"build"` (default) | `"validate"` | `"preflight"` | `"sketch"`

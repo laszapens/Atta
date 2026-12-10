@@ -66,7 +66,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url)) // .../plugin/lib
 const NL = String.fromCharCode(10)
-const VERSION = '1.3.2-beta.0'
+const VERSION = '1.3.5-beta.0'
 const PLUGIN_NAME = '@atta/dsh-atta'
 const DIAGNOSTIC_TOOL = 'atta_plugin_status'
 

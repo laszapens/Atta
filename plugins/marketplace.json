@@ -1,18 +1,18 @@
 {
   "name": "dev-atta-local",
-  "description": "Local development marketplace for the Atta 1.3.2beta (sculpt-prism) blank-slate CAD & sculpting plugin.",
+  "description": "Local development marketplace for the Atta 1.3.5beta (gauss-core) zero-Blender modular CAD & sculpting plugin.",
   "plugins": [
     {
       "name": "atta",
       "source": "./atta",
-      "version": "1.3.2-beta.0",
-      "description": "Atta 1.3.2beta (sculpt-prism) blank-slate parametric CAD & sculpting kernel: 77 pure geometry ops, true Quad SubD + semi-sharp creases, Scheme 4 sparse SDF sculpting, STM/laser/zebra micro-perception, 2.5D surface canvas, 20-mate SE(3) assembly, and 15 geometry tools.",
-      "displayName": "Atta 1.3.2beta",
+      "version": "1.3.5-beta.0",
+      "description": "Atta 1.3.5beta (gauss-core) zero-Blender modular parametric CAD & sculpting kernel: 4-tool progressive MCP, native GLB/3MF/STL/OBJ + analytic STEP/DXF/SVG export, zero-Blender native_numpy previews, B-Rep/SDF bevel discipline, 77 pure geometry ops, 20-mate SE(3) assembly, and 7 lazy Lego modules.",
+      "displayName": "Atta 1.3.5beta",
       "displayName_i18n": {
-        "zh-CN": "Atta 1.3.2beta 曲面雕刻与白板建模内核"
+        "zh-CN": "Atta 1.3.5beta 零 Blender 模块化 CAD 内核"
       },
       "description_i18n": {
-        "zh-CN": "面向 LLM 的白板参数化 CAD 与曲面雕刻内核：77 纯几何算子、真四边半锐化 SubD、局部稀疏 SDF 雕刻、STM/激光曲率/斑马纹微距感知、2.5D 表面画布与 20 副闭环 SE(3) 装配。"
+        "zh-CN": "面向 LLM 的零 Blender 模块化参数化 CAD 与雕刻内核：4 工具渐进式 MCP、原生 GLB/3MF/STL/OBJ 与 STEP/DXF/SVG 导出、原生预览渲染、B-Rep/SDF 倒角铁律与 7 个按需乐高模块。"
       },
       "category": "developer-tools"
     }

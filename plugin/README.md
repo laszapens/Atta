@@ -1,15 +1,12 @@
 # @atta/dsh-atta
 
-Atta 1.2.3beta 的 DSH 插件（无头建模）。插件本身不包含几何内核，只是把 Atta 的 12 个命令
+Atta 1.3.5beta (`gauss-core`) 的 DSH 插件（零 Blender 模块化内核）。插件本身不包含几何内核，只是把 Atta 的工具接口
 包装成 DSH 工具（`atta_*`），所有几何计算都交给 Atta 引擎：
 
-- recipe / Spec v3 / feature graph -> numpy geometry -> Blender finish
-- 结构事实：bbox、体积、质心、拓扑、壁厚、曲率、ray/silhouette/section/clearance 探针
+- recipe / Spec v3 / feature graph -> numpy/manifold3d geometry -> 原生导出（GLB/3MF/STL/OBJ/STEP/DXF/SVG）或可选 `blender_studio`
+- 结构事实：bbox、体积、质心、拓扑、壁厚、曲率、ray/silhouette/section/clearance 探针与原生 `native_numpy` 多视图诊断图
 - 三态 verify（`pass | degraded | fail`）+ receipt + `issues[].fix`
-- 参数采样 / targets 约束求解 / Pareto / fit（`atta_variant`）
-- 交付 gate：verify 通过后导出 GLB/OBJ/STL/BLEND（图形子集另有 STEP）+ manifest
-- 视觉：按零件材质、摄影棚灯光、微距 focus、normal/depth/id/curvature/deviation 通道
-- 外观（贴图/相机）由独立的 basid 程序负责；Atta 只导出几何 GLB
+- 7 个按需懒加载乐高模块：`assembly`、`solver`、`sculpt`、`perception`、`seeds`、`design`、`blender_studio`
 
 ## 几条实现约定
 

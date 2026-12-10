@@ -1,24 +1,27 @@
 # Architecture
 
-> Blender-backed. LLM-native. Blank-slate geometry kernel + hard receipts (`v1.3.2beta` `sculpt-prism`).
+> Zero-Blender modular core (`v1.3.5beta` `gauss-core`). LLM-native. Blank-slate geometry kernel + hard receipts. See [V1.3.5_ARCHITECTURE.md](V1.3.5_ARCHITECTURE.md) for the v1.3.5 module & MCP breakdown.
 
 ## 1. The product decision
 
 Atta is the agent-facing parametric CAD & sculpting kernel of this repository. The design keeps
 the ideas that survived contact with real work:
 
-* a small number of semantic verbs (**15** tools covering modeling, solving, 4-channel & micro-perception, SE(3) assembly, local seeds, and sparse SDF sculpting);
+* a minimal progressive MCP surface (**4 core tools** `atta_model`, `atta_inspect`, `atta_deliver`, `atta_module` ~1,000 schema tokens + **7 on-demand lazy Lego modules** via `atta_module`);
+* a **zero-Blender core (`atta/core/`)**: modeling, metrology, 3-state verification, `native_numpy` PNG previews (`quad`, `zebra`, `curvature`, `normal`, `depth`, `matcap`), and `.glb`/`.3mf`/`.stl`/`.obj`/`.step`/`.dxf`/`.svg_drawing` export run 100% in Python without Blender;
+* the **No-Mesh-Bevel Iron Law** (`atta/core/bevel_policy.py`): generic `finish.bevel_mm` mesh beveling is skipped in core; hard-surface parts use B-Rep `fillet`/`chamfer`, organic parts use SDF transitions;
 * a **blank-slate kernel** (`0` hard-coded built-in recipes) paired with **52 verified local `ATTA-SEED v1` seeds** (`seeds/`);
 * a declarative Spec v3 (`graph` / `assembly` / runtime `recipe`) that deterministically rebuilds the model;
 * **Ruler / Authoring separation**: pure `(M, 3)` triangle `Mesh` for exact metrology, `manifold3d` booleans, and `canonical_hash`, paired with true `QuadMesh` / DeRose semi-sharp SubD / `QuadAsset` for authoring and round-trip verified export;
 * facts measured from geometry and non-visual/micro-perception, never inferred from renders;
 * a three-state verification gate with a receipt (`pass` / `degraded` / `fail`);
 * assumptions recorded separately from measurements;
-* an optional persistent Blender worker for finish, studio render, OpenVDB/QuadriFlow `refine_quad`, and export.
+* an optional lazy Blender module (`atta/modules/blender_studio.py`) strictly isolated for `.blend`, cinema EEVEE/Cycles studio renders, and OpenVDB/QuadriFlow `refine_quad`.
 
 It deliberately drops:
 
-* an ungrouped flat op surface as the agent interface (**77** graph ops sit behind **15** semantic verbs);
+* an ungrouped flat op surface as the agent interface (**77** graph ops sit behind **4 core tools + 7 lazy modules**);
+* generic triangle-mesh beveling (`finish.bevel_mm`);
 * GUI-mimicking click/selection scripts;
 * global `params.json` shared across projects;
 * model state that cannot be rebuilt from a spec;
@@ -31,10 +34,15 @@ It deliberately drops:
 ┌───────────────────────────────────────────────────────────────────────────┐
 │ agent hosts: Antigravity · ZCode MCP · DSH plugin · Claude · Cursor · HTTP│
 ├───────────────────────────────────────────────────────────────────────────┤
-│ agent/tools.py — 15 tool contracts (single source of truth)               │
+│ agent/tools.py & agent/mcp.py — 4 core MCP tools + dynamic list_changed   │
 ├───────────────────────────────────────────────────────────────────────────┤
-│ engine.py — doctor/catalog/spec/model/variant/describe/verify/preview/    │
-│             deliver/run/conjure/design/assembly/seed/sculpt               │
+│ core/ (`atta-core`, zero Blender):                                        │
+│   kernel · export (GLB/3MF/STL/OBJ/STEP/DXF/SVG) · preview (native_numpy) │
+│   bevel_policy · registry (5 profiles, 7 lazy modules, atta/skills/)      │
+├───────────────────────────────────────────────────────────────────────────┤
+│ modules/ (7 on-demand lazy Lego modules, zero eager imports):             │
+│   assembly · solver · sculpt · perception · seeds · design · blender_studio│
+│ engine.py — thin (<300-line) backwards-compatibility facade               │
 ├───────────────────────────────────────────────────────────────────────────┤
 │ spec.py — validate / preflight / propose / compile / patch / sketch / hash│
 │ seeds.py · seed_hub.py — ATTA-SEED v1 local CAS hub (52 bundled seeds)    │
@@ -55,34 +63,32 @@ It deliberately drops:
 │   (20 industrial mates, sparse Lie SE(3) solver, sweep/tolerance/contact) │
 ├───────────────────────────────────────────────────────────────────────────┤
 │ blender: runtime · worker · finish · textures · materials                 │
-│   (bpy only here; finish, render, evaluate, refine_quad, export)          │
+│   (bpy only here; optional studio plugin via modules/blender_studio.py)   │
 ├───────────────────────────────────────────────────────────────────────────┤
 │ state.py — models.json, content-addressed artifacts                       │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
 
-Rule: **bpy never leaks upward**. Geometry, sculpting, measurement, perception, and verdicts are computable
-without opening Blender. Blender is the optional finishing/rendering/QuadriFlow/export backend.
+Rule: **bpy never leaks upward**. Geometry, sculpting, measurement, perception,
+`native_numpy` previews, `.glb`/`.3mf`/`.stl`/`.obj`/`.step`/`.dxf`/`.svg_drawing`
+export, and verdicts are 100% computable without Blender. Blender is strictly isolated
+inside optional `blender_studio`.
 
-## 3. The fifteen geometry tools
+## 3. Core 4 Tools + 7 Lazy Module Tools
 
-| tool | question it answers |
-|---|---|
-| `atta_doctor` | is the engine healthy, and what can it do? |
-| `atta_catalog` | which ops (77), materials (53), views/formats and runtime recipes exist, with schemas? |
-| `atta_spec` | is this spec valid (`validate`/`preflight`/`propose`/`compile`/`patch`/`sketch`/`schema`); what defaults were assumed? |
-| `atta_model` | build or refine a model (`graph`, `assembly`, or runtime `recipe`); return id + facts |
-| `atta_variant` | sample, solve targets/constraints (incl. `kind="graph"` & assemblies), RBF/SLSQP/NSGA-II Pareto |
-| `atta_describe` | measure + 4-channel perceive: facts, probes, SEM/X-Ray CT, BVH radar/sonar, pheromone Reeb skeleton, trace, 2D+3D diff |
-| `atta_verify` | pass / degraded / fail, with a receipt |
-| `atta_preview` | studio/catalog/dark/clay/diagnostic images + image analysis (needs Blender) |
-| `atta_deliver` | verify, export GLB/OBJ/STL/BLEND, 2D DXF/SVG drawings, analytic STEP subset, manifest |
-| `atta_run` | run a multi-step pipeline in one call |
-| `atta_conjure` | invent a build plan from an archetype, with provenance |
-| `atta_design` | design/process constraints (`stability`, `printability`, `moldability`, `machinability`), separate from geometry validity |
-| `atta_assembly` | advanced SE(3) assembly analysis & repair (`mass_properties`, `sweep_motion`, `tolerance_stack`, `seat_contact`, `resolve_collisions`) |
-| `atta_seed` | local `ATTA-SEED v1` seed hub (`search`, `inspect`, `sprout`, `eject`, `distill`, `gate`, `stats`, `delete`, `rebuild_index`); auto-mounts 52 bundled seeds |
-| `atta_sculpt` | Scheme 4 local ROI sparse SDF sculpting (`freeze_ports`, semantic `tag` diffusion), STM/laser/50ms MatCap-Zebra micro-perception, 2.5D canvas sculpting, and `QuadAsset` + Blender OpenVDB/QuadriFlow round-trip verification |
+| tool | role | question it answers |
+|---|---|---|
+| `atta_model` | core | build, patch, validate, preflight, propose, compile, or solve a 2D sketch from Spec v3 |
+| `atta_inspect` | core | measure facts, run 3-state `verify`, run probes/3D diff, and render zero-Blender `native_numpy` PNGs |
+| `atta_deliver` | core | verify-gated native export (`.glb`/`.3mf`/`.stl`/`.obj`/`.step`/`.dxf`/`.svg_drawing`) or `.blend`/`studio_render` |
+| `atta_module` | core | list/switch profiles (`core`/`mechanical`/`sculpt`/`studio`/`full`), read `atta/skills/<m>.md`, call/enable modules, `doctor` |
+| `atta_assembly` | lazy (`assembly`) | 20 mates, SE(3) solve, `mass_properties`, `sweep_motion`, `tolerance_stack`, `seat_contact`, `resolve_collisions` |
+| `atta_solve` | lazy (`solver`) | sample & solve targets/constraints (RBF/SLSQP/COBYLA/NSGA-II Pareto) |
+| `atta_sculpt` | lazy (`sculpt`) | Scheme 4 sparse SDF sculpting, STM/laser/50ms optical `micro_scan`, 2.5D canvas, `QuadAsset` |
+| `atta_perceive` | lazy (`perception`) | 4-channel non-visual perception (`sem_xray`, BVH `radar`, pheromone Reeb skeleton), `trace`, `compare` |
+| `atta_seed` | lazy (`seeds`) | local `ATTA-SEED v1` seed hub (`search`, `inspect`, `sprout`, `eject`, `distill`, `gate`, `stats`); 52 bundled seeds |
+| `atta_design` | lazy (`design`) | design/DFM rules (`stability`, `printability`, `moldability`, `machinability`) & `conjure` |
+| `atta_studio` | lazy (`blender_studio`) | optional Blender EEVEE/Cycles renders, `.blend` export, and OpenVDB/QuadriFlow `refine_quad` |
 
 ## 4. Spec v3
 
@@ -375,8 +381,9 @@ Assembly loop:
 spec(kind=assembly) -> model -> describe(dof) -> verify(mates/collisions) -> deliver
 ```
 
-Draft geometry is pure numpy. Final geometry is evaluated through Blender
-modifiers before verify, so the verdict sees bevels and smoothing.
+Draft geometry, metrology, `native_numpy` previews, and `.glb`/`.3mf`/`.stl`/`.obj`/`.step`/`.dxf`/`.svg_drawing`
+deliverables are 100% pure Python/NumPy (`atta/core/`). Optional Blender finishing/studio
+rendering runs only when `blender_studio` is explicitly invoked.
 
 ## 13. Non-goals
 

@@ -25,7 +25,7 @@ _CHANNEL_ALIASES = {
 
 def _normalize_channels(raw: Any):
     if raw is None:
-        return "all"
+        return None
     if isinstance(raw, str):
         parts = [p.strip().lower() for p in raw.split(",") if p.strip()]
         if not parts:

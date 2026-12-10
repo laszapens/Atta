@@ -35,18 +35,20 @@ intent, stable ids, measured facts, and actionable errors**.
    Inferring a default is allowed; pretending it was measured is not. The
    ledger separates `basis: design_default` from measured facts.
 
-8. **Fast loop and slow loop are different products.**
-   Draft geometry is numpy, sub-second. Final geometry goes through Blender
-   modifiers, render, and verify. Do not pay the slow loop for a shape idea.
+8. **Fast zero-Blender loop vs optional studio loop.**
+   Modeling, verification, `native_numpy` previews (`quad`, `zebra`, `curvature`,
+   `normal`, `depth`, `matcap`), and `.glb`/`.3mf`/`.stl`/`.obj`/`.step`/`.dxf`/`.svg_drawing`
+   export all run in Python without Blender. Optional EEVEE/Cycles cinema renders
+   and `.blend` export live in the lazy `blender_studio` module.
 
 9. **The interface is honest about uncertainty.**
    `exact: false` on sampled wall/clearance/curvature. `degraded` is a real
    verdict, not a soft pass. `deliver` refuses it unless a human says otherwise.
 
 10. **One source of truth per surface.**
-    Fifteen tools in `agent/tools.py`; one spec in `spec.py`; one verify in
-    `verify.py`; one local seed hub in `seed_hub.py`; one Blender worker. Host
-    adapters are shells, not forks.
+    Four core tools + 7 lazy Lego modules in `agent/tools.py` & `core/registry.py`;
+    one spec in `spec.py`; one verify in `verify.py`; one local seed hub in `seed_hub.py`;
+    one native exporter in `core/export.py`. Host adapters are shells, not forks.
 
 ## Anti-patterns explicitly rejected
 
@@ -64,17 +66,16 @@ intent, stable ids, measured facts, and actionable errors**.
 ## The intended agent loop
 
 ```
-catalog / seed(search)          what ops and verified local seeds exist?
-spec(propose / sketch)          check constraints, defaults, and 2D sketch DOF
-model(draft) / seed(sprout)     give me a shape and a fact card
-describe(perceive=true)         4-channel non-visual views/CT/radar/skeleton
-describe(trace=true)            how was it built, step by step?
-describe(compare_to=<id>)       what changed? silhouette IoU + 3D chamfer/IoU
-model(patches=...)              change one thing, not the world
-sculpt(op="sculpt"/"micro_scan") optional local ROI SDF sculpt + STM/laser/zebra check
-verify                          is it actually a solid, within constraints?
-preview                         let me look, knowing this is judgement
-deliver                         export + manifest + receipt
+atta_module(action="skill", ...)    read compact module skill docs on demand
+atta_model(op="validate"|"sketch")  check constraints, defaults, and 2D sketch DOF
+atta_model(spec=...)                build Spec v3 graph/assembly -> model_id + facts
+atta_inspect(verify=true, preview=true, preview_modes=["quad","zebra","curvature"])
+                                    measure, 3-state verify, native_numpy PNGs
+atta_inspect(compare_to=<id>)       what changed? 3D chamfer/Hausdorff/IoU diff
+atta_model(model_id=..., patches=...) patch one thing, not the world
+atta_module(action="call", ...)     optional lazy module (assembly/solver/sculpt/perception/seeds/design)
+atta_deliver(formats=["glb","3mf","stl","step","dxf","svg_drawing"])
+                                    verify-gated zero-Blender export + manifest
 ```
 
 The model is allowed to stop after any line. The artifact at each line is

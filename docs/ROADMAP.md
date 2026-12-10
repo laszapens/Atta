@@ -1,24 +1,25 @@
-# Roadmap — from foundation to `sculpt-prism` (`v1.3.2beta`)
+# Roadmap — from foundation to `gauss-core` (`v1.3.5beta`)
 
-Atta evolved from the v1.2 public foundation into a blank-slate parametric CAD,
-SE(3) assembly, local seed hub, and sparse SDF sculpting kernel. The phases
-below record what is done and what is explicitly next, so a reader can tell
-shipped capability from aspiration.
+Atta evolved from the v1.2 public foundation into a zero-Blender, modular
+parametric CAD, SE(3) assembly, local seed hub, and sparse SDF sculpting kernel.
+The phases below record what is done and what is explicitly next, so a reader can
+tell shipped capability from aspiration.
 
-## Current baseline (`v1.3.2beta` — `sculpt-prism`)
+## Current baseline (`v1.3.5beta` — `gauss-core`)
 
 | Dimension | State | Evidence |
 |---|---|---|
-| Geometry & Surface/Sculpt | strong | blank-slate kernel (`0` built-in core recipes) + **52** bundled `ATTA-SEED v1` local seeds; **77** pure geometry ops (incl. 13 engineering ops, native 21-constraint 2D sketch solver, DeRose semi-sharp Catmull-Clark `subd_cage`, Bicubic Coons / cubic Gordon / guide-rail `loft_spline` / `curve_network`, adaptive NURBS + `stitch_patches`, Scheme 4 local ROI 8×8×8 sparse SDF `sculpt_field`, 2.5D `canvas_sculpt`, `surface_displace`); boolean via `manifold3d` |
-| Verification | strong | three-state receipt; topology, SIR/DangEL/FluxEE, wall, dihedral, curvature, constraints + `mesh_agreement`; `roundtrip_verify` (3D Hausdorff/Chamfer/IoU + `port_drift_check`) for QuadAsset/Blender refinement; 4-stage `seed_gate` for seeds |
+| Zero-Blender Core & Export | strong | `atta/core/` (`kernel`, `export`, `preview`, `bevel_policy`, `registry`); native `.glb`/`.3mf`/`.stl`/`.obj`/`.dxf`/`.svg_drawing` + optional OCCT `.step` without Blender; `native_numpy` PNG previews (`quad`, Class-A `zebra`, `curvature`, `normal`, `depth`, `matcap`) in tens of ms |
+| Geometry & Surface/Sculpt | strong | blank-slate kernel (`0` built-in core recipes) + **52** bundled `ATTA-SEED v1` local seeds; **77** pure geometry ops; No-Mesh-Bevel Iron Law (`fillet`/`chamfer` B-Rep vs SDF blends); DeRose semi-sharp SubD, Coons/Gordon/loft_spline/curve_network, adaptive NURBS, Scheme 4 sparse SDF `sculpt_field`, 2.5D `canvas_sculpt`; boolean via `manifold3d` |
+| Verification | strong | three-state receipt; topology, SIR/DangEL/FluxEE, wall, dihedral, curvature, constraints + `mesh_agreement`; `roundtrip_verify` (3D Hausdorff/Chamfer/IoU + `port_drift_check`) for QuadAsset; 4-stage `seed_gate` for seeds |
 | Engineering | strong | bbox/volume/wall/clearance/interference, 3D Chamfer/Hausdorff/IoU diff, 2D DXF/SVG drawings, `stability`/`printability`/`moldability`/`machinability` design rules, `mass_properties`, `sweep_motion`, `tolerance_stack` (WC/RSS/Monte Carlo), `seat_contact`, `resolve_collisions` |
-| Interoperability | strong (subset) | analytic STEP via `build123d`/OCCT (exact graph subset + solved assembly STEP compounds), 2D DXF/SVG drawings, real Quad `.obj`/`.glb`/`.blend` + Blender OpenVDB/QuadriFlow `refine_quad`; mesh-only ops fail STEP with a `fix`, never a fake STEP |
-| Agent UX | strong | **15** semantic verbs (`atta_*`, adding `atta_assembly`, `atta_seed`, `atta_sculpt`); MCP / Antigravity / ZCode / DSH / HTTP; `fix` on every failure; `patch`/`preflight`/`sketch` spec ops |
-| Spatial & Micro Perception | strong | 4-channel non-visual perception (SEM/X-Ray CT, BVH radar/cavity sonar/FFT symmetry, tri-axis pheromone Reeb skeleton, assembly perception) + scientific micro-perception (STM contact microscope, 3D laser curvature comb, 50ms headless MatCap clay & Class-A Zebra optical scanner) |
-| Parameter Solving | strong | algebraic pre-solver, adaptive RBF surrogate, LHS, compass, Nelder-Mead, differential evolution, constrained SLSQP/COBYLA, LM, true NSGA-II Pareto + knee; first-class blank-slate `kind="graph"`, perceptual metrics, and assembly `part.param` solving |
-| Assembly | strong | parts, oriented ports, deterministic `attach`, nested `subassembly`, **20** industrial mate types, sparse Lie-algebra SE(3) closed-loop solver, Jacobian-rank DOF, AABB broadphase, boolean interference, `atta_assembly` kinematic/tolerance/repair suite |
-| Local Seed Hub | strong (local) | `ATTA-SEED v1` content-addressed CAS store, dual-segment `AS1:...` DNA codec, bilingual BM25/codon/12-D shape similarity search, `$seed` macro composition, 52 bundled verified seeds (`seeds/`) |
-| Visual | strong | per-part PBR materials (53), studio/catalog/dark/clay presets, focus macro, normal/depth/id/curvature/deviation passes, Zone/CIELAB/colourfulness/key-fill image analysis |
+| Interoperability | strong (subset) | analytic STEP via `build123d`/OCCT (exact graph subset + solved assembly STEP compounds), native `.glb`/`.3mf`/`.stl`/`.obj`, 2D DXF/SVG drawings, real Quad `.obj`/`.glb` + optional Blender `blender_studio` OpenVDB/QuadriFlow `refine_quad`; mesh-only ops fail STEP with a `fix`, never a fake STEP |
+| Agent UX & Progressive MCP | strong | **4 core tools** (`atta_model`, `atta_inspect`, `atta_deliver`, `atta_module`, ~1k tokens) + **7 lazy Lego modules** (`assembly`, `solver`, `sculpt`, `perception`, `seeds`, `design`, `blender_studio`) with `notifications/tools/list_changed`, `llms.txt`, and `atta/skills/<m>.md`; MCP / Antigravity / ZCode / DSH / HTTP |
+| Spatial & Micro Perception | strong | 4-channel non-visual perception (`perception`) + scientific micro-perception (`sculpt` `micro_scan`: STM contact microscope, 3D laser curvature comb, 50ms headless MatCap & Zebra optical scanner) |
+| Parameter Solving | strong | algebraic pre-solver, adaptive RBF surrogate, LHS, compass, Nelder-Mead, differential evolution, constrained SLSQP/COBYLA, LM, true NSGA-II Pareto + knee (`solver` module) |
+| Assembly | strong | parts, oriented ports, deterministic `attach`, nested `subassembly`, **20** industrial mate types, sparse Lie-algebra SE(3) closed-loop solver, Jacobian-rank DOF, AABB broadphase, boolean interference (`assembly` module) |
+| Local Seed Hub | strong (local) | `ATTA-SEED v1` content-addressed CAS store, dual-segment `AS1:...` DNA codec, bilingual BM25/codon/12-D shape similarity search, `$seed` macro composition, 52 bundled verified seeds (`seeds` module) |
+| Visual | strong | `native_numpy` zero-Blender diagnostics + per-part PBR materials (53) + optional `blender_studio` EEVEE/Cycles studio/catalog/dark/clay presets and Zone/CIELAB image analysis |
 
 ## Phase 1 — foundation (`v1.2.x`, done)
 
@@ -136,6 +137,21 @@ the render round-trip from the shape-iteration loop. `verify` remains the gate.
    `QuadAsset` + Blender OpenVDB/QuadriFlow `refine_quad` with mandatory
    `roundtrip_verify` behind **`atta_sculpt`**. See
    [RELEASE-1.3.2beta.md](RELEASE-1.3.2beta.md).
+
+## Phase 5 — `gauss-core`: zero-Blender modular core & 4-tool progressive MCP (`v1.3.5beta`, done)
+
+9. **Zero-Blender Native Core (`atta/core/`).**
+   Replaced the ~3,900-line `engine.py` monolith with modular `atta/core/`
+   (`kernel.py`, `export.py`, `preview.py`, `bevel_policy.py`, `registry.py`) and
+   a <300-line thin compatibility facade in `engine.py`. Native `.glb`/`.3mf`/`.stl`/`.obj`
+   export + `native_numpy` PNG previews (`quad`, `zebra`, `curvature`, `normal`,
+   `depth`, `matcap`) run with zero Blender; `blender_studio` is strictly lazy and optional.
+10. **4-Tool Progressive MCP & 7 Decoupled Lego Modules (`atta/modules/`).**
+    Compressed default `--profile core` to 4 tools (`atta_model`, `atta_inspect`,
+    `atta_deliver`, `atta_module`, <4,200 schema chars, zero leaked heavy imports),
+    added `capabilities.tools.listChanged = True` + live `notifications/tools/list_changed`,
+    enforced the No-Mesh-Bevel Iron Law, and shipped `llms.txt`, `SKILL.md`, and 8
+    on-demand module skills (`atta/skills/`). See [RELEASE-1.3.5beta.md](RELEASE-1.3.5beta.md).
 
 ## Next — scale, polish & ecosystem
 

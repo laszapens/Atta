@@ -705,6 +705,7 @@ def quadric_decimate(mesh: Mesh, target_faces: int, *, max_error=None,
                 else:
                     low = mid
         if best[1] >= len(mesh.faces):
+            report["surface_error_bound"] = 0.0
             return finish(mesh, "no_reduction_within_budget")
         raw = best[0].to_mesh64()
         result = Mesh(np.asarray(raw.vert_properties)[:, :3] + origin,

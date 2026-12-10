@@ -12,6 +12,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
+from . import verify as verifymod
 from .core import export as _export_mod
 from .core import kernel as _kernel
 
@@ -42,32 +43,7 @@ def doctor(deep: bool = False) -> dict[str, Any]:
 
 
 def catalog(verbose: bool = False) -> dict[str, Any]:
-    from . import assembly as _asm
-    from . import features, materials, recipes
-    from .core.preview import PREVIEW_MODES
-    from .core.registry import REGISTRY
-
-    if verbose:
-        features.load_all_ops()
-    feats = (
-        {k: dict(v) for k, v in features.FEATURE_OPS.items()}
-        if verbose
-        else sorted(features.FEATURE_OPS.keys())
-    )
-    mats = (
-        materials.catalog() if hasattr(materials, "catalog") else sorted(materials.PRESETS.keys())
-    )
-    return {
-        "kernel_mode": "blank_slate",
-        "recipes": [r.id for r in recipes.all_recipes()],
-        "features": feats,
-        "materials": mats,
-        "mates": sorted(_asm.MATE_TYPES),
-        "formats": list(EXPORT_FORMATS),
-        "native_formats": list(_export_mod.NATIVE_MESH_FORMATS),
-        "preview_modes": list(PREVIEW_MODES),
-        "modules": REGISTRY.list_modules(),
-    }
+    return _kernel.catalog(verbose=verbose)
 
 
 def spec(

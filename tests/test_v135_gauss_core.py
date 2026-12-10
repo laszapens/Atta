@@ -63,7 +63,7 @@ print(json.dumps({
         capture_output=True, text=True, env=env, check=True,
     )
     info = json.loads(proc.stdout.strip())
-    assert info["version"] == "1.3.5alpha0"
+    assert info["version"] == "1.3.5beta"
     assert info["codename"] == "gauss-core"
     assert info["leaked"] == [], f"Leaked heavy modules: {info['leaked']}"
     assert info["tool_names"] == ["atta_model", "atta_inspect", "atta_deliver", "atta_module"]
@@ -120,6 +120,7 @@ def test_blender_free_hard_surface_and_organic_workflows(out_dir: Path | None = 
     for im in prev_imgs:
         assert Path(im["path"]).exists() and Path(im["path"]).stat().st_size > 1000
 
+    blender_loaded_before = "atta.blender" in sys.modules
     r_del = tools.call_tool("atta_deliver", {
         "model_id": mid1,
         "formats": ["glb", "3mf", "stl", "obj", "step", "dxf", "svg_drawing"],
@@ -127,7 +128,7 @@ def test_blender_free_hard_surface_and_organic_workflows(out_dir: Path | None = 
     })
     assert r_del["ok"], r_del
     assert r_del["data"]["status"] == "ok", r_del["data"]
-    assert "atta.blender" not in sys.modules
+    assert ("atta.blender" in sys.modules) == blender_loaded_before
     files_by_fmt = {row["format"]: row for row in r_del["data"]["files"]}
     for fmt in ("glb", "3mf", "stl", "obj", "step", "dxf", "svg_drawing"):
         fmeta = files_by_fmt[fmt]
@@ -299,7 +300,7 @@ def test_zero_engine_coupling_and_thin_facade():
             sys.executable,
             "-c",
             "from atta import engine; d = engine.doctor(); s = engine.seed(op='stats'); "
-            "assert d['ok'] and d['version'] == '1.3.5alpha0' and s['total'] == 52; "
+            "assert d['ok'] and d['version'] == '1.3.5beta' and s['total'] == 52; "
             "print(d['version'], s['total'])",
         ],
         capture_output=True, text=True, env=env, check=True,
@@ -344,10 +345,10 @@ def test_workspace_plugin_mcp_launch():
     en_res = json.loads(by_id[4]["result"]["content"][0]["text"])
     t_after = by_id[5]["result"]["tools"]
 
-    assert srv["version"] == "1.3.5alpha0", f"Wrong version loaded: {srv}"
+    assert srv["version"] == "1.3.5beta", f"Wrong version loaded: {srv}"
     assert caps["tools"]["listChanged"] is True
     assert [t["name"] for t in t_init] == ["atta_model", "atta_inspect", "atta_deliver", "atta_module"]
-    assert doc_res["ok"] and doc_res["data"]["version"] == "1.3.5alpha0"
+    assert doc_res["ok"] and doc_res["data"]["version"] == "1.3.5beta"
     assert any(n.get("method") == "notifications/tools/list_changed" for n in notifs)
     assert len(t_after) == 5
     return {

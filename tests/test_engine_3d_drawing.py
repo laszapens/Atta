@@ -326,16 +326,20 @@ def test_tool_envelope_warns_on_dropped_unknown_args_and_stays_clean_otherwise(h
 
 
 def test_tool_schemas_expose_patch_preflight_drawings_and_version_tags():
-    spec_schema = tools.TOOL_BY_NAME["atta_spec"]["inputSchema"]["properties"]
-    assert set(spec_schema["op"]["enum"]) >= {
-        "validate", "propose", "compile", "schema", "patch", "preflight",
+    model_schema = tools.TOOL_BY_NAME["atta_model"]["inputSchema"]["properties"]
+    assert set(model_schema["op"]["enum"]) >= {
+        "build", "validate", "propose", "compile", "patch", "preflight", "sketch",
     }
-    assert "patches" in spec_schema
+    assert "patches" in model_schema
 
     deliver_tool = tools.TOOL_BY_NAME["atta_deliver"]
-    assert "dxf" in deliver_tool["inputSchema"]["properties"]["formats"]["description"]
-    assert "svg_drawing" in deliver_tool["inputSchema"]["properties"]["formats"]["description"]
+    fmt_desc = deliver_tool["inputSchema"]["properties"]["formats"]["description"]
+    assert "dxf" in fmt_desc
+    assert "svg_drawing" in fmt_desc
+    assert "3mf" in fmt_desc
+    assert "glb" in fmt_desc
 
-    prefix = "[Atta v%s] " % VERSION
-    for tool in tools.TOOLS:
-        assert tool["description"].startswith(prefix), tool["name"]
+    assert VERSION == "1.3.5beta"
+    assert [t["name"] for t in tools.CORE_TOOLS] == [
+        "atta_model", "atta_inspect", "atta_deliver", "atta_module",
+    ]

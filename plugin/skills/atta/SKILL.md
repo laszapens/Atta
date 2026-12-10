@@ -1,9 +1,9 @@
 ---
 name: atta
-description: Atta 1.3.5alpha0 (gauss-core) zero-Blender CAD & SDF sculpting kernel. Build Spec v3, inspect/verify with native_numpy PNGs, deliver .glb/.3mf/.stl/.obj/.step/.dxf/.svg_drawing, and lazy-load 7 modules via atta_module.
+description: Atta 1.3.5beta (gauss-core) zero-Blender CAD & SDF sculpting kernel. Build Spec v3, inspect/verify with native_numpy PNGs, deliver .glb/.3mf/.stl/.obj/.step/.dxf/.svg_drawing, and lazy-load 7 modules via atta_module.
 ---
 
-# Atta 1.3.5alpha0 (`gauss-core`)
+# Atta 1.3.5beta (`gauss-core`)
 
 Units: **mm + deg**, `+Z` up, `z=0` base. Blank-slate (`recipes == []`): write `kind: "graph"` or `"assembly"` Spec v3. Zero Blender needed for modeling, `native_numpy` previews, or `.glb`/`.3mf`/`.stl`/`.obj`/`.dxf`/`.svg_drawing`/`.step` export.
 
