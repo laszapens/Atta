@@ -47,13 +47,18 @@ pip install -e ".[dev]"    # pytest + jsonschema，跑测试用
 ## 快速上手
 
 ```bash
-python3 -m atta doctor --deep                 # 1. 检查环境
-python3 -m atta catalog --verbose             # 2. 看看能建什么（46 个 recipe）
-python3 -m atta model --recipe product.mug    # 3. 建一个草稿，不到一秒
-python3 -m atta describe --wall               # 4. 看测量结果
-python3 -m atta perceive --res 24             # 5. 用 ASCII 看形状，不用渲染
-python3 -m atta verify --level standard       # 6. 验收：pass / degraded / fail
+python3 -m atta doctor --deep                                # 1. 检查环境
+python3 -m atta catalog --verbose                            # 2. 查看 77 个几何算子、53 种材质与视角/格式
+python3 -m atta model --spec-file examples/bracket/spec.json # 3. 建一个白板 graph 草稿（不到一秒）
+python3 -m atta describe --wall                              # 4. 看测量结果
+python3 -m atta perceive --res 24                            # 5. 用 ASCII 看形状，不用渲染
+python3 -m atta verify --level standard                      # 6. 验收：pass / degraded / fail
 ```
+
+> 想调用 `product.mug` 等旧版参数化设计？Atta 1.3.x 是纯白板内核（`0` 个内置 recipe），
+> 随仓在 `seeds/` 中附带了 **52 个认证本地 `ATTA-SEED v1` 种子**，可通过
+> `atta_seed(op="sprout", seed="product.mug", build=True)`（或
+> `python3 -m atta tool atta_seed --args '{"op":"sprout","seed":"product.mug"}'`）一键调出。
 
 `model` 会打印 `model_id`，后面的命令默认用最近一次的模型，不用手动传。任何命令加
 `--json` 都会输出原始的 `{ok, data, error}` 结构，而不是给人看的格式。
@@ -124,20 +129,7 @@ closed=yes; genus=1; comps=1; convex=0.19; sym=y; holes~1; dih95=3.7
 
 ## Spec v3
 
-一个最简单的 recipe spec：
-
-```json
-{
-  "schema": "atta.spec/v3",
-  "name": "mug-01",
-  "model": {"kind": "recipe", "id": "product.mug", "preset": "nominal",
-            "params": {"height": 95, "wall": 3.2}},
-  "quality": "draft",
-  "material": "ceramic",
-  "finish": {"bevel_mm": 0.8, "smooth_deg": 35},
-  "constraints": {"bbox": {"z": [80, 120]}, "min_wall_mm": 2.5}
-}
-```
+Spec 是纯 JSON，支持三种模型类型：`graph`（白板内核主入口）、`assembly`（多零件 SE(3) 装配体），以及 `recipe`（保留为运行时动态扩展槽；全部 46 个旧版配方已迁移为 `seeds/` 下的纯声明式 `ATTA-SEED v1` 种子）。
 
 一个最简单的 graph spec（自由造型）：
 
@@ -159,16 +151,27 @@ closed=yes; genus=1; comps=1; convex=0.19; sym=y; holes~1; dih95=3.7
 }
 ```
 
-目前共 56+ 个 op：基本体（`box`/`cylinder`/`sphere`/`cone`/`torus`/`polyhedron`/
-`heightmap`）、`revolve`/`loft`/`loft2`/`sweep`/`sweep2`/`pipe`、Coons/Gordon 曲面、
-`nurbs_surface`、`extrude`/`projection_extrude`、`thicken`、布尔与 `hull`/`minkowski`、
+目前共 **77 个纯几何算子**：基本体（`box`/`cylinder`/`sphere`/`cone`/`torus`/`polyhedron`/
+`heightmap`）、工程特征（`rounded_box`/`slot`/`slot_cut`/`hole`/`rib`/`boss`/`shell`/
+`helix`/`gear_solid`/`twist`/`taper`/`bend`/`split_plane`）、曲线/自由曲面与雕刻
+（`revolve`/`loft`/`loft2`/`loft_spline`/`sweep`/`sweep2`/`pipe`/`coons`/`gordon`/
+`curve_network`/`nurbs_surface`/`stitch_patches`/`subd_cage`/`sculpt_field`/`canvas_sculpt`/
+`surface_displace`/`extrude`/`projection_extrude`/`thicken`）、布尔与 `hull`/`minkowski`、
 阵列、`transform`/`mirror`/`deform`/`morph`、`fillet`/`chamfer`、`offset`/`repair`/
 `subdivide`、隐式 `gyroid`/`sdf`/`sdf_blend`/`field_tree`、`shape_grammar`/`lsystem`、
-文字，以及生物形态算子（`capsid`、`branch_tree`、`pyramidal_neuron`、`diatom_frustule`、
-`perforated_valve`、`perforated_cylinder`、`lattice_shell`、`pore_field_shell`、`ring_stack`、
-`skeleton`、`silhouette`）。feature 的 `args` 单位是 mm，可以写 `{"$param": "w"}` 或
-`{"$expr": "w/2+4"}`（只支持有限的算术表达式，不是 `eval`）。完整字段用
+`macro`（支持 `{"$seed": "..."}` 本地种子组合）、文字，以及生物形态算子（`capsid`、`branch_tree`、
+`pyramidal_neuron`、`diatom_frustule`、`perforated_valve`、`perforated_cylinder`、
+`lattice_shell`、`pore_field_shell`、`ring_stack`、`skeleton`、`silhouette`）。
+Graph 还支持拓扑 `vars`、条件 `when`、`repeat` 循环、原生 2D 约束草图（21 种约束）以及
+`{"$param": "w"}` / `{"$expr": "w/2+4"}`（安全白名单算术表达式，非 `eval`）。完整字段用
 `python3 -m atta catalog --verbose` 查看。
+
+`kind: "assembly"` 支持 `parts[]`、定向 `ports`、嵌套 `subassembly` 与 **20 种工业装配副**，
+采用稀疏李代数 SE(3) 闭环求解与 Jacobian 秩 DOF 诊断，并通过 `atta_assembly` 提供运动扫描、
+公差链与碰撞修复；详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
+如需使用旧版配方，可直接调用 `atta_seed(op="sprout", seed="product.mug")` 构建，或用
+`atta_seed(op="eject", seed=...)` 展开为可编辑的 `graph` spec。
 
 ## 接入 agent
 
@@ -244,7 +247,7 @@ curl -s localhost:8765/health
 curl -s localhost:8765/tools
 curl -s "localhost:8765/manifest?format=openai"
 curl -s -X POST localhost:8765/call -H 'content-type: application/json' \
-     -d '{"tool":"atta_model","args":{"recipe":"product.mug"}}'
+     -d '{"tool":"atta_seed","args":{"op":"sprout","seed":"product.mug","build":true}}'
 ```
 
 只监听本机回环地址，没有鉴权，是给本地 agent 用的，不要把端口暴露到外网。
@@ -253,16 +256,18 @@ curl -s -X POST localhost:8765/call -H 'content-type: application/json' \
 
 | 能力 | 无 Blender | 有 Blender |
 |---|---|---|
-| `doctor`、`catalog`、`spec` | 可用 | 可用 |
-| `model`、`variant`、`describe`、`perceive`、`verify`、`run` | 可用 | 可用 |
+| `doctor`、`catalog`、`spec`、`seed`、`assembly` | 可用 | 可用 |
+| `model`、`variant`、`describe`、`perceive`、`verify`、`design`、`run` | 可用 | 可用 |
+| `sculpt`（`sculpt`、`canvas_*`、`micro_scan`、原生 `quad_asset`） | 可用 | 可用 |
+| `sculpt`（`quad_asset` 启用 `backend="blender"` OpenVDB/QuadriFlow） | `backend="auto"` 自动回退原生，显式指定则报错 | 可用 |
 | `deliver --formats step`（graph spec + `build123d`） | 可用 | 可用 |
 | `deliver --formats dxf,svg_drawing` | 可用（OCCT HLR 或 `mesh_hlr`） | 可用 |
 | `deliver --formats glb,obj,stl,blend` | 不可用（每个文件报 `blender_unavailable`，`status: "partial"`） | 可用 |
-| `preview`（任何模式） | 不可用（`blender_unavailable`） | 可用 |
+| `preview`（任何模式） | 不可用（`blender_unavailable`，可改用 `describe --perceive` 或 `atta_sculpt(op="micro_scan")`） | 可用 |
 
 没有 Blender 时，`deliver` 照样会验收并写 manifest，导不出来的格式会标上
-`blender_unavailable` 和对应的 `fix`。`preview` 没有替代方案，会直接报错，这时可以改用
-`describe --perceive`。
+`blender_unavailable` 和对应的 `fix`。`preview` 没有无 Blender 棚拍替代方案，会直接报错，
+这时可以改用 `describe --perceive` 或 `atta_sculpt(op="micro_scan")`（50ms 无头 MatCap/斑马纹 PNG）。
 
 Atta 默认在 `PATH` 里找 Blender，也可以用 `ATTA_BLENDER=/path/to/blender` 指定版本。
 指定的路径找不到时会直接报告没有 Blender，不会偷偷换用别的。`doctor` 会显示实际找到的版本。
@@ -271,9 +276,9 @@ Atta 默认在 `PATH` 里找 Blender，也可以用 `ATTA_BLENDER=/path/to/blend
 
 | 现象 | 原因与解决 |
 |---|---|
-| `blender_unavailable` | 没装 Blender 或不在 `PATH` 里。几何、测量、验收、`perceive` 都不受影响，只有渲染和网格导出才需要装 Blender 或设置 `ATTA_BLENDER`。`deliver --formats step` 不需要 Blender。 |
+| `blender_unavailable` | 没装 Blender 或不在 `PATH` 里。几何、测量、验收、`perceive` 与 `micro_scan` 都不受影响，只有棚拍渲染、网格导出与 Blender 侧 QuadriFlow 精修才需要装 Blender 或设置 `ATTA_BLENDER`。`deliver --formats step` 不需要 Blender。 |
 | `no_models` | 工作区里还没有模型，或者 `ATTA_HOME` 指到了别的目录。先跑一次 `model`，或者传入之前得到的 `model_id`。 |
-| `unknown_recipe` | id 拼错了。报错的 `fix` 里列出了全部 46 个可用 id，参数可以用 `catalog` 查。 |
+| `unknown_recipe` | Atta 1.3.x 白板内核的预期行为（`0` 内置 recipe）。请直接使用 `kind: "graph"`/`"assembly"`，或通过 `atta_seed(op="sprout", seed="product.mug")` 调用随仓 52 个认证本地种子（可用 `atta_seed(op="search")` 检索）。 |
 | 建模返回 `status: "repaired"` | 有参数超出范围被截断了。看一下 `applied_patches` / `issues`，拿到的模型和你要求的不完全一样。 |
 | `deliver` 返回 `status: "blocked"` | `verify` 没通过。按 `verify.issues` 第一条的 `fix` 改完再重建；`degraded` 需要加 `allow_degraded=true`。 |
 | 宿主插件 `import atta` 失败 | 宿主用的 Python 不是你的 venv。把 `ATTA_PYTHON` 指向 venv 里的 python，或者用宿主的解释器执行 `pip install -e .`。 |
@@ -282,25 +287,31 @@ Atta 默认在 `PATH` 里找 Blender，也可以用 `ATTA_BLENDER=/path/to/blend
 更多文档：[`ARCHITECTURE.md`](docs/ARCHITECTURE.md)（整体分层）、
 [`LLM_NATIVE.md`](docs/LLM_NATIVE.md)（面向 agent 的设计约定）、
 [`INTERFACES.md`](docs/INTERFACES.md)（内部 API 约定）、
+[`PYTHON_SDK.md`](docs/PYTHON_SDK.md)（Python SDK 速查表）、
+[`SEEDS.md`](docs/SEEDS.md)（本地 `ATTA-SEED v1` 种子库）、
 [`QUALITY.md`](docs/QUALITY.md)（质量检查的标准）、
-[`SHAPE_COVERAGE.md`](docs/SHAPE_COVERAGE.md)（各 recipe 的覆盖范围和还缺什么）。
+[`ROADMAP.md`](docs/ROADMAP.md)（里程碑与路线图）、
+[`RELEASE-1.3.2beta.md`](docs/RELEASE-1.3.2beta.md)、
+[`INSTALL_ANTIGRAVITY.md`](INSTALL_ANTIGRAVITY.md)、
+[`SHAPE_COVERAGE.md`](docs/SHAPE_COVERAGE.md)（旧版配方覆盖归档与泛化基准）。
 
 ## 目录结构
 
 ```
 atta/             Python 包（numpy 内核 + Blender 后端 + agent 层）
-  families/       每类形状一个模块，自动加载
-  agent/          工具定义、MCP、HTTP、manifest、各宿主的安装脚本
+  families/       自动加载的纯几何算子模块（白板内核：0 内置 recipe）
+  agent/          15 个工具定义、MCP、HTTP、manifest、各宿主的安装脚本
   blender/        唯一 import bpy 的地方
-tests/            单元测试、契约测试、端到端测试
-examples/         水杯和支架的 spec，以及一个批处理示例
-docs/             架构、接口、LLM 设计说明、路线图、覆盖范围、质量标准
+seeds/            随仓 52 个只读本地 ATTA-SEED v1 认证种子（part/macro/assembly）
+tests/            单元测试、契约测试、雕刻/种子测试、端到端测试
+examples/         graph、内核展示与批处理示例
+docs/             架构、接口、SDK、种子库、LLM 设计说明、路线图、发布说明
   assets/         logo
 plugin/           DSH 插件（lib、skills、bundle patch）
-plugins/          ZCode 插件 + 本地插件市场
+plugins/          ZCode 与 Antigravity 插件定义 + 本地插件市场
 package.json      DSH 插件的安装入口（见上面 DSH 一节）
 corpus/bench/     用于泛化测试的留出用例
-scripts/          维护脚本（基准测试、corpus 校验）
+scripts/          维护脚本（基准测试、种子验收、corpus 校验）
 ```
 
 ## 参与贡献

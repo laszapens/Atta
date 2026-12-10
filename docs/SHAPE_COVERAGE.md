@@ -1,5 +1,13 @@
 # Shape coverage
 
+> **v1.3.x Blank-Slate Migration Note (`v1.3.1beta` → `v1.3.2beta`)**: Core Atta is now a
+> blank-slate kernel (`len(recipes.all_recipes()) == 0`, **77** pure geometry ops).
+> All **46** recipes documented below have been migrated into pure declarative
+> `ATTA-SEED v1` seeds bundled in [`seeds/`](../seeds/) alongside 4 reusable `macro`
+> genes and 2 SE(3) `assembly` seeds (**52 total**). Sprout any of them via
+> `atta_seed(op="sprout", seed="<id>")` — see [SEEDS.md](SEEDS.md). The tables below
+> preserve the measured v1.2.3 coverage and held-out generalization baselines.
+
 46 recipes across 11 of the 12 shape categories (every category with
 `target_families >= 1` ships at least 3 recipes). Every recipe in this table
 builds a **closed, single-component manifold** at `quality=draft` across all
