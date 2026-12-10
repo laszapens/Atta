@@ -1,0 +1,18 @@
+# Atta
+
+> Atta `1.3.5beta` (`1.3.5b0`, `gauss-core`): zero-Blender, LLM-native parametric CAD & SDF sculpting kernel (`mm` + `deg`, `+Z` up, `z=0` base, blank-slate `recipes == []`).
+
+## Core Loop
+1. `atta_model`: Build/patch/validate Spec v3 (`kind: "graph" | "assembly"`).
+2. `atta_inspect`: Measure, 3-state `verify` (`pass`/`degraded`/`fail`), 3D `compare_to` diff, `native_numpy` PNGs (`quad`/`zebra`/`curvature`/`normal`/`depth`/`matcap`).
+3. `atta_deliver`: Enforces `verify` gate; exports `.glb`, `.3mf`, `.stl`, `.obj`, `.dxf`, `.svg_drawing`, B-Rep `.step` (`.blend`/`studio_render` via `blender_studio`).
+4. `atta_module`: `action="list"|"profile"|"enable"|"disable"|"skill"|"call"|"doctor"`.
+
+## Profiles & 7 Lazy Modules
+- Profiles (`--profile` / `ATTA_PROFILE`): `core` (default, 4 tools, ~1k tokens), `mechanical` (`assembly`, `solver`, `design`), `sculpt` (`sculpt`, `perception`), `studio` (`blender_studio`), `full` (all 7).
+- Tools: `assembly`->`atta_assembly`, `solver`->`atta_solve`, `sculpt`->`atta_sculpt`, `perception`->`atta_perceive`, `seeds`->`atta_seed`, `design`->`atta_design`, `blender_studio`->`atta_studio`.
+
+## Docs
+- [SKILL.md](SKILL.md)
+- Skills: [core](atta/skills/core.md) | [assembly](atta/skills/assembly.md) | [solver](atta/skills/solver.md) | [sculpt](atta/skills/sculpt.md) | [perception](atta/skills/perception.md) | [seeds](atta/skills/seeds.md) | [design](atta/skills/design.md) | [blender_studio](atta/skills/blender_studio.md)
+- Specs: [V1.3.5 Architecture](docs/V1.3.5_ARCHITECTURE.md) | [CAD Features](docs/CAD_FEATURES.md) | [Python SDK](docs/PYTHON_SDK.md)

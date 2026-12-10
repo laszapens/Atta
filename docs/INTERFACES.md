@@ -3,16 +3,20 @@
 This file is the contract between parallel workstreams. Do not change a
 signature without updating this file and every caller.
 
-## Mesh
+## Mesh & QuadMesh (Ruler / Authoring Separation)
 
 `atta.mesh.Mesh(verts: (n,3) float64 metres, faces: (m,3) int64, meta: dict)`
 
-Helpers: `bbox`, `volume`, `area`, `centroid`, `topology`, `canonical_hash`,
+Helpers: `bbox`, `volume`, `area`, `centroid`, `topology`, `is_watertight`, `canonical_hash`,
 `weld`, `concat`, `transform`, `oriented`.
 
 Topology keys: `n_vertices, n_tris, n_edges, boundary_edges,
 non_manifold_edges, inconsistent_winding_edges, euler, n_components, genus,
 closed, degenerate_faces, empty`.
+
+`atta.quadmesh.QuadMesh(verts, faces, creases={}, vertex_creases={}, weights={}, uvs=None, uv_faces=None, face_tags=None, meta={})`
+
+Carries true quads/n-gons, DeRose-Kass-Truong (1998) semi-sharp edge/vertex creases, named vertex weight maps (`atta_freeze_ports`, semantic tags), corner UVs, and `face_tags`. `subdiv.catmull_clark_quad(qmesh, levels=2, *, crease_angle_deg=None, crease_weight=10.0) -> QuadMesh`.
 
 ## Geometry (metres in, metres out)
 
@@ -41,12 +45,70 @@ parallel_frames(path, up=(0,0,1)) -> (tangents, normals, binormals)
 ```python
 revolve(profile_rz, segments=96, axis="z", caps=True) -> Mesh
 loft(rings, closed_ring=True, caps=True) -> Mesh
+loft_spline(rings, *, samples_per_seg=4, closed_ring=True, caps=True,
+            guide_rails=None, tension=0.0, return_quad=False) -> Mesh | QuadMesh
 sweep(section_xy, path, closed=False, twist_deg=0.0, scale_end=1.0) -> Mesh
-coons(edges, u_samples=32, v_samples=32, flip=False) -> Mesh       # edges=(bottom,right,top,left)
-gordon(u_curves, v_curves, u_samples=32, v_samples=32, flip=False) -> Mesh
+coons(edges, u_samples=32, v_samples=32, flip=False, *, tangents=None,
+      return_quad=False) -> Mesh | QuadMesh     # edges=(bottom,right,top,left)
+gordon(u_curves, v_curves, u_samples=32, v_samples=32, flip=False, *,
+       interpolation="cubic", return_quad=False) -> Mesh | QuadMesh
+curve_network_surface(views=None, u_curves=None, v_curves=None, *,
+                      u_samples=32, v_samples=32, thickness=0.0,
+                      return_quad=False) -> Mesh | QuadMesh
 thicken(surface, thickness, offset=0.0) -> Mesh
 lobes(mesh, count=12, amplitude=0.03, phase_deg=0.0, twist_deg=0.0) -> Mesh
 extrude(loop_xy, height, direction=(0,0,1), caps=True, holes_xy=None) -> Mesh
+```
+
+`nurbs.py`
+
+```python
+tessellate(surface, *, tolerance=5e-5, u_samples=3, v_samples=3,
+           max_vertices=100000, max_faces=200000, max_evaluations=1000000,
+           max_refinements=8, fail_on_tolerance=True, flip=False,
+           adaptive=False) -> Mesh
+stitch_nurbs_patches(patches, *, tol=1e-5, close_tolerance=None,
+                     g1_angle_tol_deg=5.0) -> (Mesh, dict)
+```
+
+`sketch2d.py`
+
+```python
+solve_sketch(sketch, *, tol_mm=0.001, max_nfev=400, samples_per_arc=16,
+             include_ascii=False) -> dict
+```
+
+`sculpt.py`, `canvas2d.py` & `quad_pipeline.py` (`v1.3.2beta`)
+
+```python
+sculpt.mesh_to_sparse_sdf(mesh, voxel_size, *, roi_bbox=None, band_voxels=3,
+                          max_bricks=16000, base_tag="base") -> SparseBrickSDF
+sculpt.dual_contour_extract(grid, *, qef_lambda=0.05, svd_tol_ratio=0.1,
+                            sharp_angle_deg=35.0, clamp_margin=0.0,
+                            post_smooth_iters=2, reproject_sdf=False,
+                            freeze_mask=None, make_watertight=True,
+                            extract_quads=True) -> dict
+sculpt.sculpt_mesh_roi(base_mesh, ops, *, voxel_size=None, roi_bbox=None,
+                       freeze_ports=None, freeze_boxes=None,
+                       freeze_spheres=None, ...) -> dict
+sculpt.port_drift_check(base_mesh, sculpted_mesh, freeze_ports, *,
+                        tol_m=0.0005) -> dict
+
+canvas2d.export_stm_canvas(mesh, *, center=None, radius=0.02, res=256,
+                           out_png=None, freeze_ports=None, up_hint=None) -> dict
+canvas2d.rasterize_2d_strokes(strokes, *, res=256, radius_mm=20.0,
+                              clamp=True) -> np.ndarray
+canvas2d.apply_canvas_to_mesh(mesh, canvas_spec, source, *, depth_mm=2.0,
+                              mode="mesh", vdm=False, max_edge_mm=None,
+                              freeze_ports=None, edge_falloff=0.15) -> (Mesh, dict)
+
+quad_pipeline.build_quad_asset(mesh, *, backend="auto", refine=None,
+                               freeze_ports=None, exports=None, outdir=None,
+                               name="asset", crease_angle_deg=35.0,
+                               uv_mode="smart", tile_m=0.1, port_tol_m=0.0005,
+                               max_hausdorff_m=None, base_mesh=None) -> dict
+quad_pipeline.roundtrip_verify(base_mesh, refined_mesh, *, freeze_ports=None,
+                               port_tol_m=0.0005, max_hausdorff_m=None) -> dict
 ```
 
 `boolean.py`
@@ -120,7 +182,7 @@ Constraint keys accepted: `bbox`, `volume_mm3`, `min_wall_mm`, `genus`,
 `closed`, `n_components`, `dihedral_max_deg`, `curvature_p95_deg`,
 `clearance`, `interference`, `interfaces`, `envelope`, `holes`, `render`.
 
-## Perception (pure numpy, no Blender)
+## Perception & Micro-Perception (pure numpy/scipy, no Blender)
 
 ```python
 perception.perceive(mesh, record=None, *, views=("front","top","right"),
@@ -129,12 +191,28 @@ perception.perceive(mesh, record=None, *, views=("front","top","right"),
 perception.diff(before, after, *, views=("front","top","right"),
                 res=24) -> dict
 perception.trace(record, mesh=None) -> dict
+
+# Micro-perception (atta/perception_micro.py, v1.3.2beta)
+perception_micro.stm_scan(mesh, *, center=None, radius=0.02, up_hint=None,
+                          grid_res=48, reference_mesh=None, out_png=None) -> dict
+perception_micro.laser_profile(mesh, *, origin=None, normal=(0.0,1.0,0.0),
+                               roi_center=None, roi_radius=None,
+                               g1_angle_deg=15.0, out_png=None) -> dict
+perception_micro.optical_scan(mesh, *, views=("iso","front"),
+                              modes=("matcap","zebra"), res=384, outdir=None,
+                              roi_center=None, roi_radius=None,
+                              reference_mesh=None, zebra_freq=10.0,
+                              crease_angle_deg=45.0) -> dict
 ```
 
+Four-channel perception modules (`perception_xray.py`, `perception_radar.py`,
+`perception_pheromone.py`, `assembly_perception.py`) are wired through
+`engine.describe(..., perceive=True, channels=..., braille=...)`.
 `perceive` returns `text`, `traits`, `views` (ASCII + bitmap + coverage),
-`sections` (ASCII + loop areas), `signature`. `diff` returns per-view IoU and
-ASCII `+/-/#` rows. `trace` returns recipe or feature-graph steps with
-per-step bbox/volume. All lengths in mm; all results `exact: false`.
+`sections` (ASCII + loop areas), `signature`. `diff` returns per-view IoU,
+ASCII `+/-/#` rows, and 3D `chamfer_mm` / `hausdorff_p95_mm` / `volumetric_iou`.
+`trace` returns graph/assembly steps with per-step bbox/volume. All lengths in
+mm; all results `exact: false`.
 
 ## Blender
 
@@ -155,6 +233,9 @@ class BlenderRuntime:
     evaluate(mesh, finish) -> (Mesh, dict)
     export(mesh, finish, formats=("glb","obj"), stem="model",
            workdir=None) -> dict
+    refine_quad(mesh, *, refine=None, exports=None, freeze_ports=None,
+                quad_faces=None, vertex_weights=None, finish=None,
+                workdir=None, timeout=180.0) -> dict
 
 runtime(root=None) -> BlenderRuntime
 ```
@@ -199,32 +280,81 @@ ParamSpec:
   description, group, advanced, enum
 ```
 
-## Engine (agent surface calls only this)
+## Engine (agent surface calls only this — 15 tools)
 
 ```python
 doctor(deep=False) -> dict
 catalog(verbose=False) -> dict
-spec(spec=None, op="validate", assume=False) -> dict
+spec(spec=None, op="validate", assume=False, patches=None) -> dict
 model(recipe=None, spec=None, params=None, patches=None, preset="nominal",
       quality="draft", name=None, material=None, finish=None) -> dict
 variant(recipe=None, base=None, count=6, ranges=None, strategy="lhs",
         seed=42, objective=None, constraints=None, quality="draft",
         targets=None, max_evaluations=None, tolerance=1e-6, initial=None,
-        pareto=False, free=None, fixed=None, solve=False) -> dict
+        pareto=False, free=None, fixed=None, solve=False, spec=None,
+        algebraic_constraints=None) -> dict
 describe(model_id=None, probe=None, wall=False, curvature=False,
          perceive=False, views=None, res=24, sections=None,
-         compare_to=None, trace=False) -> dict
+         compare_to=None, trace=False, channels=None, braille=False) -> dict
 verify(model_id=None, level="standard", constraints=None,
        reference=None) -> dict
 preview(model_id=None, views=None, res=None, samples=None, quality=None,
-        mode="beauty", outdir=None, lighting=None, background=None,
+        mode="beauty", outdir=None, *, lighting=None, background=None,
         ground=None, lens_mm=None, exposure=None, look=None, materials=None,
         passes=None, ortho=None, distance_factor=None, reference=None,
         deviation_range_mm=None, focus=None, aspect=None,
         focus_padding=None) -> dict
 deliver(model_id=None, formats=None, outdir=None, allow_degraded=False,
-        name=None) -> dict
+        name=None, materials=None) -> dict
 run(steps, stop_on_error=True) -> dict
+conjure(label, *, seed=0, style="neutral", size_mm=None, scale=1.0,
+        constraints=None, build=False, quality="draft", name=None) -> dict
+design(model_id=None, *, rules=None, target_size_mm=None, min_wall_mm=0.8,
+       max_overhang_deg=45.0, min_draft_deg=1.0, tool_radius_mm=3.0,
+       readability_threshold=0.9) -> dict
+assembly(op="mass_properties", model_id=None, spec=None, *, densities=None,
+         gravity_axis=None, support_band_mm=1.0, driver=None,
+         check_collision=True, check_clearance=True,
+         clearance_threshold_mm=5.0, max_nfev=200, tol_mm=0.02,
+         tolerances=None, measurement=None, monte_carlo=0, seed=42,
+         fixed_part=None, moving_part=None, axis=None, target_gap_mm=0.0,
+         max_travel_mm=200.0, target_clearance_mm=0.2, max_iters=8,
+         commit=False, quality=None) -> dict
+seed(op="search", *, query=None, seed=None, kind=None, domain=None,
+     process=None, tags=None, genus=None, genus_min=None, genus_max=None,
+     symmetry=None, cavity=None, wall_min_mm=None, wall_max_mm=None,
+     similar_to=None, limit=8, params=None, preset=None, build=True,
+     register=False, quality="draft", name=None, spec=None, macro=None,
+     model_id=None, params_schema=None, summary="", constraints=None,
+     presets=None, parent=None, genus_rules=None, thin_feature=False,
+     dry_run=False, check_sensitivity=True, n_lhs=6, hub_root=None) -> dict
+sculpt(*, op="micro_scan", model_id=None, spec=None, reference_model_id=None,
+       ops=None, voxel_size_mm=None, roi_bbox_mm=None, freeze_ports=None,
+       freeze_boxes=None, qef_lambda=0.05, sharp_angle_deg=35.0,
+       clamp_margin=0.0, post_smooth_iters=2, reproject_sdf=False,
+       base_tag="base", band_voxels=3, max_bricks=16000, center_mm=None,
+       radius_mm=None, up_hint=None, canvas_spec=None, strokes=None,
+       heightmap=None, depth_mm=2.0, canvas_mode="mesh", vdm=False,
+       max_edge_mm=None, edge_falloff=0.15, channels=None, grid_res=48,
+       plane_origin_mm=None, plane_normal=None, roi_center_mm=None,
+       roi_radius_mm=None, views=None, modes=None, res=384, zebra_freq=10.0,
+       backend="auto", refine=None, exports=None, crease_angle_deg=35.0,
+       uv_mode="smart", port_tol_mm=0.5, max_hausdorff_mm=None,
+       optical=False, commit=False, name=None, outdir=None) -> dict
+```
+
+`assembly_advanced.py` backs `engine.assembly`:
+
+```python
+mass_properties(built, *, densities=None, gravity_axis=(0,0,-1), support_band_mm=1.0) -> dict
+sweep_motion(spec, driver, *, quality="draft", check_collision=True,
+             check_clearance=True, clearance_threshold_mm=5.0,
+             max_nfev=200, tol_mm=0.02, root=None) -> dict
+tolerance_stack(spec, tolerances, measurement, *, monte_carlo=0, seed=42,
+                quality="draft", root=None) -> dict
+seat_contact(mesh_fixed, mesh_moving, axis=(0,0,-1), *, target_gap_mm=0.0,
+             max_travel_mm=200.0, tol_mm=0.02) -> dict
+resolve_collisions(built, *, target_clearance_mm=0.2, max_iters=8) -> dict
 ```
 
 Engine results are plain dicts. Failures raise `atta.errors.AttaError` with a

@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "atta"
-version = "1.3.2b0"
-description = "Atta 1.3.2beta (sculpt-prism) — Blank-slate LLM-native parametric CAD, true Quad SubD, Scheme 4 sparse SDF sculpting, STM/laser/zebra micro-perception, and SE(3) assembly kernel."
+version = "1.3.5b0"
+description = "Atta 1.3.5beta (gauss-core) — Modular, zero-Blender LLM-native parametric CAD & SDF kernel with progressive MCP skill loading."
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "Atta contributors" }]
 license = "MIT"
 license-files = ["LICENSE"]
-keywords = ["cad", "parametric", "blender", "llm", "mcp", "constraint-solver", "3d-printing"]
+keywords = ["cad", "parametric", "sdf", "llm", "mcp", "constraint-solver", "3d-printing"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
@@ -35,6 +35,7 @@ dependencies = [
 [project.optional-dependencies]
 brep = ["build123d>=0.13"]
 drawing = ["ezdxf>=1.0"]
+studio = []
 dev = ["pytest>=7", "jsonschema>=4"]
 all = ["build123d>=0.13", "ezdxf>=1.0", "pytest>=7", "jsonschema>=4"]
 

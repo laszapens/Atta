@@ -12,22 +12,11 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-TOOL_NAMES = [
-    "atta_doctor",
-    "atta_catalog",
-    "atta_spec",
+CORE_TOOL_NAMES = [
     "atta_model",
-    "atta_variant",
-    "atta_describe",
-    "atta_verify",
-    "atta_preview",
+    "atta_inspect",
     "atta_deliver",
-    "atta_run",
-    "atta_conjure",
-    "atta_design",
-    "atta_assembly",
-    "atta_seed",
-    "atta_sculpt",
+    "atta_module",
 ]
 
 
@@ -58,14 +47,14 @@ def _run_session(protocol: str = "2024-11-05", *, doctor: bool = True,
             "jsonrpc": "2.0",
             "id": 3,
             "method": "tools/call",
-            "params": {"name": "atta_doctor", "arguments": {}},
+            "params": {"name": "atta_module", "arguments": {"action": "doctor"}},
         })
     if extra:
         requests.extend(extra)
     payload = "\n".join(json.dumps(item) for item in requests) + "\n"
 
     proc = subprocess.run(
-        [sys.executable, "-m", "atta.agent.mcp"],
+        [sys.executable, "-m", "atta.agent.mcp", "--profile", "core"],
         cwd=str(ROOT),
         input=payload,
         capture_output=True,
@@ -96,11 +85,12 @@ def test_full_handshake_tools_list_and_doctor():
     init = responses[1]["result"]
     assert init["protocolVersion"] == "2025-06-18"
     assert init["serverInfo"]["name"] == "atta"
+    assert init["serverInfo"]["version"] == "1.3.5beta"
     assert "tools" in init["capabilities"]
-    assert init["capabilities"]["tools"]["listChanged"] is False
+    assert init["capabilities"]["tools"]["listChanged"] is True
 
     listed = responses[2]["result"]["tools"]
-    assert [tool["name"] for tool in listed] == TOOL_NAMES
+    assert [tool["name"] for tool in listed] == CORE_TOOL_NAMES
     for tool in listed:
         assert set(tool) == {"name", "description", "inputSchema"}
         assert tool["inputSchema"]["type"] == "object"
@@ -115,21 +105,19 @@ def test_full_handshake_tools_list_and_doctor():
     assert isinstance(call["content"], list) and call["content"]
     assert call["content"][0]["type"] == "text"
     envelope = json.loads(call["content"][0]["text"])
-    assert envelope["tool"] == "atta_doctor"
+    assert envelope["tool"] == "atta_module"
     assert set(envelope) == {"ok", "tool", "data", "error", "ms"}
     assert call["isError"] is (not envelope["ok"])
     assert "Traceback" not in call["content"][0]["text"]
-    if not envelope["ok"]:
-        # The engine may not exist yet: the handshake is still real.
-        assert set(envelope["error"]) >= {"code", "message", "path", "fix"}
-        assert envelope["error"]["code"]
+    assert envelope["ok"] is True
+    assert envelope["data"]["version"] == "1.3.5beta"
 
     # stderr is for humans; it must not leak into the protocol stream.
     assert "[atta.mcp]" in proc.stderr
 
 
-def test_model_then_verify_keeps_arrival_order(tmp_path):
-    """A verify must not overtake the model that created the workspace."""
+def test_model_then_inspect_keeps_arrival_order(tmp_path):
+    """An inspect/verify must not overtake the model that created the workspace."""
     box_spec = {
         "schema": "atta.spec/v3",
         "name": "mcp_box",
@@ -145,16 +133,17 @@ def test_model_then_verify_keeps_arrival_order(tmp_path):
          "params": {"name": "atta_model",
                     "arguments": {"spec": box_spec, "quality": "draft"}}},
         {"jsonrpc": "2.0", "id": 21, "method": "tools/call",
-         "params": {"name": "atta_verify", "arguments": {"level": "basic"}}},
+         "params": {"name": "atta_inspect",
+                    "arguments": {"verify": True, "level": "basic"}}},
     ]
     responses, _ = _run_session("2025-06-18", doctor=False, extra=extra,
                                 env={"ATTA_HOME": str(tmp_path)})
     model = json.loads(responses[20]["result"]["content"][0]["text"])
-    verify = json.loads(responses[21]["result"]["content"][0]["text"])
+    insp = json.loads(responses[21]["result"]["content"][0]["text"])
     assert model["ok"] is True
     assert model["data"]["model_id"]
-    assert verify["ok"] is True
-    assert verify["data"]["verdict"] in ("pass", "degraded")
+    assert insp["ok"] is True
+    assert insp["data"]["verdict"] in ("pass", "degraded")
 
 
 @pytest.mark.parametrize("protocol,expected", [
@@ -166,5 +155,5 @@ def test_model_then_verify_keeps_arrival_order(tmp_path):
 def test_protocol_version_echo_or_default(protocol, expected):
     responses, _ = _run_session(protocol, doctor=False)
     assert responses[1]["result"]["protocolVersion"] == expected
-    assert len(responses[2]["result"]["tools"]) == len(TOOL_NAMES)
+    assert len(responses[2]["result"]["tools"]) == len(CORE_TOOL_NAMES)
     assert 3 not in responses  # no tools/call requested

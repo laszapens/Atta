@@ -677,7 +677,15 @@ def quadric_decimate(mesh: Mesh, target_faces: int, *, max_error=None,
             vert_properties=verts, tri_verts=faces))
         if solid.status() != manifold3d.Error.NoError or solid.is_empty():
             return finish(mesh, "backend_rejected_input")
-        import_error = float(solid.get_tolerance())
+        if hasattr(solid, "get_tolerance"):
+            import_error = float(solid.get_tolerance())
+        elif hasattr(solid, "tolerance"):
+            import_error = float(solid.tolerance())
+        elif hasattr(solid, "epsilon"):
+            import_error = float(solid.epsilon())
+        else:
+            scale = float(np.max(np.abs(verts))) if verts.size else 1.0
+            import_error = max(1e-12 * max(scale, 1.0), float(np.finfo(np.float64).eps) * 8.0)
         roundoff = float(np.max(np.abs(np.spacing(mesh.verts)))) * 2.0
         available = error - import_error - roundoff
         if available <= import_error:
@@ -705,6 +713,7 @@ def quadric_decimate(mesh: Mesh, target_faces: int, *, max_error=None,
                 else:
                     low = mid
         if best[1] >= len(mesh.faces):
+            report["surface_error_bound"] = 0.0
             return finish(mesh, "no_reduction_within_budget")
         raw = best[0].to_mesh64()
         result = Mesh(np.asarray(raw.vert_properties)[:, :3] + origin,

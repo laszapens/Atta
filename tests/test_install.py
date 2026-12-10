@@ -47,7 +47,7 @@ def test_antigravity_dry_run_does_not_write(tmp_path):
     assert not target.exists()
 
     assert out["plugin"]["name"] == "atta"
-    assert out["plugin"]["version"] == "1.3.2-beta.0"
+    assert out["plugin"]["version"] == "1.3.5-beta.0"
     server = out["config"]["mcpServers"]["atta"]
     assert Path(server["command"]).is_absolute()
     assert server["args"] == ["-m", "atta.agent.mcp"]
@@ -81,7 +81,7 @@ def test_antigravity_install_writes_layout_and_preserves_workspace(tmp_path):
 
     plugin_json = json.loads((target / "plugin.json").read_text(encoding="utf-8"))
     assert plugin_json["name"] == "atta"
-    assert plugin_json["version"] == "1.3.2-beta.0"
+    assert plugin_json["version"] == "1.3.5-beta.0"
     assert plugin_json["logo"] == "assets/logo.svg"
 
     mcp_cfg = json.loads((target / "mcp_config.json").read_text(encoding="utf-8"))

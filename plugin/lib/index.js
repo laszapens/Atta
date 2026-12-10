@@ -66,7 +66,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url)) // .../plugin/lib
 const NL = String.fromCharCode(10)
-const VERSION = '1.3.2-beta.0'
+const VERSION = '1.3.5-beta.0'
 const PLUGIN_NAME = '@atta/dsh-atta'
 const DIAGNOSTIC_TOOL = 'atta_plugin_status'
 
@@ -460,7 +460,7 @@ const schemasteryResolve = { via: null, tried: [] }
 //          assumed: `python3` on PATH may be a different environment than the
 //          one where atta's dependencies (numpy, trimesh) live.
 
-const PYTHON_PROBE = 'import atta, sys; sys.stdout.write(atta.__version__)'
+const PYTHON_PROBE = 'import atta, numpy, sys; sys.stdout.write(atta.__version__)'
 const PYTHON_PROBE_TIMEOUT_MS = 20000
 
 /**

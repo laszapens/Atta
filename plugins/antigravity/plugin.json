@@ -1,16 +1,16 @@
 {
   "name": "atta",
-  "displayName": "Atta 1.3.2beta",
-  "version": "1.3.2-beta.0",
-  "description": "Atta 1.3.2beta (sculpt-prism) blank-slate parametric CAD & sculpting kernel: 77 pure geometry ops, true Quad SubD + semi-sharp creases, Scheme 4 local ROI sparse SDF sculpting, STM/laser/zebra micro-perception, 2.5D sculpting canvas, 20-mate SE(3) assembly, ATTA-SEED v1 local seed hub, and 15 geometry tools.",
-  "logo": "assets/logo.svg",
+  "displayName": "Atta 1.3.5beta (gauss-core)",
+  "version": "1.3.5-beta.0",
+  "description": "Atta 1.3.5beta (gauss-core) — Blender-free parametric CAD kernel for AI agents: 4-tool progressive MCP (~1k tokens), native trimesh GLB/3MF/STL/OBJ + analytic STEP/DXF/SVG export, zero-Blender 4-view/zebra/curvature preview, B-Rep/SDF bevel discipline, and 7 on-demand lazy Lego modules.",
   "author": {
     "name": "Atta"
   },
+  "logo": "assets/logo.svg",
   "repository": "https://github.com/laszapens/Atta",
   "suggestedPrompts": [
-    "运行 atta_doctor 确认 Atta 1.3.2beta (sculpt-prism) 内核就绪",
-    "用 subd_cage + 方案 4 稀疏 SDF 雕刻构建带装配接口冻结保护的流线外壳，并用 atta_sculpt(op='micro_scan') 做 STM、激光曲率梳与 50ms 斑马纹诊断",
-    "用 atta_sculpt(op='canvas_export' -> 'canvas_apply') 在曲面上通过 2.5D 画布雕刻面板缝隙，并导出带 UV 与折痕的真四边资产"
+    "Run atta_module(action='doctor') to verify Atta 1.3.5beta gauss-core is active",
+    "Build a B-Rep filleted industrial bracket, inspect with 4-view/zebra/curvature previews, and export GLB/3MF/STL/STEP",
+    "Enable the assembly module via atta_module(action='enable', module='assembly') to inspect its skill and run an SE(3) assembly check"
   ]
 }

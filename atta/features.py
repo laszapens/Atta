@@ -10,9 +10,11 @@ acyclic dependencies, known ops and allowed arguments.  Every failure raises
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, MutableMapping
 import ast
+import importlib
 import math
+import threading
 
 import numpy as np
 
@@ -23,7 +25,14 @@ from . import surfaces as _S
 from .errors import AttaError
 from .mesh import Mesh
 
-__all__ = ["FEATURE_OPS", "evaluate", "register_op", "extra_ops"]
+__all__ = [
+    "FEATURE_OPS",
+    "evaluate",
+    "register_op",
+    "extra_ops",
+    "ensure_op",
+    "load_all_ops",
+]
 
 _UNIT = {"mm": 1e-3, "cm": 1e-2, "m": 1.0, "in": 0.0254}
 _MAX_COMP_ITEMS = 2048
@@ -134,10 +143,10 @@ _FUNCS = {
     "gear2d": _expr_gear2d, "catmull": _expr_catmull, "bezier": _expr_bezier,
 }
 
-#: op name -> callable, for ops registered by family modules at import time
+#: op name -> callable, for ops registered by family modules on demand
 _EXTRA_OPS: dict = {}
 
-FEATURE_OPS = {
+_BUILTIN_OPS: dict[str, dict] = {
     "box": {"required": ("size",), "optional": ("center", "align", "tags"), "arity": 0,
             "doc": "Axis-aligned box; size=[x,y,z] mm."},
     "cylinder": {"required": ("radius", "height"),
@@ -192,9 +201,167 @@ FEATURE_OPS = {
               "doc": "Instantiate a reusable sub-graph defined in spec.model.macros or a local ATTA-SEED macro."},
 }
 
+#: Declarative lazy provider table: op_name -> (module_path, optional_loader_fn).
+#: Zero family modules are imported at startup; each provider loads on first use.
+_LAZY_OP_PROVIDERS: dict[str, tuple[str, str | None]] = {
+    # Engineering feature ops (atta.ops_engineering.register_all)
+    **{op: ("atta.ops_engineering", "register_all") for op in (
+        "bend", "boss", "gear_solid", "helix", "hole", "rib", "rounded_box",
+        "shell", "slot", "slot_cut", "split_plane", "taper", "twist",
+    )},
+    # Bio / organic structural ops
+    **{op: ("atta.families.bio", None) for op in (
+        "branch_tree", "capsid", "diatom_frustule", "lattice_shell",
+        "perforated_cylinder", "perforated_valve", "pore_field_shell",
+        "pyramidal_neuron", "ring_stack", "weld_union",
+    )},
+    # Exact B-Rep detail ops
+    "chamfer": ("atta.families.cad_ops", None),
+    "fillet": ("atta.families.cad_ops", None),
+    # Field / implicit / lattice / offset ops
+    "field_tree": ("atta.families.field_ops", None),
+    "sdf": ("atta.families.implicit", None),
+    "gyroid": ("atta.families.lattice", None),
+    "offset": ("atta.families.offset_ops", None),
+    # Form / silhouette / skeleton ops
+    "silhouette": ("atta.families.form_ops", None),
+    "skeleton": ("atta.families.form_ops", None),
+    # Generic mesh & generative ops
+    **{op: ("atta.families.generic_ops", None) for op in (
+        "deform", "heightmap", "hull", "minkowski", "morph",
+        "polyhedron", "projection_extrude",
+    )},
+    # Procedural grammars
+    "lsystem": ("atta.families.grammar_ops", None),
+    "shape_grammar": ("atta.families.grammar_ops", None),
+    # Extended kernel ops
+    **{op: ("atta.families.kernel_ops", None) for op in (
+        "loft2", "pipe", "repair", "sdf_blend", "subdivide", "sweep2",
+    )},
+    # NURBS & surface / SubD / sparse SDF sculpt ops
+    "nurbs_surface": ("atta.families.nurbs_ops", None),
+    **{op: ("atta.families.surface_sculpt_ops", None) for op in (
+        "canvas_sculpt", "curve_network", "loft_spline", "sculpt_field",
+        "stitch_patches", "subd_cage", "surface_displace",
+    )},
+    # Text ops
+    "text_emboss": ("atta.families.text", None),
+    "text_engrave": ("atta.families.text", None),
+}
 
-def extra_ops() -> dict:
+_LOADED_OPS: dict[str, dict] = dict(_BUILTIN_OPS)
+_LOADED_PROVIDERS: set[tuple[str, str | None]] = set()
+_OP_LOCK = threading.RLock()
+
+
+def ensure_op(op_name: str) -> bool:
+    """Ensure ``op_name`` is registered, lazily importing its provider if needed."""
+    key = str(op_name).strip().lower()
+    if key in _LOADED_OPS:
+        return True
+    provider = _LAZY_OP_PROVIDERS.get(key)
+    if provider is None:
+        return False
+    with _OP_LOCK:
+        if key in _LOADED_OPS:
+            return True
+        mod_name, loader_fn = provider
+        mod = importlib.import_module(mod_name)
+        if loader_fn is not None:
+            getattr(mod, loader_fn)()
+        _LOADED_PROVIDERS.add(provider)
+        return key in _LOADED_OPS
+
+
+def load_all_ops() -> list[str]:
+    """Eagerly load every lazy op provider and return all sorted op names."""
+    seen: set[tuple[str, str | None]] = set()
+    for op, provider in _LAZY_OP_PROVIDERS.items():
+        if provider not in seen:
+            seen.add(provider)
+            ensure_op(op)
+    return sorted(FEATURE_OPS)
+
+
+class _LazyOpSpec(Mapping):
+    """Deferred op spec proxy; triggers ``ensure_op`` only when inspected."""
+
+    __slots__ = ("_op",)
+
+    def __init__(self, op: str) -> None:
+        self._op = op
+
+    def _resolve(self) -> dict:
+        ensure_op(self._op)
+        return _LOADED_OPS.get(self._op, {})
+
+    def __bool__(self) -> bool:
+        return True
+
+    def __getitem__(self, key):
+        return self._resolve()[key]
+
+    def __iter__(self):
+        return iter(self._resolve())
+
+    def __len__(self) -> int:
+        return len(self._resolve())
+
+    def __contains__(self, key) -> bool:
+        return key in self._resolve()
+
+    def get(self, key, default=None):
+        return self._resolve().get(key, default)
+
+    def copy(self) -> dict:
+        return dict(self._resolve())
+
+    def __repr__(self) -> str:
+        if self._op in _LOADED_OPS:
+            return repr(_LOADED_OPS[self._op])
+        return f"<LazyOpSpec {self._op!r}>"
+
+
+class _LazyFeatureOps(MutableMapping):
+    """Lazy op registry: zero family imports on startup, O(1) lookup & catalog."""
+
+    def __getitem__(self, key: str):
+        k = str(key)
+        if k in _LOADED_OPS:
+            return _LOADED_OPS[k]
+        if k in _LAZY_OP_PROVIDERS:
+            return _LazyOpSpec(k)
+        raise KeyError(key)
+
+    def __setitem__(self, key: str, value: dict) -> None:
+        _LOADED_OPS[str(key)] = value
+
+    def __delitem__(self, key: str) -> None:
+        del _LOADED_OPS[str(key)]
+
+    def __contains__(self, key: object) -> bool:
+        if not isinstance(key, str):
+            return False
+        return key in _LOADED_OPS or key in _LAZY_OP_PROVIDERS
+
+    def __iter__(self):
+        seen = set(_LOADED_OPS)
+        yield from _LOADED_OPS
+        for k in _LAZY_OP_PROVIDERS:
+            if k not in seen:
+                yield k
+
+    def __len__(self) -> int:
+        return len(set(_LOADED_OPS) | set(_LAZY_OP_PROVIDERS))
+
+
+FEATURE_OPS: MutableMapping[str, Any] = _LazyFeatureOps()
+
+
+def extra_ops(*, load_all: bool = False) -> dict:
     """Ops contributed by family modules (name -> callable)."""
+    if load_all:
+        load_all_ops()
     return dict(_EXTRA_OPS)
 
 
@@ -260,6 +427,7 @@ def arg_kinds(op: str) -> dict:
     come from :data:`_ARG_TYPES`.  A missing entry means "not declared", and
     validation then only checks that the key is allowed.
     """
+    ensure_op(str(op))
     entry = FEATURE_OPS.get(str(op)) or {}
     declared = entry.get("args")
     if isinstance(declared, dict):
@@ -278,7 +446,7 @@ def register_op(name, spec, fn):
     if not name or not name.replace("_", "").isalnum():
         raise AttaError("bad_arg", "op name must be an identifier", path="op",
                         fix="use snake_case, e.g. text_engrave")
-    if name in FEATURE_OPS and name not in _EXTRA_OPS:
+    if name in _BUILTIN_OPS:
         raise AttaError("duplicate_op", "op %r is already a built-in" % name,
                         path="op", fix="pick a new name")
     spec = dict(spec or {})
@@ -547,6 +715,7 @@ def _mat(v, name, cols, path, min_rows=2, scale=1.0):
 
 
 def _prepare(op, args, meshes, scale, path):
+    ensure_op(op)
     spec = FEATURE_OPS[op]
     allowed = set(spec["required"]) | set(spec["optional"])
     for key in args:
@@ -918,6 +1087,7 @@ def _apply(op, p):
     if op == "transform":
         return p["mesh"].transform(translate=p["translate"], rotate_deg=p["rotate_deg"],
                                    scale=p["scale"], pivot=p["pivot"])
+    ensure_op(op)
     fn = _EXTRA_OPS.get(op)
     if fn is not None:
         return fn(**p)
@@ -950,6 +1120,7 @@ def _graph_closure(rows, index, output):
         row = rows[index[fid]]
         path = "features[%d]" % index[fid]
         op = str(row.get("op", "")).lower()
+        ensure_op(op)
         entry = FEATURE_OPS.get(op)
         if entry is None:
             raise AttaError("unknown_feature", "unknown feature op %r" % op,
@@ -1292,6 +1463,7 @@ def evaluate(features, params=None, units="mm", output=None, *,
         state[fid] = 1
         row = rows[i]
         op = str(row.get("op", "")).lower()
+        ensure_op(op)
         spec = FEATURE_OPS.get(op)
         if spec is None:
             raise AttaError("unknown_feature", "unknown feature op %r" % op,

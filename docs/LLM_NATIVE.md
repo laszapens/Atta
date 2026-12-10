@@ -35,43 +35,47 @@ intent, stable ids, measured facts, and actionable errors**.
    Inferring a default is allowed; pretending it was measured is not. The
    ledger separates `basis: design_default` from measured facts.
 
-8. **Fast loop and slow loop are different products.**
-   Draft geometry is numpy, sub-second. Final geometry goes through Blender
-   modifiers, render, and verify. Do not pay the slow loop for a shape idea.
+8. **Fast zero-Blender loop vs optional studio loop.**
+   Modeling, verification, `native_numpy` previews (`quad`, `zebra`, `curvature`,
+   `normal`, `depth`, `matcap`), and `.glb`/`.3mf`/`.stl`/`.obj`/`.step`/`.dxf`/`.svg_drawing`
+   export all run in Python without Blender. Optional EEVEE/Cycles cinema renders
+   and `.blend` export live in the lazy `blender_studio` module.
 
 9. **The interface is honest about uncertainty.**
    `exact: false` on sampled wall/clearance/curvature. `degraded` is a real
    verdict, not a soft pass. `deliver` refuses it unless a human says otherwise.
 
 10. **One source of truth per surface.**
-    Ten tools in `agent/tools.py`; one spec in `spec.py`; one verify in
-    `verify.py`; one Blender worker. Host adapters are shells, not forks.
+    Four core tools + 7 lazy Lego modules in `agent/tools.py` & `core/registry.py`;
+    one spec in `spec.py`; one verify in `verify.py`; one local seed hub in `seed_hub.py`;
+    one native exporter in `core/export.py`. Host adapters are shells, not forks.
 
 ## Anti-patterns explicitly rejected
 
 * Simulating mouse clicks and viewport navigation.
 * Letting the model write raw `.blend` or `.dxf` bytes.
-* Rendering a full image just to discover the basic shape; use the ASCII
-  viewfinder first.
+* Rendering a full image just to discover the basic shape; use 4-channel
+  `describe(perceive=true)` or 50ms `sculpt(op="micro_scan")` first.
 * Passing a rendered image as the only evidence of watertightness.
 * A global `params.json` shared by unrelated projects.
-* 88 flat ops exposed as 88 tools.
+* 77 flat ops exposed as 77 tools.
 * A "creative mode" that fabricates measurements.
 * Silent clamping without an `applied_patches` record.
+* Arbitrary executable Python inside reusable design seeds.
 
 ## The intended agent loop
 
 ```
-catalog                         what can I build?
-spec(propose)                   what did I leave unspecified?
-model(draft)                    give me a shape and a fact card
-describe(perceive=true)         text + ASCII outlines/sections, no render
-describe(trace=true)            how was it built, step by step?
-describe(compare_to=<id>)       what changed? silhouette IoU + +/-
-model(patches=...)              change one thing, not the world
-verify                          is it actually a solid, within constraints?
-preview                         let me look, knowing this is judgement
-deliver                         export + manifest + receipt
+atta_module(action="skill", ...)    read compact module skill docs on demand
+atta_model(op="validate"|"sketch")  check constraints, defaults, and 2D sketch DOF
+atta_model(spec=...)                build Spec v3 graph/assembly -> model_id + facts
+atta_inspect(verify=true, preview=true, preview_modes=["quad","zebra","curvature"])
+                                    measure, 3-state verify, native_numpy PNGs
+atta_inspect(compare_to=<id>)       what changed? 3D chamfer/Hausdorff/IoU diff
+atta_model(model_id=..., patches=...) patch one thing, not the world
+atta_module(action="call", ...)     optional lazy module (assembly/solver/sculpt/perception/seeds/design)
+atta_deliver(formats=["glb","3mf","stl","step","dxf","svg_drawing"])
+                                    verify-gated zero-Blender export + manifest
 ```
 
 The model is allowed to stop after any line. The artifact at each line is
@@ -112,11 +116,14 @@ preview                         assembled scene, judgement only
 deliver                         named-part GLB + per-part OBJ/STL + manifest
 ```
 
-Mates are the constraint language: `coincident`, `concentric`/`axis`, `plane`,
-`distance`, `angle`, `tangent`, `gear`, `insert`, `parallel`, `perpendicular`,
-`lock`, `point_on_plane`. `dof` comes from the rank of the mate Jacobian, not
-from a guess; `fully_constrained` is a gate, and a residual conflict is reported
-per mate. Assembly parameters can be solved too:
+Mates are the constraint language (**20** types): `coincident`, `concentric`,
+`axis`, `plane`, `distance`, `angle`, `tangent`, `gear`, `insert`, `parallel`,
+`perpendicular`, `lock`, `point_on_plane`, plus `hinge`, `slider`, `ball_joint`,
+`cylindrical`, `slot`, `screw`, `rack_pinion`. `dof` comes from the rank of the
+mate Jacobian, not from a guess; `fully_constrained` is a gate, and a residual
+conflict is reported per mate. Use `atta_assembly` for `mass_properties`,
+`sweep_motion`, `tolerance_stack`, `seat_contact`, and `resolve_collisions`.
+Assembly parameters can be solved too:
 `variant(base=<assembly>, targets={"dof": 0, "collisions": 0})` addresses part
 parameters as `part.param`.
 

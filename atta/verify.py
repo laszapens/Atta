@@ -217,8 +217,8 @@ def _silhouette_checks(checks, mesh, spec, severity):
                            "target model %r is not in this workspace" % (target_id,),
                            "build the target first, or pass its model_id")
                     continue
-                from . import engine as _engine
-                _, tmesh, _ = _engine._load(str(target_id))
+                from .core import kernel as _kernel
+                _, tmesh, _ = _kernel.load_model(str(target_id))
                 target = tmesh
             report = _form.form_agreement(mesh, target, views=(view,),
                                           res=int(row.get("res", 32)))
@@ -264,8 +264,8 @@ def _mesh_agreement_checks(checks, mesh, spec, reference_mesh):
                        "target model %r is not in this workspace" % (target_id,),
                        "build the target first, or pass reference_mesh=Mesh(...)")
                 return
-            from . import engine as _engine
-            _, ref, _ = _engine._load(str(target_id))
+            from .core import kernel as _kernel
+            _, ref, _ = _kernel.load_model(str(target_id))
         except Exception as exc:  # noqa: BLE001
             _check(checks, "mesh_agreement", False, "error",
                    {"target_model_id": target_id}, "resolved reference mesh",

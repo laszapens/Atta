@@ -43,3 +43,4 @@ jobs:
           tests/test_v131_blank_slate_monster.py tests/test_seeds.py
           tests/test_agent_tools.py tests/test_agent_mcp.py
           tests/test_docs_sync.py tests/test_install.py
+          tests/test_v135_gauss_core.py
