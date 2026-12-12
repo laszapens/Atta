@@ -60,9 +60,26 @@ lobes(mesh, count=12, amplitude=0.03, phase_deg=0.0, twist_deg=0.0) -> Mesh
 extrude(loop_xy, height, direction=(0,0,1), caps=True, holes_xy=None) -> Mesh
 ```
 
+Hermite `coons` estimates missing corner twists from the boundary curves
+with [Adini's method](https://etheses.bham.ac.uk/id/eprint/6502/1/Lockyer2007PhD.pdf#page=62).
+For `gordon`, provide two ordered families of sampled 3D curves with a single
+intersection per pair. Each curve uses normalized sample indices as its native
+parameters. Monotone cubic maps place the intersections at the averaged nodes
+in `meta["gordon_nodes"]`. The sampled axes in `meta["quad_grid"]` include those
+nodes when the grid has enough rows and columns.
+
 `nurbs.py`
 
 ```python
+surface = NURBSSurface(control_points, weights=None, degree_u=None, degree_v=None,
+                       knots_u=None, knots_v=None)
+surface.evaluate(u, v)
+surface.derivatives(u, v) -> (Su, Sv)
+surface.second_derivatives(u, v) -> (Suu, Suv, Svv)
+surface.normal(u, v)
+surface.insert_knot_u(u, times=1) -> NURBSSurface
+surface.insert_knot_v(v, times=1) -> NURBSSurface
+surface.closest_param(point, initial=None, tol=1e-12, max_iter=40) -> (u, v)
 tessellate(surface, *, tolerance=5e-5, u_samples=3, v_samples=3,
            max_vertices=100000, max_faces=200000, max_evaluations=1000000,
            max_refinements=8, fail_on_tolerance=True, flip=False,

@@ -37,6 +37,7 @@ import math
 
 import numpy as np
 
+from ._polygons import earclip
 from .errors import AttaError
 from .mesh import Mesh
 
@@ -211,17 +212,13 @@ def fill_holes(mesh: Mesh, *, max_edges=0, mode="centroid") -> Mesh:
         if max_edges and len(loop) > int(max_edges):
             continue
         pts = verts[0][np.asarray(loop, dtype=np.int64)]
-        mode_local = mode
         if mode == "planar":
             tri = _earclip_3d(pts)
             if tri is not None:
-                for (a, b, c) in tri:
-                    extra_faces.append((loop[a], loop[b], loop[c]))
-                continue
-            # Ear clipping failed (self-intersecting or degenerate loop);
-            # fall back to a centroid fan, which always produces triangles.
-            mode_local = "centroid"
-        if mode_local == "fan":
+                extra_faces.extend((loop[a], loop[b], loop[c]) for a, b, c in tri)
+            # An ambiguous cap is safer left open for inspection.
+            continue
+        if mode == "fan":
             for i in range(1, len(loop) - 1):
                 extra_faces.append((loop[0], loop[i], loop[i + 1]))
         else:
@@ -245,55 +242,12 @@ def _earclip_3d(pts):
     n = len(pts)
     if n < 3:
         return None
-    c = pts.mean(axis=0)
-    q = pts - c
+    q = pts - pts.mean(axis=0)
     _, _, vt = np.linalg.svd(q, full_matrices=False)
-    p2 = q @ vt[:2].T
-    # Ensure CCW
-    area = 0.5 * float(np.sum(p2[:, 0] * np.roll(p2[:, 1], -1)
-                              - p2[:, 1] * np.roll(p2[:, 0], -1)))
-    order = list(range(n))
-    if area < 0:
-        order.reverse()
-        p2 = p2[order]
-    idx = list(range(len(order)))
-    out = []
-    guard = 0
-    while len(idx) > 3 and guard < 4 * n * n:
-        guard += 1
-        clipped = False
-        for k in range(len(idx)):
-            i0, i1, i2 = idx[k - 1], idx[k], idx[(k + 1) % len(idx)]
-            a, b, c2 = p2[i0], p2[i1], p2[i2]
-            cross = (b[0] - a[0]) * (c2[1] - a[1]) - (b[1] - a[1]) * (c2[0] - a[0])
-            if cross <= 1e-18:
-                continue
-            ok = True
-            for m in idx:
-                if m in (i0, i1, i2):
-                    continue
-                if _pt_in_tri(p2[m], a, b, c2):
-                    ok = False
-                    break
-            if ok:
-                out.append((order[i0], order[i1], order[i2]))
-                idx.pop(k)
-                clipped = True
-                break
-        if not clipped:
-            return None
-    if len(idx) == 3:
-        out.append((order[idx[0]], order[idx[1]], order[idx[2]]))
-    return out
-
-
-def _pt_in_tri(p, a, b, c):
-    d1 = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
-    d2 = (c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0])
-    d3 = (a[0] - c[0]) * (p[1] - c[1]) - (a[1] - c[1]) * (p[0] - c[0])
-    has_neg = (d1 < 0) or (d2 < 0) or (d3 < 0)
-    has_pos = (d1 > 0) or (d2 > 0) or (d3 > 0)
-    return not (has_neg and has_pos)
+    try:
+        return earclip(q @ vt[:2].T)
+    except AttaError:
+        return None
 
 
 # ---------------------------------------------------------------- winding

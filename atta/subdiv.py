@@ -20,7 +20,7 @@ Schemes
 ``simple``
     Linear midpoint split: no smoothing, just four times the triangles.
 
-Pure ``numpy`` (plus :mod:`atta.quadmesh`), zero heavy dependencies.
+NumPy topology with SciPy sparse operators imported only during subdivision.
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ from typing import Mapping
 
 import numpy as np
 
+from ._polygons import corners, edge_keys, edge_table, face_buffer, incident_pairs
 from .errors import AttaError
 from .mesh import Mesh
 from .quadmesh import QuadMesh
@@ -48,464 +49,137 @@ __all__ = [
 
 # ---------------------------------------------------------------- topology
 
-def _edge_arrays(faces):
-    """Unique undirected edges and the per-face edge ids.
-
-    Returns ``(edges, face_edges)`` where ``edges`` is ``(E, 2)`` sorted pairs
-    and ``face_edges`` is ``(F, n)`` with the edge id of face corner ``k``
-    (between ``f[k]`` and ``f[k+1]``).
-    """
-    n = faces.shape[1]
-    starts = faces
-    ends = np.roll(faces, -1, axis=1)
-    pairs = np.stack([starts, ends], axis=2)          # (F, n, 2)
-    flat = pairs.reshape(-1, 2)
-    key = np.sort(flat, axis=1)
-    edges, inverse = np.unique(key, axis=0, return_inverse=True)
-    return edges, inverse.reshape(faces.shape[0], n)
+def _crease_weights(creases, edges):
+    weights = np.zeros(len(edges))
+    if creases:
+        keys = edge_keys(*edges.T)
+        query = edge_keys(*np.asarray(list(creases), dtype=np.int64).T)
+        idx = np.minimum(np.searchsorted(keys, query), len(keys) - 1)
+        found = keys[idx] == query
+        weights[idx[found]] = np.fromiter(creases.values(), float)[found].clip(0, 10)
+    return weights
 
 
-def _edge_adjacency(edges, face_edges, n_faces):
-    """For each edge: first face, second face (-1 if boundary), use count."""
-    flat = face_edges.ravel()
-    face_of = np.repeat(np.arange(n_faces), face_edges.shape[1])
-    order = np.argsort(flat, kind="stable")
-    e_sorted = flat[order]
-    f_sorted = face_of[order]
-    counts = np.bincount(e_sorted, minlength=len(edges))
-    starts = np.concatenate([[0], np.cumsum(counts)[:-1]])
-    first = np.full(len(edges), -1, dtype=np.int64)
-    second = np.full(len(edges), -1, dtype=np.int64)
-    has = counts > 0
-    first[has] = f_sorted[starts[has]]
-    two = counts >= 2
-    if two.any():
-        second[two] = f_sorted[starts[two] + 1]
-    return first, second, counts
+def _vertex_masks(qm, edges, counts, ew, valence):
+    """Smooth, two-neighbour crease and pinned fractions, in old vertex order."""
+    n = len(qm.verts)
+    pin = np.zeros(n)
+    if qm.vertex_creases:
+        pin[np.fromiter(qm.vertex_creases, np.int64)] = np.fromiter(qm.vertex_creases.values(), float)
+    boundary = counts == 1
+    b = np.bincount(edges[boundary].ravel(), minlength=n)
+    pin[(valence == 0) | ((b != 0) & ((b != 2) | (valence == 1)))] = 1
+    pin[edges[counts > 2]] = 1
+    np.clip(pin, 0, 1, out=pin)
+
+    # Boundary edges outrank all finite creases. An incoming interior crease
+    # then controls the boundary-to-corner transition by exactly its own weight.
+    selected = boundary | (ew > 0)
+    pairs = edges[selected]
+    v, adj = pairs.ravel(), pairs[:, ::-1].ravel()
+    w = np.repeat(np.where(boundary[selected], 11.0, ew[selected]), 2)
+    order = np.lexsort((-w, v))
+    v, adj, w = v[order], adj[order], w[order]
+    owners, start, cnt = np.unique(v, return_index=True, return_counts=True)
+    two = cnt >= 2
+    rows, first = owners[two], start[two]
+    neighbours = adj[first[:, None] + np.arange(2)]
+    crease = np.zeros(n)
+    crease[rows] = np.minimum(1, (w[first] + w[first + 1]) * 0.5)
+
+    # A third edge fading through (0,1) interpolates the two strongest
+    # neighbours' crease mask toward the corner. Equal fractional creases
+    # blend directly from smooth to pinned, without choosing a preferred pair.
+    three = cnt >= 3
+    i, j = owners[three], start[three]
+    corner = np.minimum(1, w[j + 2])
+    smooth = 1 - crease
+    crease[i] -= corner
+    # Boundary and vertex sharpness compete for the same pinned mask.
+    # Preserve the stronger one when an interior edge reaches the boundary.
+    crease *= 1 - pin
+    on_boundary = i[b[i] == 2]
+    crease[on_boundary] = 1 - np.maximum(pin[on_boundary], corner[b[i] == 2])
+    smooth *= 1 - pin
+    return smooth, crease, rows, neighbours
 
 
-def _opposite_vertex(faces, edge, face):
-    """The vertex of ``face`` that is neither endpoint of ``edge``."""
-    a, b = int(edge[0]), int(edge[1])
-    for v in faces[face]:
-        v = int(v)
-        if v != a and v != b:
-            return v
-    return -1
+def _cc_operator(qm, ids, sizes, owner, edges, inv, counts, ew):
+    """Compose sparse face and one-ring masks into one (V+E+F) x V CSR."""
+    from scipy.sparse import csr_matrix, diags, vstack
 
+    n, ne, nf = len(qm.verts), len(edges), len(sizes)
+    f = csr_matrix((np.repeat(1.0 / sizes, sizes), ids, np.r_[0, sizes.cumsum()]),
+                   shape=(nf, n))
+    # Edge mask is midpoint + smooth fraction * (adjacent face mean - midpoint)/2.
+    blend = np.where(counts == 2, 0.25 * (1 - np.minimum(1, ew)), 0.0)
+    e = csr_matrix((np.repeat(0.5 - blend, 2), edges.ravel(), np.arange(0, 2 * ne + 1, 2)),
+                   shape=(ne, n))
+    edge_faces = csr_matrix((blend[inv], (inv, owner)), shape=(ne, nf))
+    edge_faces.eliminate_zeros()
+    e += edge_faces @ f
 
-# ---------------------------------------------------------------- quad catmull-clark
-
-def _build_poly_edges(faces: list[tuple[int, ...]]):
-    """Build undirected edge table and adjacency for arbitrary-valence polygon faces."""
-    n_f = len(faces)
-    if n_f == 0:
-        return (np.zeros((0, 2), dtype=np.int64), [],
-                np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64),
-                np.zeros(0, dtype=np.int64), {})
-
-    # Fast vectorized path when all faces share the same corner count (e.g. pure quads/tris).
-    k0 = len(faces[0])
-    if all(len(f) == k0 for f in faces):
-        f_arr = np.asarray(faces, dtype=np.int64)
-        edges, face_edges_arr = _edge_arrays(f_arr)
-        e_f0, e_f1, e_cnt = _edge_adjacency(edges, face_edges_arr, n_f)
-        edge_map = {(int(edges[i, 0]), int(edges[i, 1])): i for i in range(len(edges))}
-        return edges, face_edges_arr, e_f0, e_f1, e_cnt, edge_map
-
-    # General polygon path (mixed tris/quads/n-gons).
-    edge_map: dict[tuple[int, int], int] = {}
-    edge_list: list[tuple[int, int]] = []
-    face_edges: list[list[int]] = []
-    e_faces: list[list[int]] = []
-    for fi, f in enumerate(faces):
-        k = len(f)
-        fe = []
-        for c in range(k):
-            a, b = f[c], f[(c + 1) % k]
-            key = (a, b) if a < b else (b, a)
-            ei = edge_map.get(key)
-            if ei is None:
-                ei = len(edge_list)
-                edge_map[key] = ei
-                edge_list.append(key)
-                e_faces.append([fi])
-            else:
-                e_faces[ei].append(fi)
-            fe.append(ei)
-        face_edges.append(fe)
-
-    n_e = len(edge_list)
-    edges = np.asarray(edge_list, dtype=np.int64)
-    e_f0 = np.full(n_e, -1, dtype=np.int64)
-    e_f1 = np.full(n_e, -1, dtype=np.int64)
-    e_cnt = np.zeros(n_e, dtype=np.int64)
-    for ei, inc in enumerate(e_faces):
-        e_cnt[ei] = len(inc)
-        if len(inc) >= 1:
-            e_f0[ei] = inc[0]
-        if len(inc) >= 2:
-            e_f1[ei] = inc[1]
-    return edges, face_edges, e_f0, e_f1, e_cnt, edge_map
+    m = np.bincount(ids, minlength=n)
+    degree = np.bincount(edges.ravel(), minlength=n)
+    smooth, crease, rows, neighbours = _vertex_masks(qm, edges, counts, ew, m)
+    # Expand (F + 2R + (m-3)V) / m. Low valences use (F+R)/2.
+    denom = np.maximum(1, m)
+    face_share = smooth * np.where(m >= 3, 1.0 / denom, 0.5)
+    neighbour_share = smooth * np.where(m >= 3, 1.0 / denom, 0.25)
+    center = 1.0 - face_share - neighbour_share - 0.25 * crease
+    v = diags(center, format="csr")
+    vertex_faces = csr_matrix(((face_share / denom)[ids], (ids, owner)), shape=(n, nf))
+    vertex_faces.eliminate_zeros()
+    v += vertex_faces @ f
+    a, b = edges.ravel(), edges[:, ::-1].ravel()
+    v += csr_matrix(((neighbour_share / np.maximum(1, degree))[a], (a, b)), shape=(n, n))
+    if len(rows):
+        v += csr_matrix((np.repeat(crease[rows] / 8, 2),
+                         (np.repeat(rows, 2), neighbours.ravel())), shape=(n, n))
+    return vstack((v, e, f), format="csr")
 
 
 def _cc_quad_once(qm: QuadMesh) -> QuadMesh:
-    """Single level of DeRose-Kass-Truong (1998) semi-sharp Catmull-Clark on ``QuadMesh``."""
-    verts = qm.verts
-    faces = qm.faces
-    n_v = len(verts)
-    n_f = len(faces)
+    """One Catmull-Clark level on a mixed polygon cage."""
+    n = len(qm.verts)
+    ids, sizes = face_buffer(qm.faces)
+    starts, owner, nxt = corners(sizes)
+    edges, inv, counts = edge_table(ids, ids[nxt])
+    ew = _crease_weights(qm.creases, edges)
+    op = _cc_operator(qm, ids, sizes, owner, edges, inv, counts, ew)
+    attributes = np.column_stack((qm.verts, *qm.weights.values())) if qm.weights else qm.verts
+    result = op @ attributes
+    weights = {name: result[:, k] for k, name in enumerate(qm.weights, 3)}
 
-    edges, face_edges, e_f0, e_f1, e_cnt, edge_map = _build_poly_edges(faces)
-    n_e = len(edges)
-    uniform_faces = isinstance(face_edges, np.ndarray)
+    def children(corner, edge, vertex_count, edge_count):
+        quads = np.empty((len(corner), 4), dtype=np.int64)
+        quads[:, 0] = corner
+        quads[:, 1] = vertex_count + edge
+        quads[:, 2] = vertex_count + edge_count + owner
+        quads[nxt, 3] = quads[:, 1]
+        return quads
 
-    # 1. Face points (and weight face values)
-    weight_names = list(qm.weights.keys())
-    if uniform_faces:
-        f_arr = np.asarray(faces, dtype=np.int64)
-        face_pts = verts[f_arr].mean(axis=1)
-        face_w = {g: qm.weights[g][f_arr].mean(axis=1) for g in weight_names}
-    else:
-        face_pts = np.empty((n_f, 3), dtype=np.float64)
-        face_w = {g: np.empty(n_f, dtype=np.float64) for g in weight_names}
-        for fi, f in enumerate(faces):
-            idx = list(f)
-            face_pts[fi] = verts[idx].mean(axis=0)
-            for g in weight_names:
-                face_w[g][fi] = float(qm.weights[g][idx].mean())
+    faces = children(ids, inv, n, len(edges))
+    tags = None if qm.face_tags is None else np.repeat(np.asarray(qm.face_tags, object), sizes).tolist()
+    keep = np.flatnonzero(ew > 1)
+    child_edges = np.column_stack((edges[keep].ravel(), np.repeat(n + keep, 2)))
+    creases = dict(zip(zip(*child_edges.T.tolist()), np.repeat(ew[keep] - 1, 2).tolist()))
+    vertex_creases = {v: w - 1 for v, w in qm.vertex_creases.items() if w > 1}
 
-    # 2. Edge crease weights array (n_e,)
-    ew = np.zeros(n_e, dtype=np.float64)
-    if qm.creases:
-        for ek, w in qm.creases.items():
-            ei = edge_map.get(ek)
-            if ei is not None and w > 0.0:
-                ew[ei] = min(10.0, float(w))
+    uvs = uv_faces = None
+    if qm.uv_faces is not None:
+        # Independent half-edge table keeps the two sides of a UV seam separate.
+        uv_ids, _ = face_buffer(qm.uv_faces)
+        uv_edges, uv_inv, _ = edge_table(uv_ids, uv_ids[nxt])
+        mid = qm.uvs[uv_edges].mean(axis=1)
+        centers = np.add.reduceat(qm.uvs[uv_ids], starts, axis=0) / sizes[:, None]
+        uvs = np.vstack((qm.uvs, mid, centers))
+        uv_faces = children(uv_ids, uv_inv, len(qm.uvs), len(uv_edges))
 
-    # 3. Edge points (DeRose semi-sharp edge mask)
-    u_idx = edges[:, 0]
-    v_idx = edges[:, 1]
-    e_sharp = 0.5 * (verts[u_idx] + verts[v_idx])
-    edge_pts = e_sharp.copy()
-    inter = (e_cnt == 2)
-    boundary = (e_cnt < 2)
-    w_eff_inter = np.clip(ew[inter], 0.0, 1.0) if inter.any() else np.zeros(0)
-    if inter.any():
-        e_smooth = 0.25 * (verts[u_idx[inter]] + verts[v_idx[inter]]
-                           + face_pts[e_f0[inter]] + face_pts[e_f1[inter]])
-        edge_pts[inter] = ((1.0 - w_eff_inter[:, None]) * e_smooth
-                           + w_eff_inter[:, None] * e_sharp[inter])
-
-    edge_w: dict[str, np.ndarray] = {}
-    for g in weight_names:
-        wg = qm.weights[g]
-        ew_sharp = 0.5 * (wg[u_idx] + wg[v_idx])
-        ew_out = ew_sharp.copy()
-        if inter.any():
-            ew_smooth = 0.25 * (wg[u_idx[inter]] + wg[v_idx[inter]]
-                                + face_w[g][e_f0[inter]] + face_w[g][e_f1[inter]])
-            ew_out[inter] = (1.0 - w_eff_inter) * ew_smooth + w_eff_inter * ew_sharp[inter]
-        edge_w[g] = ew_out
-
-    # 4. Vectorized smooth Catmull-Clark vertex positions & weight stencils
-    F_sum = np.zeros((n_v, 3), dtype=np.float64)
-    F_cnt = np.zeros(n_v, dtype=np.int64)
-    F_w_sum = {g: np.zeros(n_v, dtype=np.float64) for g in weight_names}
-    if uniform_faces:
-        k_c = f_arr.shape[1]
-        for c in range(k_c):
-            col = f_arr[:, c]
-            np.add.at(F_sum, col, face_pts)
-            np.add.at(F_cnt, col, 1)
-            for g in weight_names:
-                np.add.at(F_w_sum[g], col, face_w[g])
-    else:
-        for fi, f in enumerate(faces):
-            for v in f:
-                F_sum[v] += face_pts[fi]
-                F_cnt[v] += 1
-                for g in weight_names:
-                    F_w_sum[g][v] += face_w[g][fi]
-
-    R_sum = np.zeros((n_v, 3), dtype=np.float64)
-    E_cnt = np.zeros(n_v, dtype=np.int64)
-    np.add.at(R_sum, u_idx, e_sharp)
-    np.add.at(R_sum, v_idx, e_sharp)
-    np.add.at(E_cnt, u_idx, 1)
-    np.add.at(E_cnt, v_idx, 1)
-
-    R_w_sum = {}
-    for g in weight_names:
-        wg = qm.weights[g]
-        mids_w = 0.5 * (wg[u_idx] + wg[v_idx])
-        rw = np.zeros(n_v, dtype=np.float64)
-        np.add.at(rw, u_idx, mids_w)
-        np.add.at(rw, v_idx, mids_w)
-        R_w_sum[g] = rw
-
-    v_new = verts.copy()
-    v_w_new = {g: qm.weights[g].copy() for g in weight_names}
-
-    reg_mask = (F_cnt >= 3) & (E_cnt > 0)
-    if reg_mask.any():
-        n_f_reg = F_cnt[reg_mask].astype(np.float64)
-        n_e_reg = E_cnt[reg_mask].astype(np.float64)
-        F_avg = F_sum[reg_mask] / n_f_reg[:, None]
-        R_avg = R_sum[reg_mask] / n_e_reg[:, None]
-        v_new[reg_mask] = (F_avg + 2.0 * R_avg + (n_f_reg[:, None] - 3.0) * verts[reg_mask]) / n_f_reg[:, None]
-        for g in weight_names:
-            Fw = F_w_sum[g][reg_mask] / n_f_reg
-            Rw = R_w_sum[g][reg_mask] / n_e_reg
-            v_w_new[g][reg_mask] = (Fw + 2.0 * Rw + (n_f_reg - 3.0) * qm.weights[g][reg_mask]) / n_f_reg
-
-    low_mask = (F_cnt > 0) & (F_cnt < 3) & (E_cnt > 0)
-    if low_mask.any():
-        F_avg = F_sum[low_mask] / F_cnt[low_mask, None].astype(np.float64)
-        R_avg = R_sum[low_mask] / E_cnt[low_mask, None].astype(np.float64)
-        v_new[low_mask] = 0.5 * (F_avg + R_avg)
-        for g in weight_names:
-            Fw = F_w_sum[g][low_mask] / F_cnt[low_mask].astype(np.float64)
-            Rw = R_w_sum[g][low_mask] / E_cnt[low_mask].astype(np.float64)
-            v_w_new[g][low_mask] = 0.5 * (Fw + Rw)
-
-    # 5. Apply DeRose semi-sharp boundary / corner / crease / dart vertex masks
-    bnd_edge_ids = np.nonzero(boundary)[0]
-    sharp_edge_ids = np.nonzero(ew > 0.0)[0]
-    nonman_edge_ids = np.nonzero(e_cnt > 2)[0]
-
-    special: set[int] = set()
-    for ei in bnd_edge_ids:
-        special.add(int(u_idx[ei]))
-        special.add(int(v_idx[ei]))
-    for ei in sharp_edge_ids:
-        special.add(int(u_idx[ei]))
-        special.add(int(v_idx[ei]))
-    for ei in nonman_edge_ids:
-        special.add(int(u_idx[ei]))
-        special.add(int(v_idx[ei]))
-    for vid, vc in qm.vertex_creases.items():
-        if vc > 0.0:
-            special.add(int(vid))
-
-    if special:
-        special_edges: dict[int, list[int]] = {v: [] for v in special}
-        for ei in range(n_e):
-            a, b = int(u_idx[ei]), int(v_idx[ei])
-            if a in special_edges:
-                special_edges[a].append(ei)
-            if b in special_edges:
-                special_edges[b].append(ei)
-
-        for v in special:
-            inc_e = special_edges[v]
-            if not inc_e:
-                continue
-            v_smooth_pos = v_new[v].copy()
-            v_smooth_w = {g: float(v_w_new[g][v]) for g in weight_names}
-            v_crease = float(qm.vertex_creases.get(v, 0.0))
-
-            bnd_inc = [ei for ei in inc_e if boundary[ei]]
-            nonman_inc = [ei for ei in inc_e if e_cnt[ei] > 2]
-
-            if nonman_inc:
-                # Pin non-manifold junctions for stability.
-                v_new[v] = verts[v]
-                for g in weight_names:
-                    v_w_new[g][v] = float(qm.weights[g][v])
-                continue
-
-            if bnd_inc:
-                # Boundary vertex rule:
-                # - Valence-2 topological corner (1 incident face) or != 2 boundary edges -> pinned.
-                # - Smooth boundary edge (2 boundary edges, >= 2 incident faces): (6*v + b1 + b2)/8,
-                #   blended toward pinned corner if vertex_crease > 0 or interior sharp edge arrives.
-                if len(bnd_inc) != 2 or int(F_cnt[v]) <= 1:
-                    v_new[v] = verts[v]
-                    for g in weight_names:
-                        v_w_new[g][v] = float(qm.weights[g][v])
-                    continue
-                others = []
-                for ei in bnd_inc:
-                    a, b = int(u_idx[ei]), int(v_idx[ei])
-                    others.append(b if a == v else a)
-                b1, b2 = others[0], others[1]
-                v_bnd = (6.0 * verts[v] + verts[b1] + verts[b2]) / 8.0
-                w_bnd = {g: (6.0 * qm.weights[g][v] + qm.weights[g][b1] + qm.weights[g][b2]) / 8.0
-                         for g in weight_names}
-
-                int_sharp_w = [float(ew[ei]) for ei in inc_e if (not boundary[ei]) and ew[ei] > 0.0]
-                corner_w = max([v_crease] + int_sharp_w) if (v_crease > 0.0 or int_sharp_w) else 0.0
-                if corner_w > 0.0:
-                    alpha = min(1.0, corner_w)
-                    v_new[v] = (1.0 - alpha) * v_bnd + alpha * verts[v]
-                    for g in weight_names:
-                        v_w_new[g][v] = (1.0 - alpha) * w_bnd[g] + alpha * float(qm.weights[g][v])
-                else:
-                    v_new[v] = v_bnd
-                    for g in weight_names:
-                        v_w_new[g][v] = w_bnd[g]
-                continue
-
-            # Interior vertex: gather incident sharp edges (ew > 0).
-            sharp_inc = [(ei, float(ew[ei])) for ei in inc_e if ew[ei] > 0.0]
-            k_sharp = len(sharp_inc)
-
-            if v_crease >= 1.0 or k_sharp >= 3:
-                # Corner rule (pinned v_sharp = verts[v]), blended by effective weight.
-                if v_crease >= 1.0:
-                    alpha = 1.0
-                else:
-                    mean_w = sum(w for _, w in sharp_inc) / float(k_sharp)
-                    alpha = min(1.0, max(v_crease, mean_w))
-                v_new[v] = (1.0 - alpha) * v_smooth_pos + alpha * verts[v]
-                for g in weight_names:
-                    v_w_new[g][v] = (1.0 - alpha) * v_smooth_w[g] + alpha * float(qm.weights[g][v])
-            elif k_sharp == 2:
-                # Crease curve rule: (6*v + u1 + u2) / 8 blended by min(1, 0.5*(w1 + w2)).
-                (e1, w1), (e2, w2) = sharp_inc
-                a1, b1 = int(u_idx[e1]), int(v_idx[e1])
-                a2, b2 = int(u_idx[e2]), int(v_idx[e2])
-                o1 = b1 if a1 == v else a1
-                o2 = b2 if a2 == v else a2
-                v_cr = (6.0 * verts[v] + verts[o1] + verts[o2]) / 8.0
-                alpha_e = min(1.0, 0.5 * (w1 + w2))
-                v_mid = (1.0 - alpha_e) * v_smooth_pos + alpha_e * v_cr
-                if v_crease > 0.0:
-                    av = min(1.0, v_crease)
-                    v_new[v] = (1.0 - av) * v_mid + av * verts[v]
-                else:
-                    v_new[v] = v_mid
-                for g in weight_names:
-                    wg = qm.weights[g]
-                    w_cr = (6.0 * wg[v] + wg[o1] + wg[o2]) / 8.0
-                    w_mid = (1.0 - alpha_e) * v_smooth_w[g] + alpha_e * w_cr
-                    if v_crease > 0.0:
-                        av = min(1.0, v_crease)
-                        v_w_new[g][v] = (1.0 - av) * w_mid + av * float(wg[v])
-                    else:
-                        v_w_new[g][v] = w_mid
-            else:
-                # Dart (k_sharp == 1) or smooth (k_sharp == 0): smooth rule, optionally
-                # blended toward pinned corner when 0 < v_crease < 1.
-                if v_crease > 0.0:
-                    av = min(1.0, v_crease)
-                    v_new[v] = (1.0 - av) * v_smooth_pos + av * verts[v]
-                    for g in weight_names:
-                        v_w_new[g][v] = (1.0 - av) * v_smooth_w[g] + av * float(qm.weights[g][v])
-
-    # 6. Assemble subdivided vertex buffer & weight maps
-    all_verts = np.vstack([v_new, edge_pts, face_pts])
-    new_weights = {
-        g: np.clip(np.concatenate([v_w_new[g], edge_w[g], face_w[g]]), 0.0, 1.0)
-        for g in weight_names
-    }
-
-    # 7. Assemble 100% pure quad faces (every k-gon splits into k quads) + face_tags
-    new_faces: list[tuple[int, int, int, int]] = []
-    new_tags: list[str] | None = [] if qm.face_tags is not None else None
-    face_base = n_v + n_e
-
-    if uniform_faces:
-        k_c = f_arr.shape[1]
-        fe_arr = face_edges
-        fp_ids = face_base + np.arange(n_f, dtype=np.int64)
-        for fi in range(n_f):
-            f = faces[fi]
-            fe = fe_arr[fi]
-            fp = int(fp_ids[fi])
-            tag = qm.face_tags[fi] if new_tags is not None else None
-            for c in range(k_c):
-                new_faces.append((f[c], n_v + int(fe[c]), fp, n_v + int(fe[(c - 1) % k_c])))
-                if new_tags is not None:
-                    new_tags.append(tag)
-    else:
-        for fi, f in enumerate(faces):
-            k_c = len(f)
-            fe = face_edges[fi]
-            fp = face_base + fi
-            tag = qm.face_tags[fi] if new_tags is not None else None
-            for c in range(k_c):
-                new_faces.append((f[c], n_v + fe[c], fp, n_v + fe[(c - 1) % k_c]))
-                if new_tags is not None:
-                    new_tags.append(tag)
-
-    # 8. Child crease & vertex crease decay: w_{k+1} = max(0, w_k - 1)
-    new_creases: dict[tuple[int, int], float] = {}
-    for ei in sharp_edge_ids:
-        w_child = float(ew[ei]) - 1.0
-        if w_child > 0.0:
-            a, b = int(u_idx[ei]), int(v_idx[ei])
-            ev = n_v + int(ei)
-            new_creases[(min(a, ev), max(a, ev))] = w_child
-            new_creases[(min(b, ev), max(b, ev))] = w_child
-
-    new_vcreases: dict[int, float] = {}
-    for vid, vc in qm.vertex_creases.items():
-        vc_child = float(vc) - 1.0
-        if vc_child > 0.0:
-            new_vcreases[int(vid)] = vc_child
-
-    # 9. Linear bilinear UV subdivision (preserves UV seams cleanly)
-    new_uvs = None
-    new_uv_faces = None
-    if qm.uvs is not None and qm.uv_faces is not None:
-        uvs = qm.uvs
-        uv_faces = qm.uv_faces
-        n_uv = len(uvs)
-
-        uv_edge_map: dict[tuple[int, int], int] = {}
-        uv_edge_list: list[tuple[int, int]] = []
-        uv_face_edges: list[list[int]] = []
-        uv_face_pts = np.empty((n_f, 2), dtype=np.float64)
-
-        for fi, uf in enumerate(uv_faces):
-            k_c = len(uf)
-            uv_face_pts[fi] = uvs[list(uf)].mean(axis=0)
-            ufe = []
-            for c in range(k_c):
-                ua, ub = uf[c], uf[(c + 1) % k_c]
-                ek = (ua, ub) if ua < ub else (ub, ua)
-                uei = uv_edge_map.get(ek)
-                if uei is None:
-                    uei = len(uv_edge_list)
-                    uv_edge_map[ek] = uei
-                    uv_edge_list.append(ek)
-                ufe.append(uei)
-            uv_face_edges.append(ufe)
-
-        n_uve = len(uv_edge_list)
-        if n_uve > 0:
-            uv_edges_arr = np.asarray(uv_edge_list, dtype=np.int64)
-            uv_edge_pts = 0.5 * (uvs[uv_edges_arr[:, 0]] + uvs[uv_edges_arr[:, 1]])
-        else:
-            uv_edge_pts = np.zeros((0, 2), dtype=np.float64)
-
-        new_uvs = np.vstack([uvs, uv_edge_pts, uv_face_pts])
-        uv_face_base = n_uv + n_uve
-        new_uv_faces = []
-        for fi, uf in enumerate(uv_faces):
-            k_c = len(uf)
-            ufe = uv_face_edges[fi]
-            ufp = uv_face_base + fi
-            for c in range(k_c):
-                new_uv_faces.append((uf[c], n_uv + ufe[c], ufp, n_uv + ufe[(c - 1) % k_c]))
-
-    out_meta = dict(qm.meta)
-    out_meta["subdiv_scheme"] = "catmull_clark"
-    out_meta["subdiv_level"] = int(out_meta.get("subdiv_level", 0)) + 1
-
-    return QuadMesh(
-        verts=all_verts,
-        faces=new_faces,
-        creases=new_creases,
-        vertex_creases=new_vcreases,
-        weights=new_weights,
-        uvs=new_uvs,
-        uv_faces=new_uv_faces,
-        face_tags=new_tags,
-        meta=out_meta,
-    )
+    meta = dict(qm.meta)
+    meta.update(subdiv_scheme="catmull_clark", subdiv_level=int(meta.get("subdiv_level", 0)) + 1)
+    return QuadMesh(result[:, :3], faces, creases=creases, vertex_creases=vertex_creases,
+                    weights=weights, uvs=uvs, uv_faces=uv_faces, face_tags=tags, meta=meta)
 
 
 def catmull_clark_quad(qmesh: QuadMesh, levels: int = 2, *,
@@ -664,100 +338,59 @@ def loop(mesh: Mesh, levels: int = 1) -> Mesh:
     return out
 
 
+def _split_triangles(faces, mid):
+    a, b, c = faces.T
+    ab, bc, ca = mid.reshape(-1, 3).T
+    return np.column_stack((a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca)).reshape(-1, 3)
+
+
 def _loop_once(mesh: Mesh) -> Mesh:
-    verts = np.asarray(mesh.verts, dtype=np.float64)
-    faces = np.asarray(mesh.faces, dtype=np.int64)
-    n_v = len(verts)
-    edges, face_edges = _edge_arrays(faces)
-    e_first, e_second, e_counts = _edge_adjacency(edges, face_edges, len(faces))
-    boundary = e_counts < 2
+    from scipy.sparse import csr_matrix
 
-    edge_pts = np.empty((len(edges), 3), dtype=np.float64)
-    inter = ~boundary
-    if inter.any():
-        ei = np.nonzero(inter)[0]
-        e = edges[ei]
-        opp = np.zeros((len(ei), 3), dtype=np.float64)
-        for k, j in enumerate(ei):
-            a = _opposite_vertex(faces, edges[j], int(e_first[j]))
-            b = _opposite_vertex(faces, edges[j], int(e_second[j]))
-            if a >= 0 and b >= 0:
-                opp[k] = verts[a] + verts[b]
-            elif a >= 0:
-                opp[k] = verts[a] * 2.0
-            elif b >= 0:
-                opp[k] = verts[b] * 2.0
-        edge_pts[ei] = (verts[e[:, 0]] + verts[e[:, 1]]) * 0.375 + opp * 0.125
-    if boundary.any():
-        e = edges[boundary]
-        edge_pts[boundary] = (verts[e[:, 0]] + verts[e[:, 1]]) * 0.5
+    verts, faces = mesh.verts, mesh.faces
+    n = len(verts)
+    edges, ids, counts = edge_table(faces.ravel(), np.roll(faces, -1, axis=1).ravel())
+    a, b = edges.ravel(), edges[:, ::-1].ravel()
+    degree = np.bincount(a, minlength=n)
+    boundary = counts == 1
+    nb = np.bincount(edges[boundary].ravel(), minlength=n)
+    # Pin isolated, pinch and non-manifold vertices. A regular boundary
+    # receives exactly two 1/8 contributions from its boundary neighbours.
+    regular = (nb == 0) & (degree > 0)
+    curve = nb == 2
+    regular[edges[counts > 2]] = False
+    curve[edges[counts > 2]] = False
+    beta = np.zeros(n)
+    k = degree[regular]
+    beta[regular] = (5/8 - (3/8 + 0.25 * np.cos(2 * np.pi / k)) ** 2) / k
+    center = np.where(curve, 0.75, 1 - degree * beta)
+    adjacent = np.where(curve[a] & np.repeat(boundary, 2), 0.125, beta[a])
 
-    vert_edges = [[] for _ in range(n_v)]
-    for ei, (a, b) in enumerate(edges):
-        vert_edges[int(a)].append(ei)
-        vert_edges[int(b)].append(ei)
-    bnd_verts = set()
-    for ei in np.nonzero(boundary)[0]:
-        bnd_verts.add(int(edges[ei, 0]))
-        bnd_verts.add(int(edges[ei, 1]))
+    # Each interior half-edge points directly at the opposite triangle corner.
+    interior = counts == 2
+    opp = np.roll(faces, 1, axis=1).ravel()
+    mask = interior[ids]
+    rows = np.concatenate((np.arange(n), a, np.repeat(n + np.arange(len(edges)), 2), n + ids[mask]))
+    cols = np.concatenate((np.arange(n), b, a, opp[mask]))
+    coeff = np.concatenate((center, adjacent, np.repeat(np.where(interior, 0.375, 0.5), 2),
+                            np.full(mask.sum(), 0.125)))
+    op = csr_matrix((coeff, (rows, cols)), shape=(n + len(edges), n))
+    return Mesh(op @ verts, _split_triangles(faces, n + ids), dict(mesh.meta))
 
-    new_verts = np.empty((n_v + len(edges), 3), dtype=np.float64)
-    new_verts[:n_v] = verts
-    new_verts[n_v:] = edge_pts
-    for v in range(n_v):
-        inc = vert_edges[v]
-        if not inc:
-            continue
-        if v in bnd_verts:
-            mids = []
-            for ei in inc:
-                if boundary[ei]:
-                    a, b = int(edges[ei, 0]), int(edges[ei, 1])
-                    mids.append(b if a == v else a)
-            if len(mids) >= 2:
-                new_verts[v] = (verts[v] * 6.0
-                                + verts[mids[:2]].sum(axis=0)) / 8.0
-            continue
-        neigh = []
-        for ei in inc:
-            a, b = int(edges[ei, 0]), int(edges[ei, 1])
-            neigh.append(b if a == v else a)
-        n = len(neigh)
-        beta = (1.0 / n) * (5.0 / 8.0
-                            - (3.0 / 8.0 + 0.25 * np.cos(2.0 * np.pi / n)) ** 2)
-        new_verts[v] = ((1.0 - n * beta) * verts[v]
-                        + beta * verts[neigh].sum(axis=0))
-
-    tris = []
-    for fi in range(len(faces)):
-        a, b, c = (int(faces[fi, 0]), int(faces[fi, 1]), int(faces[fi, 2]))
-        ab = n_v + int(face_edges[fi, 0])
-        bc = n_v + int(face_edges[fi, 1])
-        ca = n_v + int(face_edges[fi, 2])
-        tris.extend([(a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca)])
-    return Mesh(new_verts, np.asarray(tris, dtype=np.int64), dict(mesh.meta))
-
-
-# ---------------------------------------------------------------- simple
 
 def _simple(mesh: Mesh, levels: int = 1) -> Mesh:
     """Linear midpoint split: no smoothing, just four times the triangles."""
+    from scipy.sparse import csr_matrix
+
     out = mesh.copy()
     for _ in range(int(levels)):
-        verts = np.asarray(out.verts, dtype=np.float64)
-        faces = np.asarray(out.faces, dtype=np.int64)
-        n_v = len(verts)
-        edges, face_edges = _edge_arrays(faces)
-        mids = (verts[edges[:, 0]] + verts[edges[:, 1]]) * 0.5
-        new_verts = np.vstack([verts, mids])
-        tris = []
-        for fi in range(len(faces)):
-            a, b, c = (int(faces[fi, 0]), int(faces[fi, 1]), int(faces[fi, 2]))
-            ab = n_v + int(face_edges[fi, 0])
-            bc = n_v + int(face_edges[fi, 1])
-            ca = n_v + int(face_edges[fi, 2])
-            tris.extend([(a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca)])
-        out = Mesh(new_verts, np.asarray(tris, dtype=np.int64), dict(out.meta))
+        faces, n = out.faces, len(out.verts)
+        edges, ids, _ = edge_table(faces.ravel(), np.roll(faces, -1, axis=1).ravel())
+        coeff = np.r_[np.ones(n), np.full(edges.size, 0.5)]
+        op = csr_matrix((coeff, np.r_[np.arange(n), edges.ravel()],
+                         np.r_[np.arange(n), n + np.arange(0, edges.size + 1, 2)]),
+                        shape=(n + len(edges), n))
+        out = Mesh(op @ out.verts, _split_triangles(faces, n + ids), dict(out.meta))
     return out
 
 
@@ -794,14 +427,9 @@ def crease_from_angle(mesh: Mesh, angle_deg: float = 40.0):
     ln = np.linalg.norm(n, axis=1, keepdims=True)
     n = n / np.where(ln > 0.0, ln, 1.0)
 
-    edges, face_edges = _edge_arrays(faces)
-    f1, f2, counts = _edge_adjacency(edges, face_edges, len(faces))
+    edges, ids, counts = edge_table(faces.ravel(), np.roll(faces, -1, axis=1).ravel())
+    a, b = incident_pairs(ids, counts, include_nonmanifold=True)
+    sharp = counts < 2
     cos_lim = float(np.cos(np.deg2rad(float(angle_deg))))
-    out = []
-    for ei in range(len(edges)):
-        if counts[ei] < 2:
-            out.append((int(edges[ei, 0]), int(edges[ei, 1])))
-            continue
-        if float(n[f1[ei]] @ n[f2[ei]]) < cos_lim:
-            out.append((int(edges[ei, 0]), int(edges[ei, 1])))
-    return out
+    sharp[counts >= 2] = np.einsum("ij,ij->i", n[a // 3], n[b // 3]) < cos_lim
+    return list(zip(*edges[sharp].T.tolist()))

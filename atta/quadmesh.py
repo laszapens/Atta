@@ -27,130 +27,60 @@ from typing import Iterable, Mapping
 
 import numpy as np
 
+from ._polygons import (corners, edge_table, face_buffer, face_tuples,
+                        incident_pairs, triangulate_polygon)
 from .errors import AttaError
 from .mesh import Mesh
 
 __all__ = ["QuadMesh"]
 
-_EPS = 1e-12
 _MAX_CREASE = 10.0
 
 
 # ---------------------------------------------------------------- helpers
 
-def _newell_normal(pts: np.ndarray) -> np.ndarray:
-    """Compute a unit polygon normal via Newell's method (returns zero if degenerate)."""
-    nxt = np.roll(pts, -1, axis=0)
-    n = np.array([
-        np.sum((pts[:, 1] - nxt[:, 1]) * (pts[:, 2] + nxt[:, 2])),
-        np.sum((pts[:, 2] - nxt[:, 2]) * (pts[:, 0] + nxt[:, 0])),
-        np.sum((pts[:, 0] - nxt[:, 0]) * (pts[:, 1] + nxt[:, 1])),
-    ], dtype=np.float64)
-    ln = float(np.linalg.norm(n))
-    if ln <= 1e-30:
-        return np.zeros(3, dtype=np.float64)
-    return n / ln
+def _validated_faces(faces, count, name="faces", expected=None):
+    flat, sizes = face_buffer(faces)
+    bad = sizes < 3 if expected is None else sizes != expected
+    if bad.any():
+        i = int(np.flatnonzero(bad)[0])
+        raise AttaError("bad_arg", "%s[%d] has an invalid corner count (%d)" % (name, i, sizes[i]),
+                        path="%s[%d]" % (name, i),
+                        fix="use at least three corners and match UV and polygon face sizes")
+    if len(flat) and (flat.min() < 0 or flat.max() >= count):
+        j = np.flatnonzero((flat < 0) | (flat >= count))[0]
+        i = np.searchsorted(sizes.cumsum(), j, side="right")
+        raise AttaError("bad_arg", "%s[%d] index %d out of range [0, %d)" % (name, i, flat[j], count),
+                        path="%s[%d]" % (name, i), fix="use valid indices for every corner")
+    return face_tuples(flat, sizes), sizes
 
 
-def _earclip_ngon(pts: np.ndarray, face: tuple[int, ...]) -> list[tuple[int, int, int]]:
-    """Deterministic ear-clipping triangulation of a 3D n-gon (n >= 4), with fan fallback."""
-    n = len(face)
-    if n == 3:
-        return [(face[0], face[1], face[2])]
-    normal = _newell_normal(pts)
-    if float(np.linalg.norm(normal)) <= 0.5:
-        # Degenerate polygon: deterministic fan fallback.
-        return [(face[0], face[i], face[i + 1]) for i in range(1, n - 1)]
-
-    ref = np.array([1.0, 0.0, 0.0]) if abs(normal[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
-    e1 = ref - normal * float(ref @ normal)
-    e1 /= float(np.linalg.norm(e1))
-    e2 = np.cross(normal, e1)
-    p2 = np.column_stack([pts @ e1, pts @ e2])
-
-    signed_area = 0.5 * float(np.sum(p2[:, 0] * np.roll(p2[:, 1], -1)
-                                     - p2[:, 1] * np.roll(p2[:, 0], -1)))
-    scale = max(float(np.linalg.norm(p2.max(axis=0) - p2.min(axis=0))), 1e-12)
-    eps = 1e-12 * scale * scale
-    if abs(signed_area) <= 1e-14 * scale * scale:
-        return [(face[0], face[i], face[i + 1]) for i in range(1, n - 1)]
-
-    # Keep track of whether we flipped winding for 2D CCW ear clipping.
-    flipped = signed_area < 0.0
-    idx = list(range(n))[::-1] if flipped else list(range(n))
-
-    def cross2(a, b, c):
-        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
-
-    def in_tri(p, a, b, c):
-        d1 = cross2(a, b, p)
-        d2 = cross2(b, c, p)
-        d3 = cross2(c, a, p)
-        return ((d1 >= -eps and d2 >= -eps and d3 >= -eps)
-                or (d1 <= eps and d2 <= eps and d3 <= eps))
-
-    tris: list[tuple[int, int, int]] = []
-    guard = 0
-    while len(idx) > 3:
-        guard += 1
-        if guard > 4 * n * n:
-            break
-        found = False
-        for pos in range(len(idx)):
-            ia = idx[pos - 1]
-            ib = idx[pos]
-            ic = idx[(pos + 1) % len(idx)]
-            if cross2(p2[ia], p2[ib], p2[ic]) <= eps:
-                continue
-            if any(in_tri(p2[j], p2[ia], p2[ib], p2[ic])
-                   for j in idx if j not in (ia, ib, ic)):
-                continue
-            tris.append((face[ia], face[ic], face[ib]) if flipped else (face[ia], face[ib], face[ic]))
-            del idx[pos]
-            found = True
-            break
-        if not found:
-            break
-
-    if len(idx) == 3:
-        ia, ib, ic = idx
-        tris.append((face[ia], face[ic], face[ib]) if flipped else (face[ia], face[ib], face[ic]))
-        return tris
-
-    # Fallback fan if self-intersecting/collinear prevented complete ear-clipping.
-    return [(face[0], face[i], face[i + 1]) for i in range(1, n - 1)]
+def _face_normals(verts, ids, starts, owner, nxt):
+    local = verts[ids] - verts[ids[starts]][owner]
+    normals = np.add.reduceat(np.cross(local, local[nxt]), starts, axis=0)
+    lengths = np.linalg.norm(normals, axis=1, keepdims=True)
+    return np.divide(normals, lengths, out=np.zeros_like(normals), where=lengths > 0)
 
 
-def _triangulate_quad(verts: np.ndarray, f: tuple[int, int, int, int]) -> list[tuple[int, int, int]]:
-    """Deterministic shortest-diagonal / convexity-preserving triangulation of a quad."""
-    i0, i1, i2, i3 = f
-    p0, p1, p2, p3 = verts[i0], verts[i1], verts[i2], verts[i3]
-    normal = _newell_normal(np.stack([p0, p1, p2, p3], axis=0))
+def _earclip_ngon(pts, face):
+    return [(face[a], face[b], face[c]) for a, b, c in triangulate_polygon(pts)]
 
-    # Split A: diagonal (0, 2) -> (0, 1, 2), (0, 2, 3)
-    # Split B: diagonal (1, 3) -> (0, 1, 3), (1, 2, 3)
-    c_a0 = np.cross(p1 - p0, p2 - p0)
-    c_a1 = np.cross(p2 - p0, p3 - p0)
-    c_b0 = np.cross(p1 - p0, p3 - p0)
-    c_b1 = np.cross(p2 - p1, p3 - p1)
 
-    if float(np.linalg.norm(normal)) > 0.5:
-        valid_a = (float(c_a0 @ normal) >= -1e-18) and (float(c_a1 @ normal) >= -1e-18)
-        valid_b = (float(c_b0 @ normal) >= -1e-18) and (float(c_b1 @ normal) >= -1e-18)
-    else:
-        valid_a = valid_b = True
+def _triangulate_quads(verts, quads):
+    """Use the shorter interior diagonal, preferring 02 on ties."""
+    a, b, c, d = (verts[col] for col in quads.T)
+    ac, bd = c - a, d - b
+    normal = np.cross(ac, bd)
 
-    if valid_a and not valid_b:
-        return [(i0, i1, i2), (i0, i2, i3)]
-    if valid_b and not valid_a:
-        return [(i0, i1, i3), (i1, i2, i3)]
+    def forward(x, y):
+        return np.einsum("ij,ij->i", np.cross(x, y), normal) >= 0
 
-    d02 = float(np.linalg.norm(p2 - p0))
-    d13 = float(np.linalg.norm(p3 - p1))
-    # Tie-breaker favors diagonal (0, 2) for squares/rectangles to stay 100% deterministic.
-    if d02 <= d13 + 1e-12 * max(d02, d13, 1.0):
-        return [(i0, i1, i2), (i0, i2, i3)]
-    return [(i0, i1, i3), (i1, i2, i3)]
+    valid_ac = forward(b - a, ac) & forward(ac, d - a)
+    valid_bd = forward(b - a, d - a) & forward(c - b, bd)
+    shorter = np.linalg.norm(ac, axis=1) <= np.linalg.norm(bd, axis=1) * (1 + 1e-12)
+    split_ac = np.where(valid_ac == valid_bd, shorter, valid_ac)
+    return np.where(split_ac[:, None, None], quads[:, [[0, 1, 2], [0, 2, 3]]],
+                    quads[:, [[0, 1, 3], [1, 2, 3]]])
 
 
 def _normalize_crease_weight(w: float, path: str) -> float:
@@ -161,7 +91,7 @@ def _normalize_crease_weight(w: float, path: str) -> float:
     if not math.isfinite(val):
         raise AttaError("bad_arg", "crease weight must be finite", path=path,
                         fix="pass a finite weight in [0.0, 10.0]")
-    return float(np.clip(val, 0.0, _MAX_CREASE))
+    return max(0.0, min(val, _MAX_CREASE))
 
 
 # ---------------------------------------------------------------- QuadMesh
@@ -216,20 +146,7 @@ class QuadMesh:
                             fix="remove non-finite vertex coordinates")
         n_v = len(self.verts)
 
-        # Normalize and validate faces
-        norm_faces: list[tuple[int, ...]] = []
-        for fi, raw_f in enumerate(self.faces):
-            f = tuple(int(v) for v in raw_f)
-            if len(f) < 3:
-                raise AttaError("bad_arg", "face %d has fewer than 3 vertices (%d)" % (fi, len(f)),
-                                path="faces[%d]" % fi, fix="provide polygons with >= 3 vertices")
-            for v in f:
-                if v < 0 or v >= n_v:
-                    raise AttaError("bad_arg", "face %d vertex index %d out of range [0, %d)"
-                                    % (fi, v, n_v), path="faces[%d]" % fi,
-                                    fix="ensure all face vertex indices are valid")
-            norm_faces.append(f)
-        self.faces = norm_faces
+        self.faces, sizes = _validated_faces(self.faces, n_v)
         n_f = len(self.faces)
 
         # Normalize edge creases -> sorted (min(a,b), max(a,b)) in [0.0, 10.0]
@@ -294,7 +211,7 @@ class QuadMesh:
             n_uv = len(uv_arr)
             if self.uv_faces is None:
                 if n_uv == n_v:
-                    self.uv_faces = [tuple(f) for f in self.faces]
+                    self.uv_faces = list(self.faces)
                 elif n_f == 0:
                     self.uv_faces = []
                 else:
@@ -307,23 +224,7 @@ class QuadMesh:
                     raise AttaError("bad_arg", "uv_faces length (%d) must match faces (%d)"
                                     % (len(self.uv_faces), n_f), path="uv_faces",
                                     fix="provide one UV tuple per face")
-                norm_uvf: list[tuple[int, ...]] = []
-                for fi, (f, raw_uf) in enumerate(zip(self.faces, self.uv_faces)):
-                    uf = tuple(int(i) for i in raw_uf)
-                    if len(uf) != len(f):
-                        raise AttaError("bad_arg",
-                                        "uv_faces[%d] length (%d) != faces[%d] length (%d)"
-                                        % (fi, len(uf), fi, len(f)),
-                                        path="uv_faces[%d]" % fi,
-                                        fix="match each UV face corner count to its polygon face")
-                    for ui in uf:
-                        if ui < 0 or ui >= n_uv:
-                            raise AttaError("bad_arg",
-                                            "uv_faces[%d] index %d out of range [0, %d)"
-                                            % (fi, ui, n_uv), path="uv_faces[%d]" % fi,
-                                            fix="use valid UV indices")
-                    norm_uvf.append(uf)
-                self.uv_faces = norm_uvf
+                self.uv_faces, _ = _validated_faces(self.uv_faces, n_uv, "uv_faces", sizes)
         elif self.uv_faces is not None:
             raise AttaError("bad_arg", "uv_faces supplied without uvs", path="uvs",
                             fix="provide a (K, 2) uvs array alongside uv_faces")
@@ -490,13 +391,13 @@ class QuadMesh:
         c = (i1 * nv + j1).ravel()
         d = (ii * nv + j1).ravel()
         if flip:
-            faces = list(zip(d.tolist(), c.tolist(), b.tolist(), a.tolist()))
+            faces = np.column_stack((d, c, b, a))
         else:
-            faces = list(zip(a.tolist(), b.tolist(), c.tolist(), d.tolist()))
+            faces = np.column_stack((a, b, c, d))
 
         # UVs & uv_faces
         uv_arr: np.ndarray | None
-        uv_faces: list[tuple[int, ...]] | None
+        uv_faces: np.ndarray
         if uvs is None:
             uu_1d = np.linspace(0.0, 1.0, nu_q + 1, dtype=np.float64)
             vv_1d = np.linspace(0.0, 1.0, nv_q + 1, dtype=np.float64)
@@ -508,9 +409,9 @@ class QuadMesh:
             uc = ((ii + 1) * stride + (jj + 1)).ravel()
             ud = (ii * stride + (jj + 1)).ravel()
             if flip:
-                uv_faces = list(zip(ud.tolist(), uc.tolist(), ub.tolist(), ua.tolist()))
+                uv_faces = np.column_stack((ud, uc, ub, ua))
             else:
-                uv_faces = list(zip(ua.tolist(), ub.tolist(), uc.tolist(), ud.tolist()))
+                uv_faces = np.column_stack((ua, ub, uc, ud))
         else:
             raw_uv = np.asarray(uvs, dtype=np.float64)
             if raw_uv.ndim == 3 and raw_uv.shape == (nu_q + 1, nv_q + 1, 2):
@@ -521,15 +422,15 @@ class QuadMesh:
                 uc = ((ii + 1) * stride + (jj + 1)).ravel()
                 ud = (ii * stride + (jj + 1)).ravel()
                 if flip:
-                    uv_faces = list(zip(ud.tolist(), uc.tolist(), ub.tolist(), ua.tolist()))
+                    uv_faces = np.column_stack((ud, uc, ub, ua))
                 else:
-                    uv_faces = list(zip(ua.tolist(), ub.tolist(), uc.tolist(), ud.tolist()))
+                    uv_faces = np.column_stack((ua, ub, uc, ud))
             elif raw_uv.ndim == 3 and raw_uv.shape == (nu, nv, 2):
                 uv_arr = raw_uv.reshape(-1, 2).copy()
-                uv_faces = list(faces)
+                uv_faces = faces
             elif raw_uv.ndim == 2 and raw_uv.shape == (nu * nv, 2):
                 uv_arr = raw_uv.copy()
-                uv_faces = list(faces)
+                uv_faces = faces
             else:
                 raise AttaError("bad_arg", "uvs shape %r incompatible with grid (%d, %d)"
                                 % (raw_uv.shape, nu, nv), path="uvs",
@@ -727,69 +628,35 @@ class QuadMesh:
         if not self.faces:
             return []
 
-        n_f = len(self.faces)
-        normals = np.empty((n_f, 3), dtype=np.float64)
-        for fi, f in enumerate(self.faces):
-            normals[fi] = _newell_normal(self.verts[list(f)])
-
-        edge_faces: dict[tuple[int, int], list[int]] = {}
-        for fi, f in enumerate(self.faces):
-            k = len(f)
-            for c in range(k):
-                a, b = f[c], f[(c + 1) % k]
-                key = (a, b) if a < b else (b, a)
-                edge_faces.setdefault(key, []).append(fi)
-
+        ids, sizes = face_buffer(self.faces)
+        starts, owner, nxt = corners(sizes)
+        normals = _face_normals(self.verts, ids, starts, owner, nxt)
+        edges, inv, counts = edge_table(ids, ids[nxt])
+        a, b = incident_pairs(inv, counts)
+        n0, n1 = normals[owner[a]], normals[owner[b]]
+        valid = np.any(n0 != 0, axis=1) & np.any(n1 != 0, axis=1)
         cos_lim = math.cos(math.radians(ang))
-        sharp: list[tuple[int, int]] = []
-        for key, inc in sorted(edge_faces.items()):
-            if len(inc) != 2:
-                continue
-            n0, n1 = normals[inc[0]], normals[inc[1]]
-            if float(np.linalg.norm(n0)) <= 0.5 or float(np.linalg.norm(n1)) <= 0.5:
-                continue
-            if float(np.clip(n0 @ n1, -1.0, 1.0)) <= cos_lim + 1e-12:
-                sharp.append(key)
-        return sharp
+        sharp = valid & (np.einsum("ij,ij->i", n0, n1) <= cos_lim + 1e-12)
+        return list(zip(*edges[counts == 2][sharp].T.tolist()))
 
     def stats(self) -> dict:
-        """Compute exact, honest topology statistics for this ``QuadMesh``."""
-        n_v = int(len(self.verts))
-        n_f = int(len(self.faces))
-        n_quads = sum(1 for f in self.faces if len(f) == 4)
-        n_tris = sum(1 for f in self.faces if len(f) == 3)
-        n_ngons = sum(1 for f in self.faces if len(f) > 4)
-        quad_ratio = float(n_quads) / float(n_f) if n_f > 0 else 0.0
+        """Compute exact topology statistics from the current public face list."""
+        return self._stats(*face_buffer(self.faces))
 
-        # Compute vertex valence and boundary status across unique undirected edges.
-        edge_counts: dict[tuple[int, int], int] = {}
-        used_verts: set[int] = set()
-        for f in self.faces:
-            k = len(f)
-            for c in range(k):
-                a, b = f[c], f[(c + 1) % k]
-                used_verts.add(a)
-                key = (a, b) if a < b else (b, a)
-                edge_counts[key] = edge_counts.get(key, 0) + 1
-
-        if used_verts:
-            valences: dict[int, int] = {v: 0 for v in used_verts}
-            boundary_verts: set[int] = set()
-            for (a, b), cnt in edge_counts.items():
-                valences[a] += 1
-                valences[b] += 1
-                if cnt < 2:
-                    boundary_verts.add(a)
-                    boundary_verts.add(b)
-            n_reg = sum(
-                1 for v, deg in valences.items()
-                if (deg in (2, 3) if v in boundary_verts else deg == 4)
-            )
-            regular_vert_ratio = float(n_reg) / float(len(used_verts))
-        else:
-            regular_vert_ratio = 0.0
-
-        n_creases = sum(1 for w in self.creases.values() if w > 0.0)
+    def _stats(self, ids, sizes):
+        n_v, n_f = len(self.verts), len(sizes)
+        n_quads = np.count_nonzero(sizes == 4)
+        n_tris = np.count_nonzero(sizes == 3)
+        n_ngons = n_f - n_quads - n_tris
+        quad_ratio = n_quads / n_f if n_f else 0.0
+        _, _, nxt = corners(sizes)
+        edges, _, counts = edge_table(ids, ids[nxt])
+        degree = np.bincount(edges.ravel(), minlength=n_v)
+        boundary = np.zeros(n_v, dtype=bool)
+        boundary[edges[counts == 1]] = True
+        regular = np.where(boundary, (degree == 2) | (degree == 3), degree == 4)
+        regular_vert_ratio = regular.sum() / max(1, np.count_nonzero(degree))
+        n_creases = np.count_nonzero(np.fromiter(self.creases.values(), float) > 0)
         has_uv = bool(
             self.uvs is not None
             and self.uv_faces is not None
@@ -815,24 +682,25 @@ class QuadMesh:
         """Deterministically triangulate into an evaluation-layer :class:`~atta.mesh.Mesh`.
 
         Quads use shortest-diagonal / convexity-preserving triangulation; n-gons
-        use ear-clipping with fan fallback. Records ``meta["quad_topology"]`` and,
+        use quality-prioritized ear clipping. Records ``meta["quad_topology"]`` and,
         when ``keep_quad_meta=True``, attaches ``meta["_quadmesh"] = self`` for
         downstream authoring tools.
         """
-        tris: list[tuple[int, int, int]] = []
-        for f in self.faces:
-            k = len(f)
-            if k == 3:
-                tris.append((f[0], f[1], f[2]))
-            elif k == 4:
-                tris.extend(_triangulate_quad(self.verts, (f[0], f[1], f[2], f[3])))
-            else:
-                tris.extend(_earclip_ngon(self.verts[list(f)], f))
-
-        tri_arr = (np.asarray(tris, dtype=np.int64) if tris
-                   else np.zeros((0, 3), dtype=np.int64))
+        ids, sizes = face_buffer(self.faces)
+        starts = sizes.cumsum() - sizes
+        dest = starts - 2 * np.arange(len(sizes))
+        tri_arr = np.empty((len(ids) - 2 * len(sizes), 3), dtype=np.int64)
+        tri = sizes == 3
+        tri_arr[dest[tri]] = ids[starts[tri, None] + np.arange(3)]
+        quad = sizes == 4
+        if quad.any():
+            quads = ids[starts[quad, None] + np.arange(4)]
+            tri_arr[dest[quad, None] + np.arange(2)] = _triangulate_quads(self.verts, quads)
+        for i in np.flatnonzero(sizes > 4):
+            face = self.faces[i]
+            tri_arr[dest[i]:dest[i] + sizes[i] - 2] = _earclip_ngon(self.verts[list(face)], face)
         out_meta = {k: v for k, v in self.meta.items() if k != "_quadmesh"}
-        out_meta["quad_topology"] = self.stats()
+        out_meta["quad_topology"] = self._stats(ids, sizes)
         if keep_quad_meta:
             out_meta["_quadmesh"] = self
         return Mesh(self.verts.copy(), tri_arr, out_meta)
@@ -856,42 +724,29 @@ class QuadMesh:
                             fix="pass a positive tile size in metres, e.g. 0.1")
         inv_tile = 1.0 / tile
 
-        uv_map: dict[tuple[int, int], int] = {}
-        uv_list: list[tuple[float, float]] = []
-        uv_faces: list[tuple[int, ...]] = []
-
-        for f in self.faces:
-            n = _newell_normal(self.verts[list(f)])
-            ax = int(np.argmax(np.abs(n))) if float(np.linalg.norm(n)) > 0.5 else 2
-            sign = 1 if n[ax] >= 0.0 else -1
-            plane_id = ax * 2 + (0 if sign > 0 else 1)
-
-            uf: list[int] = []
-            for vid in f:
-                key = (plane_id, vid)
-                uid = uv_map.get(key)
-                if uid is None:
-                    p = self.verts[vid]
-                    if ax == 0:
-                        u = (p[1] if sign > 0 else -p[1]) * inv_tile
-                        v = p[2] * inv_tile
-                    elif ax == 1:
-                        u = (-p[0] if sign > 0 else p[0]) * inv_tile
-                        v = p[2] * inv_tile
-                    else:
-                        u = p[0] * inv_tile
-                        v = (p[1] if sign > 0 else -p[1]) * inv_tile
-                    uid = len(uv_list)
-                    uv_map[key] = uid
-                    uv_list.append((float(u), float(v)))
-                uf.append(uid)
-            uv_faces.append(tuple(uf))
-
-        uv_arr = (np.asarray(uv_list, dtype=np.float64) if uv_list
-                  else np.zeros((0, 2), dtype=np.float64))
         out = self.copy()
-        out.uvs = uv_arr
-        out.uv_faces = uv_faces
+        ids, sizes = face_buffer(self.faces)
+        if not len(ids):
+            out.uvs, out.uv_faces = np.empty((0, 2)), []
+            return out
+        starts, owner, nxt = corners(sizes)
+        normals = _face_normals(self.verts, ids, starts, owner, nxt)
+        axis = np.abs(normals).argmax(axis=1)
+        axis[~np.any(normals, axis=1)] = 2
+        neg = normals[np.arange(len(sizes)), axis] < 0
+        plane = (2 * axis + neg)[owner]
+        # Stable first-use order keeps OBJ texture indices deterministic.
+        _, first, inv = np.unique(plane * len(self.verts) + ids, return_index=True,
+                                  return_inverse=True)
+        order = first.argsort()
+        used = first[order]
+        x, y, z = self.verts[ids[used]].T
+        ax = plane[used] // 2
+        sign = 1 - 2 * (plane[used] % 2)
+        u = np.choose(ax, (sign * y, -sign * x, x))
+        v = np.where(ax == 2, sign * y, z)
+        out.uvs = np.column_stack((u, v)) * inv_tile
+        out.uv_faces = face_tuples(order.argsort()[inv.ravel()], sizes)
         return out
 
     def transfer_weights_from(self, src_verts, src_weights: Mapping[str, np.ndarray],

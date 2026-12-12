@@ -5,9 +5,9 @@
 It is not a STEP/BREP surface exporter, trimmed patch system, or intersection solver.
 
 Implementation: [kernel](../atta/nurbs.py), [automatic family registration](../atta/families/nurbs_ops.py),
-[regressions](../tests/test_nurbs.py). The implementation uses NumPy; tests use
-SciPy's public `BSpline` evaluator as an independent numerical oracle. There is no
-copied third-party NURBS source or new dependency.
+[regressions](../tests/test_nurbs.py). The kernel uses NumPy and lazily loads SciPy sparse
+matrices for grid evaluation. Tests use SciPy's public `BSpline` evaluator
+as an independent numerical oracle. The kernel uses existing dependencies.
 
 ## Graph contract
 
@@ -32,9 +32,13 @@ copied third-party NURBS source or new dependency.
 To join multiple sampled NURBS or freeform patches along shared boundaries with
 explicit G1 continuity telemetry, use the graph op `stitch_patches` or call
 `atta.nurbs.stitch_nurbs_patches(patches, tol=1e-5, close_tolerance=None, g1_angle_tol_deg=5.0)`
-directly. It welds boundary vertices within `tol`, reports seam vertex/edge
-counts and G1 normal-angle errors across stitched seams, and returns
-`(Mesh, report)`.
+directly. It welds boundary vertices and splits boundary segments to
+accommodate T-vertices within the effective tolerance. It can join two
+nonadjacent copies of a periodic seam on a single patch. It returns
+`(Mesh, report)` with seam counts, `n_boundary_splits`, pre-weld gaps,
+face-normal angle errors and closure status. The distance check uses
+sampled mesh segments. A finer curved boundary can lie outside the tolerance
+of a coarse chord even if the underlying curves coincide.
 
 Model units default to **mm**. `control_points` and `tolerance` are converted
 **once in the family prepare boundary**, using the model's unit scale. Knots,
@@ -82,9 +86,10 @@ The returned mesh still approximates that analytic surface with triangles.
 ```
 
 The centered shell has an expected volume near
-`(pi/2) * 30 * 50 * 2 = 4712.389 mm³`. This is a mesh shell, not an exact analytic
-offset: `thicken` uses mesh vertex normals. Boundary closure and measured volume
-are tested, but neither this formula nor topology proves absence of self-intersection.
+`(pi/2) * 30 * 50 * 2 = 4712.389 mm³`. The mesh shell uses area-weighted fits to the offset
+face planes. At a right-angle fold this gives the requested thickness along
+both face normals. The miter length is capped at four times the layer offset.
+Topology and measured volume alone cannot establish absence of self-intersection.
 
 ## Python evaluation and derivatives
 
@@ -100,6 +105,9 @@ s = NURBSSurface(
 p = s.evaluate(.25, .75)             # [.0075, .015, 0] metres
 su, sv = s.derivatives(.25, .75)      # [.03, 0, 0], [0, .02, 0]
 n = s.normal(.25, .75)               # [0, 0, 1]
+suu, suv, svv = s.second_derivatives(.25, .75)
+refined = s.insert_knot_u(.4).insert_knot_v(.7)
+u, v = refined.closest_param(p)      # (.25, .75)
 # Paired broadcasting; explicit [:,None] / [None,:] requests an outer grid.
 positions = s.evaluate(np.linspace(0, 1, 5)[:, None], np.linspace(0, 1, 7)[None, :])
 patch = tessellate(s, tolerance=1e-5)
@@ -107,7 +115,7 @@ solid = thicken(patch, .002)
 ```
 
 The parameter domain on each axis is `[knots[degree], knots[control_count]]`.
-It need not be `[0,1]`. Evaluation **does not extrapolate**. First partials are
+It need not be `[0,1]`. Evaluation **does not extrapolate**. First and second partials are
 with respect to the **original knot parameter units**, computed analytically
 from B-spline basis derivatives and the rational quotient rule. `normal` is the
 unit cross product `Su × Sv`, not a finite difference or mesh normal. At a
@@ -116,14 +124,22 @@ final active endpoint they use the left span. C0 knots may have different left
 and right normals. Singular or numerically near-parallel tangents raise
 `nurbs_singular` rather than supplying a fabricated normal.
 
+Boehm insertion in homogeneous coordinates returns a new patch with the same
+domain and geometry. Pass `times` to insert multiple copies, up to the allowed
+knot multiplicity. `closest_param(point, initial=None, tol=1e-12, max_iter=40)`
+uses bounded Newton iteration with backtracking. A grid search supplies the
+starting point unless you provide `initial=(u, v)` in the original domain.
+The stopping tolerance applies to normalized parameter steps. On folded
+surfaces the result can be a local minimum.
+
 ## What the refinement report does — and does not — prove
 
-Each active nonzero knot span is present in the initial grid. Each refinement
-bisects **all** intervals in both directions; neighboring cells share exact
-vertex indices. No local quadtree, T-junction, spatial tolerance weld, or patch
-seam repair is involved. Interior knot lines are included, and every rectangle
-is split along the same 00→11 diagonal. The guarantee is **conforming/crack-free
-connectivity within one patch**, not stitching independent patches together.
+Each nonzero knot span is present in the initial tensor grid. Global refinement
+bisects every interval. Adaptive refinement bisects only selected axis
+intervals, keeping shared vertex indices and a consistent 00 to 11 diagonal.
+The evaluator contracts one sparse basis matrix per axis with the homogeneous
+control net. Bisection retains existing basis rows, positions and tangents.
+Adjacent cells share edge midpoint probes.
 
 Nine parameter probes per cell measure correspondence to its output triangles:
 four boundary midpoints, diagonal midpoint, two triangle barycenters, and two
@@ -132,10 +148,17 @@ at these probes between the analytic surface and barycentric triangle point.
 Output float64 world-coordinate rounding is included in those triangle points;
 `max_vertex_roundoff` separately reports the largest observed vertex rounding.
 
+The target also requires `bezier_flatness` to meet the tolerance. This estimate
+measures how far cubic Bézier controls derived from the endpoints and tangents
+deviate from a linear chord. For rational or higher-degree spans the kernel also
+extracts homogeneous Bézier control polygons and estimates subinterval
+deviations using quadratic decay with parameter width. This supplements the
+finite probes and carries no global error guarantee.
+
 `mesh.meta["nurbs"]` includes:
 
 - `method`, `error_metric`, `exact: false`, `length_unit: "m"`;
-- `sampled_error`, `tolerance`, `max_vertex_roundoff` in metres;
+- `sampled_error`, `bezier_flatness`, `tolerance`, `max_vertex_roundoff` in metres
 - **`surface_error_bound: null`** — no fabricated all-domain error guarantee;
 - `target_met`, `stop_reason`, `grid_shape`, `refinements`, cumulative `evaluations`;
 - applied vertex/face/evaluation/work budgets and scratch chunk size;
@@ -171,7 +194,10 @@ Even degraded mode cannot override an over-budget initial grid or malformed inpu
 - A maximum **64000000 basis products** bounds evaluation work independently of
   vertex count. Degree support is local; no dense `samples × all controls` basis
   matrix or `u_samples × v_samples × all controls` tensor is created.
-- Evaluator and error-probe temporaries are chunked to **1024 paired samples**.
+- Paired evaluation and axis basis construction use chunks of **1024 samples**.
+  Tensor products allocate grid-sized results. The `basis_products` charge
+  includes directional derivatives, Bézier extraction and the larger of the
+  separable contraction cost and the original local support count.
   Initial/future grids, triangle arrays, query broadcasting and cumulative work
   are budgeted before allocation. User budget values cannot exceed hard caps.
   Budget counters describe positions evaluated, not bytes or a wall-clock SLA.
@@ -192,9 +218,9 @@ Even degraded mode cannot override an over-budget initial grid or malformed inpu
   core `thicken` fix. Float64 cannot recover input detail already rounded away;
   collapsed output triangles fail instead of silently welding.
 - Only continuous, untrimmed rectangular-domain patches. No periodic index
-  wrap, trims, pole collapsing, automatic multipatch sewing, curvature/second
-  partial API, analytic offset, or NURBS STEP export. A full cylinder with a
-  duplicated seam is not automatically a closed periodic surface.
+  wrap, trims, pole collapsing, automatic multipatch sewing, analytic offset,
+  or NURBS STEP export. To join the duplicate seam of a full cylinder,
+  pass its tessellated mesh to `stitch_nurbs_patches`.
 - Detected triangle collapse fails clearly, but folded/self-intersecting
   patches or excessive shell thickness may still be invalid; run ordinary
   downstream verification. Topological closure is not a self-intersection proof.

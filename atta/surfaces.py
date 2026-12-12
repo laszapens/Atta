@@ -17,6 +17,8 @@ from collections.abc import Mapping
 import numpy as np
 
 from . import curves as _curves
+from ._polygons import (earclip as _earclip, plane_coords as _plane_coords,
+                        polygon_normal as _polygon_normal, triangulate_polygon as _triangulate_polygon)
 from .errors import AttaError
 from .mesh import Mesh, oriented, topology, weld
 from .quadmesh import QuadMesh
@@ -27,90 +29,9 @@ __all__ = ["revolve", "loft", "loft_spline", "sweep", "coons", "gordon",
 _EPS = 1e-12
 
 
-def _cross2(a, b, c):
-    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
-
-
 def _signed_area(p):
     return 0.5 * float(np.sum(p[:, 0] * np.roll(p[:, 1], -1)
                               - p[:, 1] * np.roll(p[:, 0], -1)))
-
-
-def _point_in_tri(p, a, b, c, eps):
-    d1 = _cross2(a, b, p)
-    d2 = _cross2(b, c, p)
-    d3 = _cross2(c, a, p)
-    return ((d1 >= -eps and d2 >= -eps and d3 >= -eps)
-            or (d1 <= eps and d2 <= eps and d3 <= eps))
-
-
-def _earclip(points):
-    """Ear-clip a 2D polygon; returns triangles wound CCW in that plane."""
-    p = np.asarray(points, dtype=np.float64)
-    if p.ndim != 2 or p.shape[1] != 2 or len(p) < 3:
-        raise AttaError("bad_arg", "polygon must be (n>=3,2)", path="polygon",
-                        fix="pass at least three 2D points")
-    n = len(p)
-    area = _signed_area(p)
-    scale = max(float(np.linalg.norm(p.max(axis=0) - p.min(axis=0))), 1e-12)
-    if abs(area) <= 1e-14 * scale * scale:
-        raise AttaError("bad_arg", "polygon is degenerate (zero area)", path="polygon",
-                        fix="remove duplicate or collinear points")
-    idx = list(range(n)) if area > 0.0 else list(range(n))[::-1]
-    eps = 1e-12 * scale * scale
-    out, guard = [], 0
-    while len(idx) > 3:
-        guard += 1
-        if guard > 4 * n * n:
-            break
-        found = False
-        for pos in range(len(idx)):
-            ia = idx[pos - 1]
-            ib = idx[pos]
-            ic = idx[(pos + 1) % len(idx)]
-            if _cross2(p[ia], p[ib], p[ic]) <= eps:
-                continue
-            if any(_point_in_tri(p[j], p[ia], p[ib], p[ic], eps)
-                   for j in idx if j not in (ia, ib, ic)):
-                continue
-            out.append((ia, ib, ic))
-            del idx[pos]
-            found = True
-            break
-        if not found:
-            break
-    if len(idx) != 3:
-        raise AttaError("bad_arg", "polygon could not be triangulated", path="polygon",
-                        fix="the loop is probably self-intersecting; simplify it")
-    out.append((idx[0], idx[1], idx[2]))
-    return out
-
-
-def _polygon_normal(pts):
-    p = np.asarray(pts, dtype=np.float64)
-    n = np.zeros(3)
-    for i in range(len(p)):
-        n += np.cross(p[i], p[(i + 1) % len(p)])
-    ln = float(np.linalg.norm(n))
-    if ln <= _EPS:
-        raise AttaError("bad_arg", "polygon normal is undefined", path="polygon",
-                        fix="remove duplicate points or pass a non-degenerate ring")
-    return n / ln
-
-
-def _plane_coords(pts, normal):
-    ref = np.array([1.0, 0.0, 0.0]) if abs(normal[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
-    u = ref - normal * float(ref @ normal)
-    u /= np.linalg.norm(u)
-    v = np.cross(normal, u)
-    p = np.asarray(pts, dtype=np.float64)
-    return np.column_stack([p @ u, p @ v])
-
-
-def _triangulate_polygon(pts):
-    pts = np.asarray(pts, dtype=np.float64)
-    n = _polygon_normal(pts)
-    return _earclip(_plane_coords(pts, n))
 
 
 def _cap_tris(ring, outward):
@@ -400,6 +321,7 @@ def coons(edges, u_samples=32, v_samples=32, flip=False, *,
     or curves ``dS/dt`` for bottom/top along ``s in [0,1]`` and ``dS/ds`` for
     left/right along ``t in [0,1]``, plus optional ``"twists"=(t00,t10,t01,t11)``),
     evaluates the **Bicubic Hermite Coons** surface for smooth G1 patch joining.
+    Omitted twists use Adini estimates from the four boundary curves.
 
     Returns an **open** single-layer :class:`~atta.mesh.Mesh`, or a
     :class:`~atta.quadmesh.QuadMesh` with ``(u, v)`` UVs when ``return_quad=True``.
@@ -453,28 +375,31 @@ def coons(edges, u_samples=32, v_samples=32, flip=False, *,
         d0_t0, d0_t1 = _curve_end_derivs(d0)
         d1_t0, d1_t1 = _curve_end_derivs(d1)
 
-        # Default cross-boundary tangents use smoothstep Hermite blending between
-        # corner derivatives so omitted sides stay corner-compatible with zero end-twist.
-        c0_t = (_parse_coons_tangent(tangents["bottom"], nu + 1, "bottom")
-                if "bottom" in tangents and tangents["bottom"] is not None
-                else Hs[:, 0:1] * d0_t0[None, :] + Hs[:, 1:2] * d1_t0[None, :])
-        c1_t = (_parse_coons_tangent(tangents["top"], nu + 1, "top")
-                if "top" in tangents and tangents["top"] is not None
-                else Hs[:, 0:1] * d0_t1[None, :] + Hs[:, 1:2] * d1_t1[None, :])
-        d0_s = (_parse_coons_tangent(tangents["left"], nv + 1, "left")
-                if "left" in tangents and tangents["left"] is not None
-                else Ht[:, 0:1] * c0_s0[None, :] + Ht[:, 1:2] * c1_s0[None, :])
-        d1_s = (_parse_coons_tangent(tangents["right"], nv + 1, "right")
-                if "right" in tangents and tangents["right"] is not None
-                else Ht[:, 0:1] * c0_s1[None, :] + Ht[:, 1:2] * c1_s1[None, :])
-
-        t00 = t10 = t01 = t11 = np.zeros(3, dtype=np.float64)
-        if "twists" in tangents and tangents["twists"] is not None:
+        # Adini twists are the mixed partials of the bilinearly blended
+        # boundary patch. Use the same twists in the missing tangent fields
+        # and the Hermite tensor correction to keep corner jets compatible.
+        if tangents.get("twists") is None:
+            mixed = (p11 - p10) - (p01 - p00)
+            t00 = (c1_s0 - c0_s0) + (d1_t0 - d0_t0) - mixed
+            t10 = (c1_s1 - c0_s1) + (d1_t0 - d0_t0) - mixed
+            t01 = (c1_s0 - c0_s0) + (d1_t1 - d0_t1) - mixed
+            t11 = (c1_s1 - c0_s1) + (d1_t1 - d0_t1) - mixed
+        else:
             tw = np.asarray(tangents["twists"], dtype=np.float64)
             if tw.shape != (4, 3) or not np.isfinite(tw).all():
                 raise AttaError("bad_arg", "tangents['twists'] must have shape (4, 3) for (t00, t10, t01, t11)",
                                 path="tangents.twists", fix="pass four finite 3D corner twist vectors")
-            t00, t10, t01, t11 = tw[0], tw[1], tw[2], tw[3]
+            t00, t10, t01, t11 = tw
+
+        def cross_field(name, basis, start, end, twist0, twist1):
+            if tangents.get(name) is not None:
+                return _parse_coons_tangent(tangents[name], len(basis), name)
+            return basis @ np.stack((start, end, twist0, twist1))
+
+        c0_t = cross_field("bottom", Hs, d0_t0, d1_t0, t00, t10)
+        c1_t = cross_field("top", Hs, d0_t1, d1_t1, t01, t11)
+        d0_s = cross_field("left", Ht, c0_s0, c1_s0, t00, t01)
+        d1_s = cross_field("right", Ht, c0_s1, c1_s1, t10, t11)
 
         P_u = (Hs[:, 0][:, None, None] * d0[None, :, :]
                + Hs[:, 1][:, None, None] * d1[None, :, :]
@@ -496,6 +421,9 @@ def coons(edges, u_samples=32, v_samples=32, flip=False, *,
         surf = P_u + P_v - P_uv
         coons_mode = "bicubic_hermite"
 
+    # Avoid cancellation in the Boolean sum at a shared patch boundary.
+    surf[:, 0], surf[:, -1] = c0, c1
+    surf[0], surf[-1] = d0, d1
     meta = {
         "kind": "coons",
         "open": True,
@@ -535,12 +463,114 @@ def _cubic_basis(nodes: np.ndarray, xs: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(cs(xs).T, dtype=np.float64)
 
 
+def _network_curve(points, mode, name):
+    """Retain the native sample parameters, independently of output resolution."""
+    from scipy.interpolate import CubicSpline, make_interp_spline
+
+    points = np.asarray(points, dtype=np.float64)
+    if points.ndim != 2 or points.shape[1] != 3 or len(points) < 2 or not np.isfinite(points).all():
+        raise AttaError("bad_arg", "%s must be a finite (n>=2,3) curve" % name,
+                        path=name, fix="supply a sampled 3D curve")
+    t = np.linspace(0, 1, len(points))
+    curve = (CubicSpline(t, points) if mode == "cubic" else
+             make_interp_spline(t, points, k=1))
+    # Bound each cubic segment by its four Bezier controls. This also
+    # contains the original polyline segment, including both endpoints.
+    tangent = curve(t, 1) / (3 * (len(t) - 1))
+    hull = np.stack((points[:-1], points[:-1] + tangent[:-1],
+                     points[1:] - tangent[1:], points[1:]))
+    return t, points, curve, hull.min(axis=0), hull.max(axis=0)
+
+
+def _network_crossing(c, d, name):
+    """Find a common point in 3D, starting from overlapping segment boxes."""
+    u, a, cu, alo, ahi = c
+    v, b, cv, blo, bhi = d
+    scale = max(np.ptp(a, axis=0).max(), np.ptp(b, axis=0).max())
+    eps = max(1e-11 * scale, 16 * np.spacing(max(np.abs(a).max(), np.abs(b).max())))
+    linear_hit = None
+    for i in range(len(u) - 1):
+        hits = np.all((bhi >= alo[i] - eps) & (blo <= ahi[i] + eps), axis=1)
+        for j in np.flatnonzero(hits):
+            # Exact segment crossing for polylines, also a local Newton seed.
+            A = np.column_stack((a[i+1] - a[i], b[j] - b[j+1]))
+            delta = b[j] - a[i]
+            st = np.clip(np.linalg.lstsq(A, delta, rcond=None)[0], 0, 1)
+            lo, hi = np.array([u[i], v[j]]), np.array([u[i+1], v[j+1]])
+            x = lo + st * (hi - lo)
+            if np.linalg.norm(A @ st - delta) <= eps:
+                linear_hit = (x[0], x[1], a[i] + st[0] * A[:, 0])
+            for _ in range(20):
+                pu, pv = cu(x[0]), cv(x[1])
+                if np.linalg.norm(pu - pv) <= eps:
+                    return x[0], x[1], pu + 0.5 * (pv - pu)
+                jac = np.column_stack((cu(x[0], 1), -cv(x[1], 1)))
+                step = np.linalg.lstsq(jac, pv - pu, rcond=None)[0]
+                trial = np.clip(x + step, lo, hi)
+                if np.array_equal(x, trial):
+                    break
+                x = trial
+    if linear_hit is not None:
+        return linear_hit
+    raise AttaError("bad_arg", "Gordon curves do not intersect in 3D", path=name,
+                    fix="supply a compatible network with one crossing per pair of curves")
+
+
+def _network_family(curves, local, intersections, samples, mode):
+    """Average oriented crossing parameters and invert the maps by monotone cubic interpolation."""
+    from scipy.interpolate import CubicSpline, PchipInterpolator
+
+    reverse = local[:, 0] > local[:, -1]
+    local[reverse] = 1 - local[reverse]
+    if np.any(np.diff(local, axis=1) <= 0):
+        raise AttaError("bad_arg", "Gordon crossings are not strictly ordered", path="u_curves/v_curves",
+                        fix="order both families consistently and remove duplicate crossings")
+    nodes = local.mean(axis=0)
+    # Include intersection lines in the sampled mesh whenever resolution permits.
+    xs = np.linspace(nodes[0], nodes[-1], samples + 1)
+    if len(nodes) <= len(xs):
+        ids = np.rint((nodes - nodes[0]) * samples / (nodes[-1] - nodes[0])).astype(int)
+        for k in range(1, len(ids) - 1):
+            ids[k] = min(max(ids[k], ids[k-1] + 1), samples - (len(ids) - 1 - k))
+        xs = np.interp(np.arange(samples + 1), ids, nodes)
+
+    family = []
+    for (t, points, curve, _, _), rev, params, anchors in zip(curves, reverse, local, intersections):
+        if rev:
+            points = points[::-1]
+        mapped = PchipInterpolator(nodes, params)(xs)
+        # Preserve the original cubic (including its end conditions) if
+        # Newton found the crossings on it. Refit only for polyline anchors.
+        native = 1 - params if rev else params
+        if np.allclose(curve(native), anchors, rtol=0, atol=1e-11 * np.ptp(points, axis=0).max()):
+            family.append(curve(1 - mapped if rev else mapped))
+            continue
+        keep = np.ones(len(t), dtype=bool)
+        nearest = np.rint(params * (len(t) - 1)).astype(int)
+        keep[nearest[np.abs(t[nearest] - params) <= 1e-12]] = False
+        knots = np.r_[t[keep], params]
+        data = np.vstack((points[keep], anchors))
+        order = np.argsort(knots)
+        knots, data = knots[order], data[order]
+        if mode == "cubic":
+            values = CubicSpline(knots, data)(mapped)
+        else:
+            values = np.column_stack([np.interp(mapped, knots, col) for col in data.T])
+        family.append(values)
+    return nodes, xs, np.stack(family)
+
+
 def gordon(u_curves, v_curves, u_samples=32, v_samples=32, flip=False, *,
            interpolation: str = "cubic", return_quad: bool = False):
     """Transfinite (Gordon) patch through two curve families.
 
     Units: **metres**.  ``u_curves`` run along ``u`` at fixed ``v``;
     ``v_curves`` run along ``v`` at fixed ``u``.
+
+    Sample indices give each input curve its native parameter. Each pair
+    must intersect in 3D and the crossings must occur in order (a reversed
+    curve is allowed). Monotone cubic maps align the crossings at their
+    average parameters, recorded in ``meta["gordon_nodes"]``.
 
     When ``interpolation="cubic"`` (default) and a curve family has ``>= 3``
     curves, uses cardinal :class:`scipy.interpolate.CubicSpline` blending for
@@ -560,31 +590,18 @@ def gordon(u_curves, v_curves, u_samples=32, v_samples=32, flip=False, *,
                         path="interpolation", fix="use interpolation='cubic' or 'linear'")
     nu, nv = max(2, int(u_samples)), max(2, int(v_samples))
     m, n = len(u_curves), len(v_curves)
-    C = np.stack([_resample_curve(c, nu + 1, "u_curves[%d]" % i)
-                  for i, c in enumerate(u_curves)], axis=0)
-    D = np.stack([_resample_curve(c, nv + 1, "v_curves[%d]" % i)
-                  for i, c in enumerate(v_curves)], axis=0)
-    beta = np.linspace(0.0, 1.0, m)
-    alpha = np.linspace(0.0, 1.0, n)
-    us = np.linspace(0.0, 1.0, nu + 1)
-    vs = np.linspace(0.0, 1.0, nv + 1)
-    L = _cubic_basis(beta, vs) if mode == "cubic" else _hats(beta, vs)
-    M = _cubic_basis(alpha, us) if mode == "cubic" else _hats(alpha, us)
-
-    P = np.empty((m, n, 3), dtype=np.float64)
-    use_cs_u = (mode == "cubic" and len(us) >= 4)
-    use_cs_v = (mode == "cubic" and len(vs) >= 4)
-    if use_cs_u or use_cs_v:
-        from scipy.interpolate import CubicSpline
-    cs_u = [CubicSpline(us, C[c], axis=0, bc_type="not-a-knot") for c in range(m)] if use_cs_u else None
-    cs_v = [CubicSpline(vs, D[d], axis=0, bc_type="not-a-knot") for d in range(n)] if use_cs_v else None
-    for c in range(m):
-        for d in range(n):
-            pu = (cs_u[c](alpha[d]) if cs_u is not None
-                  else np.array([np.interp(alpha[d], us, C[c, :, k]) for k in range(3)]))
-            pv = (cs_v[d](beta[c]) if cs_v is not None
-                  else np.array([np.interp(beta[c], vs, D[d, :, k]) for k in range(3)]))
-            P[c, d] = 0.5 * (pu + pv)
+    rows = [_network_curve(c, mode, "u_curves[%d]" % i) for i, c in enumerate(u_curves)]
+    cols = [_network_curve(d, mode, "v_curves[%d]" % i) for i, d in enumerate(v_curves)]
+    local_u, local_v = np.empty((m, n)), np.empty((n, m))
+    P = np.empty((m, n, 3))
+    for i, row in enumerate(rows):
+        for j, col in enumerate(cols):
+            local_u[i, j], local_v[j, i], P[i, j] = _network_crossing(
+                row, col, "u_curves[%d]/v_curves[%d]" % (i, j))
+    alpha, us, C = _network_family(rows, local_u, P, nu, mode)
+    beta, vs, D = _network_family(cols, local_v, P.swapaxes(0, 1), nv, mode)
+    blend = _cubic_basis if mode == "cubic" else _hats
+    L, M = blend(beta, vs), blend(alpha, us)
 
     t1 = np.einsum("cj,cik->ijk", L, C)
     t2 = np.einsum("di,djk->ijk", M, D)
@@ -594,11 +611,14 @@ def gordon(u_curves, v_curves, u_samples=32, v_samples=32, flip=False, *,
         "kind": "gordon",
         "open": True,
         "interpolation": mode,
-        "quad_grid": {"nu": nu, "nv": nv, "closed_u": False, "closed_v": False},
+        "gordon_nodes": {"alpha": alpha.tolist(), "beta": beta.tolist()},
+        "quad_grid": {"nu": nu, "nv": nv, "closed_u": False, "closed_v": False,
+                      "u": us.tolist(), "v": vs.tolist()},
     }
     if return_quad:
+        uvs = np.stack(np.meshgrid(us, vs, indexing="ij"), axis=2)
         return QuadMesh.from_grid(surf, closed_u=False, closed_v=False,
-                                  flip=bool(flip), meta=meta)
+                                  flip=bool(flip), meta=meta, uvs=uvs)
     return Mesh(surf.reshape(-1, 3), np.asarray(_quad_faces(nu, nv, bool(flip)),
                                                 dtype=np.int64), meta)
 
@@ -982,10 +1002,7 @@ def _sample_blueprint_curve(raw_pts, x_targets: np.ndarray, name: str) -> np.nda
 def _thicken_quad_grid(qm: QuadMesh, thickness: float) -> QuadMesh:
     """Thicken an open quad grid ``QuadMesh`` into a pure-quad closed shell."""
     tri_mesh = qm.to_tri_mesh(keep_quad_meta=False)
-    vn = _vertex_normals(tri_mesh.verts, tri_mesh.faces)
-    half = 0.5 * float(thickness)
-    top_v = qm.verts + vn * half
-    bot_v = qm.verts - vn * half
+    top_v, bot_v = _offset_layers(tri_mesh.verts, tri_mesh.faces, float(thickness), 0.0)
     n = len(qm.verts)
     all_v = np.vstack([top_v, bot_v])
     out_faces: list[tuple[int, ...]] = list(qm.faces)
@@ -1182,7 +1199,8 @@ def curve_network_surface(views=None, u_curves=None, v_curves=None, *,
     # Build smooth elliptical cross-arches at stations along x.
     n_v_curves = max(3, min(7, nu + 1))
     station_ids = np.linspace(0, nu, n_v_curves).round().astype(int)
-    ang = np.linspace(math.pi, 0.0, nv + 1)  # left (-1) -> top (0) -> right (+1)
+    # Include the exact apex in the source curves even on an odd output grid.
+    ang = np.linspace(math.pi, 0.0, nv + (nv % 2) + 1)
     v_c = []
     for si in station_ids:
         xi = xs[si]
@@ -1205,34 +1223,71 @@ def curve_network_surface(views=None, u_curves=None, v_curves=None, *,
     return surf
 
 
-def _vertex_normals(verts, tris):
-    # Normalise local edge coordinates before the area-weighted sum.  A fixed
-    # square-metre epsilon turns every microscopic tilted patch into a +Z
-    # extrusion; a global spatial weld is equally destructive at small scales.
-    vn = np.zeros_like(verts)
-    a, b, c = verts[tris[:, 0]], verts[tris[:, 1]], verts[tris[:, 2]]
+_MITER_LIMIT = 4.0
+
+
+def _offset_layers(verts, faces, thickness, offset):
+    """Fit a unit plane offset to each one-ring using an area-weighted quadric."""
+    a, b, c = (verts[col] for col in faces.T)
     ab, ac = b - a, c - a
-    scale = float(max(np.max(np.abs(ab)), np.max(np.abs(ac))))
+    scale = max(np.max(np.abs(ab)), np.max(np.abs(ac)))
     if not math.isfinite(scale) or scale <= 0:
         raise AttaError("bad_arg", "surface has no finite area", path="surface",
                         fix="provide non-degenerate triangles")
-    fn = np.cross(ab / scale, ac / scale)
-    for k in range(3):
-        np.add.at(vn, tris[:, k], fn)
-    ln = np.linalg.norm(vn, axis=1)
-    used = np.unique(tris)
-    if np.any(~np.isfinite(ln[used])) or np.any(ln[used] <= np.finfo(float).tiny):
+    area_normal = np.cross(ab / scale, ac / scale)
+    area = np.linalg.norm(area_normal, axis=1, keepdims=True)
+    unit = np.divide(area_normal, area, out=np.zeros_like(area_normal), where=area > 0)
+    quadric = area_normal[:, :, None] * unit[:, None, :]
+    lhs = np.zeros((len(verts), 3, 3))
+    rhs = np.zeros_like(verts)
+    for col in faces.T:
+        np.add.at(lhs, col, quadric)
+        np.add.at(rhs, col, area_normal)
+    used = np.unique(faces)
+    if np.any(np.linalg.norm(rhs[used], axis=1) <= np.finfo(float).tiny):
         raise AttaError("bad_arg", "surface normals cancel or are degenerate",
                         path="surface", fix="orient the patch consistently and remove degenerate faces")
-    vn[used] /= ln[used, None]
-    return vn
+
+    # Minimum-norm solution to n_f . d = 1. A plane has rank one and a
+    # fold has rank two. Drop unresolved tangent directions on smooth patches.
+    eig, basis = np.linalg.eigh(lhs)
+    projected = np.einsum("nij,ni->nj", basis, rhs)
+    coeff = np.divide(projected, eig, out=np.zeros_like(eig), where=eig > 1e-10 * eig[:, -1:])
+    direction = np.einsum("nij,nj->ni", basis, coeff)
+    # Near a fold-back, forming N.T @ N can lose the small singular
+    # direction. Refit only those one-rings from the unsquared normals.
+    unstable = np.zeros(len(verts), dtype=bool)
+    for col in faces.T:
+        unstable[col[np.einsum("ij,ij->i", direction[col], unit) <= 0]] = True
+    if unstable.any():
+        rows, corners = np.nonzero(unstable[faces])
+        ids = faces[rows, corners]
+        order = ids.argsort()
+        junctions, starts = np.unique(ids[order], return_index=True)
+        for vid, ring in zip(junctions, np.split(rows[order], starts[1:])):
+            weights = np.sqrt(area[ring])
+            direction[vid] = np.linalg.lstsq(unit[ring] * weights, weights[:, 0], rcond=None)[0]
+    length = np.linalg.norm(direction, axis=1, keepdims=True)
+    direction /= np.maximum(1.0, length / _MITER_LIMIT)
+    top = verts + direction * (0.5 * thickness * (1 + offset))
+    bot = verts - direction * (0.5 * thickness * (1 - offset))
+    # Compare the actual displacement vector to the intended miter, whose
+    # length exceeds the wall thickness wherever adjacent normals differ.
+    residual = (top[used] - bot[used]) / thickness - direction[used]
+    if (not np.isfinite(top).all() or not np.isfinite(bot).all()
+            or np.any(np.linalg.norm(residual, axis=1) > 1e-3)):
+        raise AttaError("thicken_precision", "thickness cannot be represented at these coordinates",
+                        path="thickness", fix="thicken in local coordinates before placement")
+    return top, bot
 
 
 def thicken(surface, thickness, offset=0.0) -> Mesh:
     """Offset an **open** surface along its normals into a closed shell.
 
     ``offset`` in ``[-1, 1]``: 0 centres the shell, 1 puts all material on the
-    +normal side, -1 on the -normal side.  Boundary edges become side walls.
+    +normal side, -1 on the -normal side. Adjacent face planes determine the
+    miter displacement, limited to four times the requested layer offset.
+    Boundary edges become side walls.
     """
     if not isinstance(surface, Mesh):
         raise AttaError("bad_arg", "surface must be a Mesh", path="surface",
@@ -1253,16 +1308,7 @@ def thicken(surface, thickness, offset=0.0) -> Mesh:
     if len(faces) == 0:
         raise AttaError("bad_arg", "surface has no faces", path="surface",
                         fix="pass a tessellated surface")
-    vn = _vertex_normals(verts, faces)
-    half = 0.5 * t
-    top = verts + vn * (half * (1.0 + off))
-    bot = verts + vn * (-half * (1.0 - off))
-    used = np.unique(faces)
-    actual_thickness = np.linalg.norm(top[used] - bot[used], axis=1)
-    if (not np.isfinite(top).all() or not np.isfinite(bot).all()
-            or np.any(np.abs(actual_thickness / t - 1.0) > 1e-3)):
-        raise AttaError("thicken_precision", "thickness cannot be represented at these coordinates",
-                        path="thickness", fix="thicken in local coordinates before placement")
+    top, bot = _offset_layers(verts, faces, t, off)
     n = len(verts)
     all_verts = np.vstack([top, bot])
     out_faces = [[int(a), int(b), int(c)] for a, b, c in faces]
@@ -1282,7 +1328,7 @@ def thicken(surface, thickness, offset=0.0) -> Mesh:
         out_faces += [[b, a, n + a], [b, n + a, n + b]]
     meta = dict(surface.meta)
     meta.update({"kind": "thicken", "open": False, "thickness": t, "offset": off,
-                 "thickening": {"method": "area_weighted_vertex_normals",
+                 "thickening": {"method": "area_weighted_miter", "miter_limit": _MITER_LIMIT,
                                 "self_intersection_checked": False}})
     # Top/bottom and side walls already share integer vertex IDs.  Welding is
     # unnecessary and can collapse legitimate small gaps or separate shells.
