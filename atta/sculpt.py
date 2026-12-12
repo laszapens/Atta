@@ -10,7 +10,7 @@ Architecture
   at a fraction of the RAM.
 * **Exact mesh-to-SDF** (``mesh_to_sparse_sdf``): converts any closed Atta
   triangle ``Mesh`` into a full or local-ROI narrow-band sparse SDF using
-  exact Ericson point-to-triangle distance + vectorized +Z ray-parity sign.
+  exact BVH triangle projections and fast generalized winding numbers.
 * **Assembly Port Protection** (``FreezeMask``): compact-support Wendland C2
   masks lock mating ports, boxes, and spheres so sculpting never drifts
   mechanical interfaces.
@@ -19,9 +19,8 @@ Architecture
   ``clay_blob``, ``inflate``, ``dent``, ``pinch_crease``, ``local_smooth``,
   ``procedural_micro`` (FBM / Ridged / Worley-Voronoi), and ``relief_2d``.
 * **Sharp-Feature Extraction** (``dual_contour_extract``): Ju et al. (2002)
-  batched 3x3 SVD QEF Dual Contouring with Tikhonov mass-point regularization
-  and cell clamping — preserves crisp edges/corners AND emits all-quad faces
-  plus automatic sharp crease edges.
+  and Schaefer, Ju & Warren (2007). Each sheet gets a box-constrained
+  Hermite QEF vertex, with a mass-point regularizer and automatic creases.
 
 Units: internal lengths are **metres**, angles are **degrees**, ``+Z`` up.
 """
@@ -29,16 +28,19 @@ Units: internal lengths are **metres**, angles are **degrees**, ``+Z`` up.
 from __future__ import annotations
 
 import math
+from collections.abc import MutableMapping
 from dataclasses import dataclass, field
+from functools import lru_cache
+from itertools import product
 from typing import Any, Sequence
 
 import numpy as np
-from scipy.spatial import cKDTree
 
 from . import curves as _curves
 from . import sdfkit
 from .errors import AttaError
-from .mesh import Mesh, oriented, topology, weld
+from .bvh import get_bvh
+from .mesh import Mesh, topology
 
 __all__ = [
     "BRICK_SIZE",
@@ -58,218 +60,6 @@ BRICK_SIZE = 8
 DEFAULT_MAX_BRICKS = 16_000
 HARD_MAX_BRICKS = 65_536
 _EPS = 1e-12
-
-
-# --------------------------------------------------------------------------- #
-# Exact Point-to-Triangle Distance & Fast Vectorized Ray-Parity Sign
-# --------------------------------------------------------------------------- #
-
-def _point_tri_dist_vec(p: np.ndarray, a: np.ndarray, b: np.ndarray,
-                        c: np.ndarray) -> np.ndarray:
-    """Exact Ericson closest-point distance from points ``p`` to triangles ``(a,b,c)``.
-
-    Supports arbitrary leading broadcast dimensions ``(..., 3)``.
-    """
-    ab = b - a
-    ac = c - a
-    ap = p - a
-    d1 = np.einsum("...j,...j->...", ab, ap)
-    d2 = np.einsum("...j,...j->...", ac, ap)
-
-    bp = p - b
-    d3 = np.einsum("...j,...j->...", ab, bp)
-    d4 = np.einsum("...j,...j->...", ac, bp)
-
-    cp = p - c
-    d5 = np.einsum("...j,...j->...", ab, cp)
-    d6 = np.einsum("...j,...j->...", ac, cp)
-
-    vc = d1 * d4 - d3 * d2
-    vb = d5 * d2 - d1 * d6
-    va = d3 * d6 - d5 * d4
-
-    # Default interior projection
-    denom = va + vb + vc
-    safe_den = np.where(np.abs(denom) > 1e-30, denom, 1.0)
-    v_bary = vb / safe_den
-    w_bary = vc / safe_den
-    closest = a + ab * v_bary[..., None] + ac * w_bary[..., None]
-
-    # Edge BC
-    edge_bc_den = (d4 - d3) + (d5 - d6)
-    safe_bc = np.where(np.abs(edge_bc_den) > 1e-30, edge_bc_den, 1.0)
-    mask_bc = (va <= 0.0) & ((d4 - d3) >= 0.0) & ((d5 - d6) >= 0.0)
-    closest = np.where(mask_bc[..., None],
-                       b + ((d4 - d3) / safe_bc)[..., None] * (c - b), closest)
-
-    # Edge AC
-    safe_ac = np.where(np.abs(d2 - d6) > 1e-30, d2 - d6, 1.0)
-    mask_ac = (vb <= 0.0) & (d2 >= 0.0) & (d6 <= 0.0)
-    closest = np.where(mask_ac[..., None],
-                       a + (d2 / safe_ac)[..., None] * ac, closest)
-
-    # Edge AB
-    safe_ab = np.where(np.abs(d1 - d3) > 1e-30, d1 - d3, 1.0)
-    mask_ab = (vc <= 0.0) & (d1 >= 0.0) & (d3 <= 0.0)
-    closest = np.where(mask_ab[..., None],
-                       a + (d1 / safe_ab)[..., None] * ab, closest)
-
-    # Vertex regions
-    mask_c = (d6 >= 0.0) & (d5 <= d6)
-    closest = np.where(mask_c[..., None], c, closest)
-    mask_b = (d3 >= 0.0) & (d4 <= d3)
-    closest = np.where(mask_b[..., None], b, closest)
-    mask_a = (d1 <= 0.0) & (d2 <= 0.0)
-    closest = np.where(mask_a[..., None], a, closest)
-
-    diff = p - closest
-    return np.sqrt(np.einsum("...j,...j->...", diff, diff))
-
-
-def _unsigned_mesh_distance(points: np.ndarray, mesh: Mesh,
-                            k_near: int = 20) -> np.ndarray:
-    """Exact unsigned distance from ``(N, 3)`` points to triangle ``mesh``."""
-    pts = np.asarray(points, dtype=np.float64)
-    if len(pts) == 0:
-        return np.zeros((0,), dtype=np.float64)
-    v = np.asarray(mesh.verts, dtype=np.float64)
-    f = np.asarray(mesh.faces, dtype=np.int64)
-    n_tri = len(f)
-    if n_tri == 0:
-        return np.full(len(pts), np.inf, dtype=np.float64)
-    tri = v[f]  # (T, 3, 3)
-    out = np.empty(len(pts), dtype=np.float64)
-
-    # Exact brute-force for small/coarse CAD meshes (immune to huge triangles!)
-    if n_tri <= 256:
-        chunk = max(64, min(4096, 262144 // max(n_tri, 1)))
-        a, b, c = tri[:, 0][None, :, :], tri[:, 1][None, :, :], tri[:, 2][None, :, :]
-        for s in range(0, len(pts), chunk):
-            p = pts[s:s + chunk]
-            dd = _point_tri_dist_vec(p[:, None, :], a, b, c)
-            out[s:s + chunk] = dd.min(axis=1)
-        return out
-
-    # For dense meshes: 7 sample points per triangle (3 verts, 3 edge mids, centroid)
-    # ensures large triangles near small ones are still discovered by cKDTree.
-    v0, v1, v2 = tri[:, 0], tri[:, 1], tri[:, 2]
-    m01 = 0.5 * (v0 + v1)
-    m12 = 0.5 * (v1 + v2)
-    m20 = 0.5 * (v2 + v0)
-    cen = (v0 + v1 + v2) / 3.0
-    samples = np.vstack([v0, v1, v2, m01, m12, m20, cen])
-    tri_id_of = np.tile(np.arange(n_tri, dtype=np.int64), 7)
-    tree = cKDTree(samples)
-    kk = min(max(k_near, 12), len(samples))
-    _, idx = tree.query(pts, k=kk, workers=-1)
-    if kk == 1:
-        idx = idx[:, None]
-    cand_tris = tri_id_of[idx]
-
-    # Also find any abnormally large triangles (> 4x median edge) and always test them
-    e_len = np.maximum(
-        np.linalg.norm(v1 - v0, axis=1),
-        np.maximum(np.linalg.norm(v2 - v1, axis=1), np.linalg.norm(v0 - v2, axis=1)),
-    )
-    med_e = float(np.median(e_len))
-    large_ids = np.nonzero(e_len > max(med_e * 4.0, 1e-9))[0]
-    if len(large_ids) > 128:
-        large_ids = large_ids[np.argsort(e_len[large_ids])[-128:]]
-
-    chunk = 2048
-    for s in range(0, len(pts), chunk):
-        p = pts[s:s + chunk]
-        ii = cand_tris[s:s + chunk]
-        dd = _point_tri_dist_vec(p[:, None, :], tri[ii, 0], tri[ii, 1], tri[ii, 2])
-        best = dd.min(axis=1)
-        if len(large_ids) > 0:
-            ld = _point_tri_dist_vec(
-                p[:, None, :],
-                tri[large_ids, 0][None, :, :],
-                tri[large_ids, 1][None, :, :],
-                tri[large_ids, 2][None, :, :],
-            )
-            best = np.minimum(best, ld.min(axis=1))
-        out[s:s + chunk] = best
-    return out
-
-
-def _points_inside_ray_parity(points: np.ndarray, mesh: Mesh,
-                              voxel_size: float) -> np.ndarray:
-    """Exact inside/outside test for ``(N, 3)`` points via grouped +Z ray parity.
-
-    Groups points sharing identical ``(x, y)`` columns (which is natural on a
-    voxel grid) so each column only intersects triangles once.
-    """
-    pts = np.asarray(points, dtype=np.float64)
-    n = len(pts)
-    if n == 0:
-        return np.zeros((0,), dtype=bool)
-    v = np.asarray(mesh.verts, dtype=np.float64)
-    f = np.asarray(mesh.faces, dtype=np.int64)
-    if len(f) == 0:
-        return np.zeros((n,), dtype=bool)
-
-    tri = v[f]
-    v0, v1, v2 = tri[:, 0], tri[:, 1], tri[:, 2]
-    e0x, e0y = v1[:, 0] - v0[:, 0], v1[:, 1] - v0[:, 1]
-    e1x, e1y = v2[:, 0] - v0[:, 0], v2[:, 1] - v0[:, 1]
-    den = e0x * e1y - e1x * e0y
-    ok = np.abs(den) > 1e-24
-    if not ok.any():
-        return np.zeros((n,), dtype=bool)
-
-    v0 = v0[ok]
-    v1 = v1[ok]
-    v2 = v2[ok]
-    e0x, e0y = e0x[ok], e0y[ok]
-    e1x, e1y = e1x[ok], e1y[ok]
-    inv_den = 1.0 / den[ok]
-    tx_lo = np.minimum(v0[:, 0], np.minimum(v1[:, 0], v2[:, 0]))
-    tx_hi = np.maximum(v0[:, 0], np.maximum(v1[:, 0], v2[:, 0]))
-    ty_lo = np.minimum(v0[:, 1], np.minimum(v1[:, 1], v2[:, 1]))
-    ty_hi = np.maximum(v0[:, 1], np.maximum(v1[:, 1], v2[:, 1]))
-    dz1 = v1[:, 2] - v0[:, 2]
-    dz2 = v2[:, 2] - v0[:, 2]
-
-    # Quantize (x, y) to group vertical columns cleanly
-    q_scale = max(voxel_size * 1e-3, 1e-10)
-    qx = np.round(pts[:, 0] / q_scale).astype(np.int64)
-    qy = np.round(pts[:, 1] / q_scale).astype(np.int64)
-    # Sort by (qx, qy) to iterate unique columns in contiguous slices
-    order = np.lexsort((qy, qx))
-    qx_s, qy_s = qx[order], qy[order]
-    change = np.empty(n, dtype=bool)
-    change[0] = True
-    change[1:] = (qx_s[1:] != qx_s[:-1]) | (qy_s[1:] != qy_s[:-1])
-    starts = np.nonzero(change)[0]
-    ends = np.append(starts[1:], n)
-
-    inside = np.zeros(n, dtype=bool)
-    nudge_scale = max(voxel_size * 1e-5, 1e-11)
-    for ci, (s0, s1) in enumerate(zip(starts, ends)):
-        idx_slice = order[s0:s1]
-        # Deterministic sub-cell irrational nudge avoids hitting mesh vertices/edges
-        rx = float(pts[idx_slice[0], 0]) + nudge_scale * (((ci * 37 + 11) % 13) - 6.317)
-        ry = float(pts[idx_slice[0], 1]) + nudge_scale * (((ci * 53 + 17) % 11) - 5.173)
-        cand = (rx >= tx_lo) & (rx <= tx_hi) & (ry >= ty_lo) & (ry <= ty_hi)
-        if not cand.any():
-            continue
-        px = rx - v0[cand, 0]
-        py = ry - v0[cand, 1]
-        idn = inv_den[cand]
-        uu = (px * e1y[cand] - e1x[cand] * py) * idn
-        vv = (e0x[cand] * py - px * e0y[cand]) * idn
-        hit = (uu >= 0.0) & (vv >= 0.0) & (uu + vv <= 1.0)
-        if not hit.any():
-            continue
-        c_idx = np.nonzero(cand)[0][hit]
-        z_hits = v0[c_idx, 2] + uu[hit] * dz1[c_idx] + vv[hit] * dz2[c_idx]
-        z_hits.sort()
-        zs = pts[idx_slice, 2]
-        ahead = len(z_hits) - np.searchsorted(z_hits, zs, side="right")
-        inside[idx_slice] = (ahead & 1) == 1
-    return inside
 
 
 # --------------------------------------------------------------------------- #
@@ -415,6 +205,91 @@ class FreezeMask:
 # Sparse 8x8x8 Narrow-Band Brick SDF
 # --------------------------------------------------------------------------- #
 
+class _Index3:
+    """Map signed lattice sites to row IDs. Out-of-range sites return -1."""
+
+    def __init__(self, coords):
+        self.coords = np.asarray(coords, dtype=np.int64).reshape(-1, 3)
+        self.dense = None
+        if not len(self.coords):
+            return
+        self.lo = self.coords.min(axis=0)
+        self.hi = self.coords.max(axis=0)
+        span = [int(b) - int(a) + 1 for a, b in zip(self.lo, self.hi)]
+        size = math.prod(span)
+        self.strides = (np.array([span[1] * span[2], span[2], 1], np.int64)
+                        if size <= np.iinfo(np.int64).max else None)
+        packed = self.pack(self.coords)
+        if size <= min(4_000_000, 16 * len(coords)):
+            self.dense = np.full(size, -1, dtype=np.int32)
+            self.dense[packed] = np.arange(len(coords))
+        else:
+            self.order = np.argsort(packed)
+            self.keys = packed[self.order]
+
+    def pack(self, coords):
+        if self.strides is None:
+            # Extremely distant disjoint regions need more than 64 bits.
+            return np.ascontiguousarray(coords).view("V24").ravel()
+        return (coords - self.lo) @ self.strides
+
+    def lookup(self, coords):
+        result = np.full(len(coords), -1, dtype=np.int64)
+        if not len(self.coords) or not len(coords):
+            return result
+        valid = ((coords >= self.lo) & (coords <= self.hi)).all(axis=1)
+        packed = self.pack(coords[valid])
+        if self.dense is not None:
+            result[valid] = self.dense[packed]
+        else:
+            pos = np.minimum(np.searchsorted(self.keys, packed), len(self.keys) - 1)
+            result[valid] = np.where(self.keys[pos] == packed, self.order[pos], -1)
+        return result
+
+
+class _BrickMap(MutableMapping):
+    """Cache locations and array references, so in-place edits remain visible."""
+
+    def __init__(self):
+        self.data = {}
+        self.index = None
+
+    def __getitem__(self, key):
+        return self.data[key]
+
+    def __setitem__(self, key, value):
+        self.data[key] = value
+        self.index = None
+
+    def __delitem__(self, key):
+        del self.data[key]
+        self.index = None
+
+    def __iter__(self):
+        return iter(self.data)
+
+    def __len__(self):
+        return len(self.data)
+
+    def rows(self, coords):
+        if self.index is None:
+            self.index = _Index3(list(self.data))
+            self.refs = np.fromiter(self.data.values(), dtype=object, count=len(self))
+        return self.index.lookup(coords)
+
+
+def _compact_rows(ids):
+    """Linear-time inverse map for dense, non-negative row IDs."""
+    used = np.flatnonzero(np.bincount(ids))
+    remap = np.empty(used[-1] + 1, dtype=np.int64)
+    remap[used] = np.arange(len(used))
+    return used, remap[ids]
+
+
+_NEIGHBORS = np.array(list(product((-1, 0, 1), repeat=3)), dtype=np.int64)
+_LOCAL = np.indices((BRICK_SIZE,) * 3).reshape(3, -1).T
+
+
 class SparseBrickSDF:
     """8x8x8 narrow-band sparse brick signed distance grid (metres).
 
@@ -454,11 +329,11 @@ class SparseBrickSDF:
         self.band_dist = float(bv) * h
         self.brick_size = BRICK_SIZE
         self.max_bricks = mb
-        self.bricks: dict[tuple[int, int, int], np.ndarray] = {}
-        self.brick_signs: dict[tuple[int, int, int], int] = {}
+        self.bricks = _BrickMap()
+        self.brick_signs = _BrickMap()
         self.base_tag: str = str(base_tag or "base").strip() or "base"
         # Sparse semantic tag weight fields: tag_name -> {brick_key -> (8,8,8) float32 in [0,1]}
-        self.tag_fields: dict[str, dict[tuple[int, int, int], np.ndarray]] = {}
+        self.tag_fields: dict[str, _BrickMap] = {}
         self._domain_min_brick: np.ndarray | None = None
         self._domain_max_brick: np.ndarray | None = None
 
@@ -516,16 +391,7 @@ class SparseBrickSDF:
 
     def brick_world_coords(self, bkey: tuple[int, int, int]) -> np.ndarray:
         """Return ``(512, 3)`` world coordinates of all voxels in brick ``bkey``."""
-        bx, by, bz = bkey
-        ix = bx * BRICK_SIZE + np.arange(BRICK_SIZE, dtype=np.float64)
-        iy = by * BRICK_SIZE + np.arange(BRICK_SIZE, dtype=np.float64)
-        iz = bz * BRICK_SIZE + np.arange(BRICK_SIZE, dtype=np.float64)
-        gx, gy, gz = np.meshgrid(ix, iy, iz, indexing="ij")
-        pts = np.empty((BRICK_SIZE ** 3, 3), dtype=np.float64)
-        pts[:, 0] = self.origin[0] + gx.ravel() * self.voxel_size
-        pts[:, 1] = self.origin[1] + gy.ravel() * self.voxel_size
-        pts[:, 2] = self.origin[2] + gz.ravel() * self.voxel_size
-        return pts
+        return self.origin + (np.asarray(bkey) * BRICK_SIZE + _LOCAL) * self.voxel_size
 
     def active_voxel_coords(self) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(ijk_int64 (M,3), world_pts (M,3))`` for all allocated bricks."""
@@ -538,43 +404,54 @@ class SparseBrickSDF:
         pts = self.origin[None, :] + ijk.astype(np.float64) * self.voxel_size
         return ijk, pts
 
+    def _tiles(self, keys, tag=None):
+        """Return compact tiles and one row index per request, including backgrounds."""
+        field = self.bricks if tag is None else self.tag_fields[tag]
+        ids = field.rows(keys)
+        matched = ids >= 0
+        # Two constant tiles encode exterior/interior without expanding deep bricks.
+        tiles = np.empty((2, BRICK_SIZE, BRICK_SIZE, BRICK_SIZE), np.float32)
+        tiles[0] = self.band_dist if tag is None else 0
+        tiles[1] = -tiles[0]
+        if matched.any():
+            used, local = _compact_rows(ids[matched])
+            tiles = np.concatenate((tiles, np.asarray(field.refs[used].tolist())))
+            ids[matched] = local + 2
+        ids[~matched] = 0
+        if tag is None and self.brick_signs and not matched.all():
+            missing = np.flatnonzero(~matched)
+            signs = self.brick_signs.rows(keys[missing])
+            found = signs >= 0
+            ids[missing[found]] = self.brick_signs.refs[signs[found]] == -1
+        return tiles, ids
+
+    def _values(self, ijk, tag=None):
+        coords = np.asarray(ijk, dtype=np.int64).reshape(-1, 3)
+        if not len(coords):
+            return np.empty(0)
+        tiles, ids = self._tiles(coords // BRICK_SIZE, tag)
+        x, y, z = (coords % BRICK_SIZE).T
+        out = tiles[ids, x, y, z].astype(np.float64)
+        if tag is None:
+            out[ids == 0] = self.band_dist
+            out[ids == 1] = -self.band_dist
+        return out
+
     def values_at_ijk(self, ijk: np.ndarray) -> np.ndarray:
-        """Vectorized lookup of grid values at integer coordinates ``(N, 3)``."""
-        coords = np.asarray(ijk, dtype=np.int64)
-        n = len(coords)
-        if n == 0:
-            return np.zeros((0,), dtype=np.float64)
-        b_coords = np.floor_divide(coords, BRICK_SIZE)
-        l_coords = coords - b_coords * BRICK_SIZE
-        out = np.full(n, self.band_dist, dtype=np.float64)
+        """Vectorized lookup of grid values at integer coordinates (N, 3)."""
+        return self._values(ijk)
 
-        # Group by brick key via packed int64 keys (supports negative bricks via offset)
-        bmin = b_coords.min(axis=0)
-        rel = b_coords - bmin
-        span = rel.max(axis=0) + 1
-        sy, sz = int(span[1]), int(span[2])
-        packed = (rel[:, 0] * sy + rel[:, 1]) * sz + rel[:, 2]
-        order = np.argsort(packed)
-        p_sorted = packed[order]
-        change = np.empty(n, dtype=bool)
-        change[0] = True
-        change[1:] = p_sorted[1:] != p_sorted[:-1]
-        starts = np.nonzero(change)[0]
-        ends = np.append(starts[1:], n)
-
-        bricks = self.bricks
-        signs = self.brick_signs
-        bd = self.band_dist
-        for s0, s1 in zip(starts, ends):
-            sl = order[s0:s1]
-            first = sl[0]
-            bk = (int(b_coords[first, 0]), int(b_coords[first, 1]), int(b_coords[first, 2]))
-            arr = bricks.get(bk)
-            if arr is not None:
-                lc = l_coords[sl]
-                out[sl] = arr[lc[:, 0], lc[:, 1], lc[:, 2]]
-            else:
-                out[sl] = float(signs.get(bk, 1)) * bd
+    def _halo(self, keys):
+        """Assemble one ghost voxel on every face, edge and corner by tile slices."""
+        neighbors = (keys[:, None, :] + _NEIGHBORS).reshape(-1, 3)
+        tiles, ids = self._tiles(neighbors)
+        out = np.empty((len(keys),) + (BRICK_SIZE + 2,) * 3, dtype=tiles.dtype)
+        src = (slice(-1, None), slice(None), slice(0, 1))
+        dst = (slice(0, 1), slice(1, -1), slice(-1, None))
+        for off, rows in zip(_NEIGHBORS, ids.reshape(len(keys), -1).T):
+            source = tuple(src[i + 1] for i in off)
+            dest = tuple(dst[i + 1] for i in off)
+            out[(slice(None),) + dest] = tiles[(rows,) + source]
         return out
 
     def sample(self, points: np.ndarray) -> np.ndarray:
@@ -610,21 +487,43 @@ class SparseBrickSDF:
         if n == 0:
             return np.zeros((0, 3), dtype=np.float64)
         e = 0.5 * self.voxel_size if eps is None else float(eps)
-        probes = np.empty((6 * n, 3), dtype=np.float64)
-        for ax in range(3):
-            p_plus = pts.copy()
-            p_plus[:, ax] += e
-            p_minus = pts.copy()
-            p_minus[:, ax] -= e
-            probes[(2 * ax) * n:(2 * ax + 1) * n] = p_plus
-            probes[(2 * ax + 1) * n:(2 * ax + 2) * n] = p_minus
-        vals = self.sample(probes).reshape(6, n)
-        inv2e = 1.0 / (2.0 * e)
-        return np.column_stack([
-            (vals[0] - vals[1]) * inv2e,
-            (vals[2] - vals[3]) * inv2e,
-            (vals[4] - vals[5]) * inv2e,
-        ])
+        if e != 0.5 * self.voxel_size:
+            offsets = e * np.eye(3)
+            return np.column_stack([(self.sample(pts + d) - self.sample(pts - d)) / (2 * e)
+                                    for d in offsets])
+        # A +/- half-voxel probe lies at most one sample away from the
+        # nearest lattice site. Share a halo across all probes in each brick.
+        g = (pts - self.origin) / self.voxel_size
+        ijk = np.floor(g + 0.5).astype(np.int64)
+        rows = self.bricks.rows(ijk // BRICK_SIZE)
+        result = np.empty_like(pts)
+        missing = rows < 0
+        if missing.any():
+            p = pts[missing]
+            for axis, d in enumerate(e * np.eye(3)):
+                result[missing, axis] = (self.sample(p + d) - self.sample(p - d)) / (2 * e)
+        if missing.all():
+            return result
+
+        used, local = _compact_rows(rows[~missing])
+        tiles = self._halo(self.bricks.index.coords[used]).ravel()
+        width = BRICK_SIZE + 2
+        strides = np.array([width * width, width, 1])
+        base = local * width**3 + (ijk[~missing] % BRICK_SIZE + 1) @ strides
+        frac = g[~missing] - ijk[~missing]
+        shift = np.where(frac >= 0, strides, -strides)
+        w = np.abs(frac)
+        for axis, stride in enumerate(strides):
+            j, k = (axis + 1) % 3, (axis + 2) % 3
+            t = frac[:, axis]
+            diff = np.zeros(len(local))
+            for a, b in product((0, 1), repeat=2):
+                idx = base + a * shift[:, j] + b * shift[:, k]
+                weight = (w[:, j] if a else 1 - w[:, j]) * (w[:, k] if b else 1 - w[:, k])
+                diff += weight * ((0.5 + t) * tiles[idx + stride] - 2 * t * tiles[idx]
+                                  - (0.5 - t) * tiles[idx - stride])
+            result[~missing, axis] = diff / self.voxel_size
+        return result
 
     def paint_tag_brick(
         self,
@@ -653,7 +552,7 @@ class SparseBrickSDF:
                 ob = other_bricks.get(bkey)
                 if ob is not None:
                     other_bricks[bkey] = ob * inv_w3
-        tbricks = self.tag_fields.setdefault(tname, {})
+        tbricks = self.tag_fields.setdefault(tname, _BrickMap())
         cur = tbricks.get(bkey)
         if cur is None:
             tbricks[bkey] = w3.astype(np.float32)
@@ -664,40 +563,10 @@ class SparseBrickSDF:
             tbricks[bkey] = np.maximum(cur, w3.astype(np.float32))
 
     def tag_values_at_ijk(self, tag: str, ijk: np.ndarray) -> np.ndarray:
-        """Vectorized lookup of sparse semantic tag weights in ``[0, 1]`` at integer ``(N, 3)``."""
-        coords = np.asarray(ijk, dtype=np.int64)
-        n = len(coords)
-        if n == 0:
-            return np.zeros((0,), dtype=np.float64)
-        tbricks = self.tag_fields.get(tag)
-        if not tbricks:
-            return np.zeros(n, dtype=np.float64)
-        b_coords = np.floor_divide(coords, BRICK_SIZE)
-        l_coords = coords - b_coords * BRICK_SIZE
-        out = np.zeros(n, dtype=np.float64)
-
-        bmin = b_coords.min(axis=0)
-        rel = b_coords - bmin
-        span = rel.max(axis=0) + 1
-        sy, sz = int(span[1]), int(span[2])
-        packed = (rel[:, 0] * sy + rel[:, 1]) * sz + rel[:, 2]
-        order = np.argsort(packed)
-        p_sorted = packed[order]
-        change = np.empty(n, dtype=bool)
-        change[0] = True
-        change[1:] = p_sorted[1:] != p_sorted[:-1]
-        starts = np.nonzero(change)[0]
-        ends = np.append(starts[1:], n)
-
-        for s0, s1 in zip(starts, ends):
-            sl = order[s0:s1]
-            first = sl[0]
-            bk = (int(b_coords[first, 0]), int(b_coords[first, 1]), int(b_coords[first, 2]))
-            arr = tbricks.get(bk)
-            if arr is not None:
-                lc = l_coords[sl]
-                out[sl] = arr[lc[:, 0], lc[:, 1], lc[:, 2]]
-        return out
+        """Look up sparse semantic weights, with zero outside painted tiles."""
+        if not self.tag_fields.get(tag):
+            return np.zeros(len(ijk))
+        return self._values(ijk, tag)
 
     def sample_tag(self, tag: str, points: np.ndarray) -> np.ndarray:
         """Trilinear interpolation of sparse semantic tag weight ``[0, 1]`` at ``(N, 3)`` points."""
@@ -776,11 +645,11 @@ def mesh_to_sparse_sdf(
     band_voxels: int = 3,
     max_bricks: int = DEFAULT_MAX_BRICKS,
     base_tag: str = "base",
+    offset: float = 0.0,
 ) -> SparseBrickSDF:
     """Convert any closed triangle ``Mesh`` into a narrow-band ``SparseBrickSDF``.
 
-    Only bricks whose padded bounding boxes intersect mesh triangles are
-    evaluated with exact Ericson point-to-triangle distances and ray parity.
+    Store exact BVH samples around the requested signed-distance level.
     Deep interior bricks receive ``brick_signs = -1`` without allocating 8^3 data.
     """
     if not isinstance(mesh, Mesh) or len(mesh.faces) == 0:
@@ -792,9 +661,11 @@ def mesh_to_sparse_sdf(
                         path="voxel_size", fix="pass voxel_size > 0 in metres")
 
     verts = np.asarray(mesh.verts, dtype=np.float64)
-    faces = np.asarray(mesh.faces, dtype=np.int64)
+    level = float(offset)
+    if not math.isfinite(level):
+        raise AttaError("bad_arg", "offset must be finite", path="offset")
     band_dist = float(band_voxels) * h
-    pad = band_dist + 2.0 * h
+    pad = band_dist + 2.0 * h + max(0.0, level)
 
     if roi_bbox is not None:
         rb = np.asarray(roi_bbox, dtype=np.float64)
@@ -818,88 +689,86 @@ def mesh_to_sparse_sdf(
     grid._domain_min_brick = b_lo_dom.copy()
     grid._domain_max_brick = b_hi_dom.copy()
 
-    # Step 1: Rasterize every triangle's band-padded AABB into brick indices
-    tri = verts[faces]
-    t_lo = tri.min(axis=1) - (band_dist + h)
-    t_hi = tri.max(axis=1) + (band_dist + h)
-    # Keep triangles overlapping the domain
-    overlap = np.all(t_hi >= dom_lo, axis=1) & np.all(t_lo <= dom_hi, axis=1)
-    tri_lo = t_lo[overlap]
-    tri_hi = t_hi[overlap]
+    tree = get_bvh(mesh)
+    step = BRICK_SIZE * h
+    shape = tuple(int(x) + 1 for x in b_hi_dom)
+    if math.prod(shape) > np.iinfo(np.int64).max:
+        raise AttaError("sculpt_budget", "brick domain exceeds the index range",
+                        path="voxel_size", fix="increase voxel_size or restrict roi_bbox")
+    candidates = None
+    if not level:
+        candidates = _rasterize_bricks(tree, origin, step, shape, band_dist + h, max_bricks)
 
-    brick_step = h * BRICK_SIZE
-    cand_set: set[tuple[int, int, int]] = set()
-    if len(tri_lo) > 0:
-        tb_lo = np.maximum(b_lo_dom, np.floor((tri_lo - origin) / brick_step).astype(np.int64))
-        tb_hi = np.minimum(b_hi_dom, np.floor((tri_hi - origin) / brick_step).astype(np.int64))
-        for i in range(len(tb_lo)):
-            x0, y0, z0 = int(tb_lo[i, 0]), int(tb_lo[i, 1]), int(tb_lo[i, 2])
-            x1, y1, z1 = int(tb_hi[i, 0]), int(tb_hi[i, 1]), int(tb_hi[i, 2])
-            for bx in range(x0, x1 + 1):
-                for by in range(y0, y1 + 1):
-                    for bz in range(z0, z1 + 1):
-                        cand_set.add((bx, by, bz))
-                        if len(cand_set) > max_bricks * 2:
-                            raise AttaError(
-                                "sculpt_budget",
-                                f"surface touches > {max_bricks * 2} candidate bricks",
-                                path="voxel_size",
-                                fix="increase voxel_size or restrict roi_bbox",
-                            )
-
-    # Step 2: Classify coarse interior signs for unallocated bricks in domain
-    total_dom_bricks = int(np.prod(b_hi_dom - b_lo_dom + 1))
-    if total_dom_bricks <= 200_000:
-        bx_g, by_g, bz_g = np.meshgrid(
-            np.arange(b_lo_dom[0], b_hi_dom[0] + 1, dtype=np.int64),
-            np.arange(b_lo_dom[1], b_hi_dom[1] + 1, dtype=np.int64),
-            np.arange(b_lo_dom[2], b_hi_dom[2] + 1, dtype=np.int64),
-            indexing="ij",
-        )
-        all_b = np.column_stack([bx_g.ravel(), by_g.ravel(), bz_g.ravel()])
-        centers = origin[None, :] + (all_b.astype(np.float64) + 0.5) * brick_step
-        in_b = _points_inside_ray_parity(centers, mesh, h)
-        for bk_row in all_b[in_b]:
-            bk = (int(bk_row[0]), int(bk_row[1]), int(bk_row[2]))
-            if bk not in cand_set:
-                grid.brick_signs[bk] = -1
-
-    # Step 3: Evaluate exact signed distance for all voxels in candidate bricks
-    cand_list = sorted(cand_set)
-    if not cand_list:
+    # Outside the padded mesh bounds the sign is known. Scan the remaining
+    # virtual domain in packets even if it contains millions of deep bricks.
+    lo = np.maximum(0, np.floor((tree.bmin[0] - pad - origin) / step).astype(np.int64))
+    hi = np.minimum(b_hi_dom, np.floor((tree.bmax[0] + pad - origin) / step).astype(np.int64))
+    if (hi < lo).any():
         return grid
+    span = tuple(hi - lo + 1)
+    total = math.prod(map(int, span))
+    radius = math.sqrt(3) * (BRICK_SIZE - 1) * 0.5 * h
+    for start in range(0, total, 65536):
+        flat = np.arange(start, min(total, start + 65536))
+        keys = lo + np.column_stack(np.unravel_index(flat, span))
+        centers = origin + (keys * BRICK_SIZE + (BRICK_SIZE - 1) * 0.5) * h
+        if candidates is None:
+            # Distance is 1-Lipschitz. An entire brick outside this interval
+            # cannot touch the offset band, even for a large inward offset.
+            dist = _signed_samples(tree, centers) - level
+            near = np.abs(dist) <= band_dist + radius
+            deep = dist < -(band_dist + radius)
+        else:
+            packed = np.ravel_multi_index(keys.T, shape)
+            near = np.isin(packed, candidates, assume_unique=True)
+            deep = np.zeros(len(keys), dtype=bool)
+            deep[~near] = tree.is_inside(centers[~near])
+        for bk in map(tuple, keys[deep].tolist()):
+            grid.brick_signs[bk] = -1
 
-    local = np.mgrid[0:BRICK_SIZE, 0:BRICK_SIZE, 0:BRICK_SIZE].reshape(3, -1).T  # (512, 3)
-    # Process in chunks of bricks to bound scratch memory and prune far bricks early
-    brick_chunk = 256
-    for s in range(0, len(cand_list), brick_chunk):
-        batch = cand_list[s:s + brick_chunk]
-        b_arr = np.asarray(batch, dtype=np.int64) * BRICK_SIZE
-        ijk = (b_arr[:, None, :] + local[None, :, :]).reshape(-1, 3)
-        pts = origin[None, :] + ijk.astype(np.float64) * h
-        udist = _unsigned_mesh_distance(pts, mesh)
-        inside = _points_inside_ray_parity(pts, mesh, h)
-        sdist = np.where(inside, -udist, udist).astype(np.float32)
-        blocks = sdist.reshape(len(batch), BRICK_SIZE, BRICK_SIZE, BRICK_SIZE)
-        # Keep only bricks genuinely intersecting the narrow band
-        keep_thr = band_dist
-        for bi, bk in enumerate(batch):
-            blk = blocks[bi]
-            if float(np.min(np.abs(blk))) <= keep_thr:
-                if len(grid.bricks) >= max_bricks:
-                    raise AttaError(
-                        "sculpt_budget",
-                        f"narrow-band bricks exceeded max_bricks={max_bricks}",
-                        path="max_bricks",
-                        fix="increase voxel_size or raise max_bricks",
-                    )
-                grid.bricks[bk] = blk.copy()
-                grid._update_domain(bk)
-            else:
-                if float(blk.flat[0]) < 0.0:
-                    grid.brick_signs[bk] = -1
-
+        selected = keys[near]
+        for s in range(0, len(selected), 128):
+            batch = selected[s:s + 128]
+            ijk = batch[:, None, :] * BRICK_SIZE + _LOCAL
+            pts = origin + ijk.reshape(-1, 3) * h
+            values = (_signed_samples(tree, pts) - level).reshape(len(batch), -1)
+            keep = np.min(np.abs(values), axis=1) <= band_dist
+            for bk in map(tuple, batch[~keep & (values[:, 0] < 0)].tolist()):
+                grid.brick_signs[bk] = -1
+            for bk, block in zip(map(tuple, batch[keep].tolist()), values[keep]):
+                grid.ensure_brick(bk).flat[:] = block
     return grid
+
+
+def _signed_samples(tree, points):
+    """Evaluate the mesh sign only where the bounding box admits material."""
+    dist = tree.closest_points(points)[0]
+    within = np.flatnonzero(((points >= tree.bmin[0]) & (points <= tree.bmax[0])).all(axis=1))
+    dist[within[tree.is_inside(points[within])]] *= -1
+    return dist
+
+
+def _rasterize_bricks(tree, origin, step, shape, pad, max_bricks):
+    """Expand triangle AABBs into packed brick ranges in bounded packets."""
+    lo = np.maximum(0, np.floor((tree.tmin - pad - origin) / step).astype(np.int64))
+    hi = np.minimum(np.array(shape) - 1,
+                    np.floor((tree.tmax + pad - origin) / step).astype(np.int64))
+    sizes = np.maximum(hi - lo + 1, 0)
+    ends = np.cumsum(np.prod(sizes, axis=1))
+    starts = np.r_[0, ends[:-1]]
+    result = np.empty(0, np.int64)
+    for start in range(0, int(ends[-1]), 65536):
+        flat = np.arange(start, min(start + 65536, ends[-1]))
+        tri = np.searchsorted(ends, flat, side="right")
+        _, sy, sz = sizes[tri].T
+        xy, z = np.divmod(flat - starts[tri], sz)
+        x, y = np.divmod(xy, sy)
+        sites = lo[tri] + np.column_stack((x, y, z))
+        result = np.union1d(result, np.ravel_multi_index(sites.T, shape))
+        if len(result) > 2 * max_bricks:
+            raise AttaError("sculpt_budget", "surface candidate brick budget exceeded",
+                            path="voxel_size", fix="increase voxel_size or restrict roi_bbox")
+    return result
 
 
 # --------------------------------------------------------------------------- #
@@ -919,9 +788,10 @@ def _eval_primitive_sdf(spec: dict[str, Any], pts: np.ndarray,
         lo, hi = np.asarray(bb["min"], dtype=np.float64), np.asarray(bb["max"], dtype=np.float64)
         if len(pts) == 0:
             return np.zeros((0,), dtype=np.float64), lo, hi
-        ud = _unsigned_mesh_distance(pts, m)
-        ins = _points_inside_ray_parity(pts, m, max(float(bb["diag"]) * 1e-3, 1e-5))
-        return np.where(ins, -ud, ud), lo, hi
+        tree = get_bvh(m)
+        dist = tree.closest_points(pts)[0]
+        dist[tree.is_inside(pts)] *= -1
+        return dist, lo, hi
 
     kind = str(spec.get("primitive") or spec.get("shape") or spec.get("kind") or "sphere").lower()
     center = np.asarray(spec.get("center", [0.0, 0.0, 0.0]), dtype=np.float64).reshape(3)
@@ -1078,17 +948,20 @@ def _polyline_closest(pts: np.ndarray, poly: np.ndarray) -> tuple[np.ndarray, np
     best_d2 = np.full(n, np.inf, dtype=np.float64)
     best_t = np.zeros(n, dtype=np.float64)
     best_c = np.zeros((n, 3), dtype=np.float64)
-    for si in range(len(seg_a)):
-        a = seg_a[si]
-        v = ab[si]
-        t_loc = np.clip(((pts - a) @ v) / ab2[si], 0.0, 1.0)
-        c = a[None, :] + t_loc[:, None] * v[None, :]
-        d2 = np.einsum("ij,ij->i", pts - c, pts - c)
-        better = d2 < best_d2
-        if better.any():
-            best_d2[better] = d2[better]
-            best_t[better] = (cum[si] + t_loc[better] * seg_len[si]) / total
-            best_c[better] = c[better]
+    # Bound the temporary point x segment products for long brush strokes.
+    chunk = max(1, 131072 // max(1, len(seg_a)))
+    for start in range(0, n, chunk):
+        sl = slice(start, start + chunk)
+        rel = pts[sl, None, :] - seg_a
+        t = np.clip(np.einsum("ijk,jk->ij", rel, ab) / ab2, 0.0, 1.0)
+        rel -= t[..., None] * ab
+        d2 = np.einsum("ijk,ijk->ij", rel, rel)
+        idx = d2.argmin(axis=1)
+        row = np.arange(len(idx))
+        u = t[row, idx]
+        best_d2[sl] = d2[row, idx]
+        best_t[sl] = (cum[idx] + u * seg_len[idx]) / total
+        best_c[sl] = seg_a[idx] + u[:, None] * ab[idx]
     return np.sqrt(best_d2), best_t, best_c
 
 
@@ -1566,31 +1439,256 @@ _CUBE_EDGES = np.array([
 ], dtype=np.int64)
 
 
-def _ensure_watertight_manifold(verts: np.ndarray, tris: np.ndarray) -> Mesh:
-    """Orient and ensure a closed 2-manifold triangle mesh (cleaning rare DC saddle pinches)."""
-    m = oriented(weld(Mesh(verts, tris, {"kind": "dual_contour"}), 1e-9))
-    topo = topology(m)
-    if topo["closed"] and topo["non_manifold_edges"] == 0 and topo["degenerate_faces"] == 0:
-        return m
-    # Fallback cleanup via manifold3d (resolves rare sub-voxel checkerboard saddle edges)
+# Edges on each of the six faces, indexed by 2 * axis + side.
+_FACE_EDGES = np.array([
+    np.flatnonzero((_CUBE_CORNERS[_CUBE_EDGES, axis] == side).all(axis=1))
+    for axis in range(3) for side in (0, 1)
+])
+
+
+@lru_cache(maxsize=1024)
+def _sheet_labels(code, flipped=0):
+    """Connect face arcs into disjoint vertex links on the cube boundary.
+
+    Each crossing has degree two, one incident arc on either face. Pair
+    checkerboards around negative corners by default. Both incident cells
+    must agree on any reversal of that pairing.
+    """
+    inside = (code & (1 << np.arange(8))) != 0
+    crosses = inside[_CUBE_EDGES[:, 0]] != inside[_CUBE_EDGES[:, 1]]
+    links = [[] for _ in range(12)]
+    for face, edges in enumerate(_FACE_EDGES):
+        active = edges[crosses[edges]]
+        if not len(active):
+            continue
+        if len(active) == 4:
+            ends = _CUBE_EDGES[active]
+            corners = ends[inside[ends] != bool(flipped & (1 << face))]
+            active = active[np.argsort(corners)]
+        for a, b in active.reshape(-1, 2):
+            links[a].append(b)
+            links[b].append(a)
+
+    labels = np.full(12, -1, dtype=np.int8)
+    sheet = 0
+    for edge in np.flatnonzero(crosses):
+        if labels[edge] >= 0:
+            continue
+        stack = [edge]
+        while stack:
+            i = stack.pop()
+            if labels[i] < 0:
+                labels[i] = sheet
+                stack.extend(links[i])
+        sheet += 1
+    return labels
+
+
+_CELL_SHEETS = np.stack([_sheet_labels(code) for code in range(256)])
+
+
+def _active_cells(grid):
+    """Read boundary samples once per brick, retaining only mixed-sign cells."""
+    keys = np.asarray(list(grid.bricks), dtype=np.int64)
+    sites, values = [], []
+    for start in range(0, len(keys), 256):
+        batch = keys[start:start + 256]
+        tiles = grid._halo(batch)
+        negative = tiles < 0
+        low = negative[:, :-1, :-1, :-1]
+        mixed = np.zeros_like(low)
+        for x, y, z in _CUBE_CORNERS[1:]:
+            mixed |= low != negative[:, x:x + BRICK_SIZE + 1, y:y + BRICK_SIZE + 1,
+                                     z:z + BRICK_SIZE + 1]
+        rows, x, y, z = np.nonzero(mixed)
+        if not len(rows):
+            continue
+        # Include cells anchored just outside a brick. This also closes
+        # fields painted right up to an otherwise unallocated brick face.
+        local = np.column_stack((x, y, z))
+        sites.append(batch[rows] * BRICK_SIZE + local - 1)
+        i, j, k = (local[:, None] + _CUBE_CORNERS).transpose(2, 0, 1)
+        values.append(tiles[rows[:, None], i, j, k])
+    if not sites:
+        raise AttaError("sculpt_empty", "sparse SDF contains no zero-isosurface crossing",
+                        path="grid", fix="check sculpt ops or increase solid radius")
+    sites = np.concatenate(sites)
+    # Shared halo cells have identical corner samples.
+    _, first = np.unique(sites.view("V24").ravel(), return_index=True)
+    return sites[first], np.concatenate(values)[first].astype(np.float64)
+
+
+def _resolve_sheets(codes, cells):
+    """Split parallel dual edges without introducing a T-junction.
+
+    Two arcs on a shared checkerboard face can belong to one loop on
+    *both* sides. Reversing that face splits each of those loops in two.
+    Process disjoint pairs together. Splits cannot create new parallel
+    edges, so one pass over the six axis/parity classes suffices.
+    """
+    labels = _CELL_SHEETS[codes]
+    flips = np.zeros(len(codes), dtype=np.uint8)
+    for axis in range(3):
+        left, right = _FACE_EDGES[2 * axis:2 * axis + 2]
+        edge = labels[:, right]
+        same = (edge[:, 0] >= 0) & (edge == edge[:, :1]).all(axis=1)
+        if not same.any():
+            continue
+        for parity in (0, 1):
+            i = np.flatnonzero(same & ((cells.coords[:, axis] & 1) == parity))
+            if not len(i):
+                continue
+            other = cells.coords[i].copy()
+            other[:, axis] += 1
+            j = cells.lookup(other)
+            a, b = labels[i][:, right], labels[j][:, left]
+            split = (j >= 0) & (a == a[:, :1]).all(axis=1) & (b == b[:, :1]).all(axis=1)
+            if not split.any():
+                continue
+            i, j = i[split], j[split]
+            flips[i] |= 1 << (2 * axis + 1)
+            flips[j] |= 1 << (2 * axis)
+            for row in np.concatenate((i, j)):
+                labels[row] = _sheet_labels(int(codes[row]), int(flips[row]))
+    return labels
+
+
+def _dual_edges(grid, sites, values):
+    """One Hermite sample and one oriented quad per crossed lattice edge."""
+    cells = _Index3(sites)
+    inside = values < 0
+    codes = inside @ (1 << np.arange(8))
+    labels = _resolve_sheets(codes, cells)
+    count = labels.max(axis=1).astype(np.int64) + 1
+    first = np.cumsum(count) - count
+    owners = np.repeat(np.arange(len(sites)), count)
+    quads, crossings = [], []
+    for axis, edge_ids in enumerate(((0, 1, 3, 2), (4, 6, 7, 5), (8, 9, 11, 10))):
+        end = 1 << axis
+        rows = np.flatnonzero(inside[:, 0] != inside[:, end])
+        if not len(rows):
+            continue
+        edges = np.array(edge_ids)
+        offsets = _CUBE_CORNERS[_CUBE_EDGES[edges, 0]]
+        base = sites[rows]
+        incident = cells.lookup((base[:, None] - offsets).reshape(-1, 3)).reshape(-1, 4)
+        if (incident < 0).any():
+            raise AttaError("sculpt_not_closed", "missing dual cells at a band boundary",
+                            path="grid", fix="allocate a band around the entire surface")
+        q = first[incident] + labels[incident, edges]
+        flip = ~inside[rows, 0]
+        q[flip] = q[flip, ::-1]
+        quads.append(q)
+        fa = values[rows, 0]
+        t = fa / (fa - values[rows, end])
+        point = base.astype(np.float64)
+        point[:, axis] += t
+        crossings.append(point)
+    points = np.concatenate(crossings)
+    gradient = grid.gradient(grid.origin + points * grid.voxel_size)
+    length = np.linalg.norm(gradient, axis=1, keepdims=True)
+    normals = gradient / np.where(length > _EPS, length, 1.0)
+    return sites[owners], np.concatenate(quads), points, normals
+
+
+def _damped_inverse(a, lam, tol):
+    """Batched damped pseudoinverse of the rectangular Hermite matrix."""
+    u, sigma, vt = np.linalg.svd(a, full_matrices=False)
+    threshold = max(tol, np.finfo(float).eps * a.shape[1]) * sigma[:, :1]
+    keep = (sigma >= threshold) & (sigma > 0)
+    gain = np.divide(sigma, sigma**2 + lam**2, where=keep, out=np.zeros_like(sigma))
+    return vt.transpose(0, 2, 1) @ (gain[:, :, None] * u.transpose(0, 2, 1))
+
+
+def _solve_box_qef(a, b, lo, hi, lam, tol=0.0):
+    """Minimise ||A x - b||² + lam² ||x||² in a 3D box, relative to the mass point."""
+    x = np.einsum("nij,nj->ni", _damped_inverse(a, lam, tol), b)
+    outside = ((x < lo) | (x > hi)).any(axis=1)
+    if not outside.any():
+        return x
+
+    # The constrained optimum lies in the relative interior of a face,
+    # edge or corner. For each set of free axes, factor just once and
+    # reuse the factorisation across all lower/upper bound combinations.
+    a, b, lo, hi = a[outside], b[outside], lo[outside], hi[outside]
+    best = np.full(len(a), np.inf)
+    solution = np.empty_like(lo)
+    for mask in range(1, 8):
+        fixed = (mask & np.array([1, 2, 4])) != 0
+        free = ~fixed
+        bound_matrix = a[:, :, fixed]
+        if free.any():
+            inverse = _damped_inverse(a[:, :, free], lam, 0.0)
+        for side in product((False, True), repeat=int(fixed.sum())):
+            candidate = np.empty_like(lo)
+            bound = np.where(side, hi[:, fixed], lo[:, fixed])
+            candidate[:, fixed] = bound
+            if free.any():
+                rhs = b - np.einsum("nij,nj->ni", bound_matrix, bound)
+                candidate[:, free] = np.einsum("nij,nj->ni", inverse, rhs)
+            feasible = ((candidate >= lo) & (candidate <= hi)).all(axis=1)
+            residual = np.einsum("nij,nj->ni", a, candidate) - b
+            error = np.sum(residual**2, axis=1) + lam**2 * np.sum(candidate**2, axis=1)
+            use = feasible & (error < best)
+            best[use], solution[use] = error[use], candidate[use]
+    x[outside] = solution
+    return x
+
+
+def _sheet_vertices(owners, quads, points, normals, lam, tol, margin):
+    """Group shared Hermite samples into normalized K x 3 systems, one per sheet."""
+    vertices = quads.ravel()
+    counts = np.bincount(vertices, minlength=len(owners))
+    ends = counts.cumsum()
+    edge_ids = np.argsort(vertices, kind="stable") // 4
+    result = np.empty_like(owners, dtype=np.float64)
+    for start in range(0, len(owners), 16384):
+        sl = slice(start, start + 16384)
+        n = counts[sl, None]
+        col = np.arange(n.max())
+        valid = col < n
+        ids = edge_ids[ends[sl, None] - n + np.where(valid, col, 0)]
+        # Work in local voxel coordinates. Normalisation makes the damping
+        # independent of edge count, world translation and voxel size.
+        p = points[ids] - owners[sl, None, :]
+        mass = np.sum(p * valid[..., None], axis=1) / n
+        a = normals[ids] * (valid / np.sqrt(n))[..., None]
+        b = np.einsum("nij,nij->ni", a, p - mass[:, None, :])
+        dx = _solve_box_qef(a, b, -margin - mass, 1 + margin - mass, lam, tol)
+        result[sl] = owners[sl] + (mass + dx)
+    return result
+
+
+def _ensure_watertight_manifold(verts, tris):
+    """Last-resort double-precision repair. Rebuild *both* outputs together."""
     try:
         import manifold3d
-        mf = manifold3d.Manifold(
-            manifold3d.Mesh(
-                vert_properties=np.asarray(m.verts, dtype=np.float32),
-                tri_verts=np.asarray(m.faces, dtype=np.uint32),
-            )
-        )
-        out_m = mf.to_mesh()
-        v_out = np.asarray(out_m.vert_properties[:, :3], dtype=np.float64)
-        f_out = np.asarray(out_m.tri_verts, dtype=np.int64)
-        if len(f_out) > 0:
-            cleaned = oriented(Mesh(v_out, f_out, dict(m.meta)))
-            if topology(cleaned)["closed"]:
-                return cleaned
-    except Exception:
+
+        fixed = manifold3d.Manifold(manifold3d.Mesh64(
+            vert_properties=np.asarray(verts, dtype=np.float64),
+            tri_verts=np.asarray(tris, dtype=np.uint64),
+        )).to_mesh64()
+        v = np.asarray(fixed.vert_properties[:, :3], dtype=np.float64)
+        f = np.asarray(fixed.tri_verts, dtype=np.int64)
+        if len(f):
+            # Split each repaired triangle into three quads. Neighbours
+            # share a midpoint and all subdivisions stay on the triangle.
+            edges = np.stack((f, np.roll(f, -1, axis=1)), axis=-1).reshape(-1, 2)
+            edges, inv = np.unique(np.sort(edges, axis=1), axis=0, return_inverse=True)
+            mid = len(v) + inv.reshape(-1, 3)
+            center = len(v) + len(edges) + np.arange(len(f))
+            vertices = np.vstack((v, v[edges].mean(axis=1), v[f].mean(axis=1)))
+            quads = np.stack((f, mid, np.broadcast_to(center[:, None], f.shape),
+                              np.roll(mid, 1, axis=1)), axis=2).reshape(-1, 4)
+            faces = quads[:, [0, 1, 2, 0, 2, 3]].reshape(-1, 3)
+            mesh = Mesh(vertices, faces, {"kind": "dual_contour"})
+            topo = topology(mesh)
+            if topo["closed"] and not topo["degenerate_faces"]:
+                return mesh, quads, topo
+    except (ImportError, AttributeError, RuntimeError, ValueError, TypeError):
         pass
-    return m
+    raise AttaError("sculpt_not_closed", "failed to extract a closed manifold",
+                    path="grid", fix="decrease voxel_size or enlarge the band")
 
 
 def _extract_quad_creases(
@@ -1711,6 +1809,20 @@ def _fair_dual_contour_verts(
     sm_idx = np.nonzero(smooth_mask)[0]
     lam = 0.35
 
+    from scipy.sparse import csr_matrix
+
+    def adjacency(u, v):
+        rows, cols = np.r_[u, v], np.r_[v, u]
+        return csr_matrix((np.ones(len(rows)), (rows, cols)), shape=(n_v, n_v))
+
+    if len(sm_idx):
+        neighbors = adjacency(uniq_u, uniq_v)[sm_idx]
+        incidence = csr_matrix((np.ones(quads.size),
+                                (quads.ravel(), np.repeat(np.arange(len(quads)), 4))),
+                               shape=(n_v, len(quads)))[sm_idx]
+    if has_cl:
+        ridges = adjacency(sharp_u, sharp_v)[crease_line_mask]
+
     for _ in range(int(iters)):
         if len(sm_idx) > 0:
             # Area-weighted quad vertex normals (smoother than finite-diff voxel gradients)
@@ -1718,26 +1830,17 @@ def _fair_dual_contour_verts(
                 np.cross(cur[quads[:, 1]] - cur[quads[:, 0]], cur[quads[:, 2]] - cur[quads[:, 0]])
                 + np.cross(cur[quads[:, 2]] - cur[quads[:, 0]], cur[quads[:, 3]] - cur[quads[:, 0]])
             )
-            vn = np.zeros_like(cur)
-            for ci in range(4):
-                np.add.at(vn, quads[:, ci], qn)
-            vnn = np.linalg.norm(vn[sm_idx], axis=1, keepdims=True)
-            n_sm = vn[sm_idx] / np.where(vnn > 1e-12, vnn, 1.0)
-
-            acc = np.zeros_like(cur)
-            np.add.at(acc, uniq_u, cur[uniq_v])
-            np.add.at(acc, uniq_v, cur[uniq_u])
-            lap_sm = (acc[sm_idx] / deg_safe[sm_idx, None]) - cur[sm_idx]
+            vn = incidence @ qn
+            vnn = np.linalg.norm(vn, axis=1, keepdims=True)
+            n_sm = vn / np.where(vnn > 1e-12, vnn, 1.0)
+            lap_sm = (neighbors @ cur) / deg_safe[sm_idx, None] - cur[sm_idx]
             # Strict tangential projection: zero dome flattening / zero volume shrinkage
             lap_t = lap_sm - np.einsum("ij,ij->i", lap_sm, n_sm)[:, None] * n_sm
             cur[sm_idx] += (lam * free_w[sm_idx, None]) * lap_t
 
         if has_cl:
-            c_acc = np.zeros_like(cur)
-            np.add.at(c_acc, sharp_u, cur[sharp_v])
-            np.add.at(c_acc, sharp_v, cur[sharp_u])
-            c_lap = (0.5 * c_acc) - cur
-            cur[crease_line_mask] += (0.25 * free_w[crease_line_mask, None]) * c_lap[crease_line_mask]
+            c_lap = 0.5 * (ridges @ cur) - cur[crease_line_mask]
+            cur[crease_line_mask] += (0.25 * free_w[crease_line_mask, None]) * c_lap
 
         dv = cur - v_init
         dv_len = np.linalg.norm(dv, axis=1)
@@ -1789,152 +1892,20 @@ def dual_contour_extract(
                         path="grid", fix="convert a mesh or add a solid primitive first")
 
     h = grid.voxel_size
-    origin = grid.origin
-    local = np.mgrid[0:BRICK_SIZE, 0:BRICK_SIZE, 0:BRICK_SIZE].reshape(3, -1).T  # (512, 3)
+    sites, values = _active_cells(grid)
+    n_cells = len(sites)
+    owners, quads, points, normals = _dual_edges(grid, sites, values)
+    # Keep the existing 1% default inset so adjacent grooves stay separate.
+    margin = float(clamp_margin)
+    if abs(margin) < 1e-12:
+        margin = -0.01
+    if not math.isfinite(margin) or margin <= -0.5:
+        raise AttaError("bad_arg", "clamp_margin must leave a nonempty cell", path="clamp_margin")
+    local = _sheet_vertices(owners, quads, points, normals, max(0., float(qef_lambda)),
+                            float(svd_tol_ratio), margin)
+    verts = grid.origin + local * h
 
-    # 1. Gather candidate cells (each voxel ijk in allocated bricks is the min-corner of a cell)
-    keys = list(grid.bricks.keys())
-    b_arr = np.asarray(keys, dtype=np.int64) * BRICK_SIZE
-    cell_ijk = (b_arr[:, None, :] + local[None, :, :]).reshape(-1, 3)
-
-    # Fetch 8 corner values for all candidate cells in one vectorized query
-    c_ijk = (cell_ijk[:, None, :] + _CUBE_CORNERS[None, :, :]).reshape(-1, 3)
-    c_vals = grid.values_at_ijk(c_ijk).reshape(len(cell_ijk), 8)
-    inside = c_vals < 0.0
-    active_mask = inside.any(axis=1) & (~inside.all(axis=1))
-    if not active_mask.any():
-        raise AttaError("sculpt_empty", "sparse SDF contains no zero-isosurface crossing",
-                        path="grid", fix="check sculpt ops or increase solid radius")
-
-    a_ijk = cell_ijk[active_mask]      # (C, 3)
-    a_vals = c_vals[active_mask]       # (C, 8)
-    a_in = inside[active_mask]         # (C, 8)
-    n_cells = len(a_ijk)
-
-    # 2. Compute Hermite zero-crossings (p_k, n_k) for all sign-changing edges of active cells
-    e0 = _CUBE_EDGES[:, 0]
-    e1 = _CUBE_EDGES[:, 1]
-    v0 = a_vals[:, e0]                 # (C, 12)
-    v1 = a_vals[:, e1]                 # (C, 12)
-    cross_mask = (a_in[:, e0] != a_in[:, e1])  # (C, 12)
-
-    ci_idx, ei_idx = np.nonzero(cross_mask)
-    fa = v0[ci_idx, ei_idx]
-    fb = v1[ci_idx, ei_idx]
-    denom = fa - fb
-    t_cross = np.clip(fa / np.where(np.abs(denom) > 1e-24, denom, 1.0), 1e-4, 1.0 - 1e-4)
-
-    p0_ijk = a_ijk[ci_idx] + _CUBE_CORNERS[e0[ei_idx]]
-    p1_ijk = a_ijk[ci_idx] + _CUBE_CORNERS[e1[ei_idx]]
-    p0_w = origin[None, :] + p0_ijk.astype(np.float64) * h
-    p1_w = origin[None, :] + p1_ijk.astype(np.float64) * h
-    p_cross = p0_w + t_cross[:, None] * (p1_w - p0_w)  # (K, 3)
-
-    # Evaluate Hermite normals at exact zero-crossing points
-    grad = grid.gradient(p_cross, eps=0.5 * h)
-    gn = np.linalg.norm(grad, axis=1, keepdims=True)
-    n_cross = grad / np.where(gn > 1e-12, gn, 1.0)
-
-    # 3. Solve crossing-normalized batched 3x3 QEF per active cell (mass-point SVD + Tikhonov)
-    mass_sum = np.zeros((n_cells, 3), dtype=np.float64)
-    counts = np.zeros(n_cells, dtype=np.float64)
-    np.add.at(mass_sum, ci_idx, p_cross)
-    np.add.at(counts, ci_idx, 1.0)
-    inv_cnt = 1.0 / np.maximum(counts, 1.0)
-    mass_pt = mass_sum * inv_cnt[:, None]
-
-    # Accumulate mean ATA = (1/K)*sum(n n^T) and ATb = (1/K)*sum(n * (n . (p - mass_pt)))
-    # Normalizing by crossing count K keeps qef_lambda scale-invariant across 3..12 edge cells.
-    rel_p = p_cross - mass_pt[ci_idx]
-    rhs_scalar = np.einsum("ij,ij->i", n_cross, rel_p)
-    ata = np.zeros((n_cells, 3, 3), dtype=np.float64)
-    atb = np.zeros((n_cells, 3), dtype=np.float64)
-    outer = n_cross[:, :, None] * n_cross[:, None, :]  # (K, 3, 3)
-    np.add.at(ata, ci_idx, outer)
-    np.add.at(atb, ci_idx, n_cross * rhs_scalar[:, None])
-    ata *= inv_cnt[:, None, None]
-    atb *= inv_cnt[:, None]
-
-    # Batched eigendecomposition of symmetric PSD 3x3 ATA matrices (exact SVD equivalent!)
-    eigvals, eigvecs = np.linalg.eigh(ata)  # ascending eigenvalues (C, 3), cols are V (C, 3, 3)
-    max_ev = np.maximum(eigvals[:, 2:3], 1e-12)
-    # Truncate singular values below svd_tol_ratio * sigma_max -> eigenvalues below ratio^2 * max_ev
-    ev_thr = (float(svd_tol_ratio) ** 2) * max_ev
-    # Scale Tikhonov damping by 0.25 to match crossing-normalized ATA (typical K~4 crossings)
-    lam = float(max(qef_lambda, 0.0)) * 0.25
-    inv_ev = np.where(eigvals >= ev_thr, eigvals / (eigvals * eigvals + lam * lam + 1e-24), 0.0)
-    # dx = V @ diag(inv_ev) @ V^T @ atb
-    proj = np.einsum("cji,cj->ci", eigvecs, atb)
-    dx = np.einsum("cij,cj->ci", eigvecs, proj * inv_ev)
-
-    verts = mass_pt + dx
-    # Safe inner cell clamping (default 0.0 -> 1% interior inset) stops adjacent-cell vertex
-    # crossing & micro self-intersections inside narrow grooves.
-    cm = float(clamp_margin)
-    margin_eff = -0.01 if abs(cm) < 1e-12 else cm
-    cell_lo = origin[None, :] + a_ijk.astype(np.float64) * h - margin_eff * h
-    cell_hi = origin[None, :] + (a_ijk.astype(np.float64) + 1.0) * h + margin_eff * h
-    verts = np.clip(verts, cell_lo, cell_hi)
-
-    # 4. Build fast cell coordinate -> vertex index map using packed int64 keys
-    cmin = a_ijk.min(axis=0)
-    crel = a_ijk - cmin
-    cspan = crel.max(axis=0) + 3
-    sy, sz = int(cspan[1]), int(cspan[2])
-
-    def _pack(ijk_arr: np.ndarray) -> np.ndarray:
-        r = ijk_arr - cmin
-        valid = (
-            (r[:, 0] >= 0) & (r[:, 0] < cspan[0])
-            & (r[:, 1] >= 0) & (r[:, 1] < cspan[1])
-            & (r[:, 2] >= 0) & (r[:, 2] < cspan[2])
-        )
-        pk = (r[:, 0] * sy + r[:, 1]) * sz + r[:, 2]
-        return np.where(valid, pk, -1)
-
-    cell_keys = _pack(a_ijk)
-    sort_idx = np.argsort(cell_keys)
-    sorted_keys = cell_keys[sort_idx]
-
-    def _lookup(ijk_arr: np.ndarray) -> np.ndarray:
-        pk = _pack(ijk_arr)
-        pos = np.searchsorted(sorted_keys, pk)
-        pos_c = np.clip(pos, 0, max(len(sorted_keys) - 1, 0))
-        ok = (pk >= 0) & (sorted_keys[pos_c] == pk)
-        return np.where(ok, sort_idx[pos_c], -1)
-
-    # 5. Emit one dual quad for every sign-changing canonical edge owned by each active cell:
-    quad_arrays = []
-    axis_specs = [
-        (1, [(0, 0, 0), (0, -1, 0), (0, -1, -1), (0, 0, -1)]),  # X edge: 0 -> 1
-        (2, [(0, 0, 0), (0, 0, -1), (-1, 0, -1), (-1, 0, 0)]),  # Y edge: 0 -> 2
-        (4, [(0, 0, 0), (-1, 0, 0), (-1, -1, 0), (0, -1, 0)]),  # Z edge: 0 -> 4
-    ]
-    for other_corner, offsets in axis_specs:
-        s0 = a_in[:, 0]
-        s1 = a_in[:, other_corner]
-        chg = s0 != s1
-        if not chg.any():
-            continue
-        base = a_ijk[chg]
-        c_ids = [
-            _lookup(base + np.array(off, dtype=np.int64)[None, :])
-            for off in offsets
-        ]
-        all_ok = (c_ids[0] >= 0) & (c_ids[1] >= 0) & (c_ids[2] >= 0) & (c_ids[3] >= 0)
-        if not all_ok.any():
-            continue
-        q = np.column_stack([c[all_ok] for c in c_ids])
-        flip = (~s0[chg])[all_ok]
-        q[flip] = q[flip][:, ::-1]
-        quad_arrays.append(q)
-
-    if not quad_arrays:
-        raise AttaError("sculpt_empty", "dual contouring emitted no quads",
-                        path="grid", fix="decrease voxel_size so features span >= 2 voxels")
-    quads = np.vstack(quad_arrays)  # (Q, 4)
-
-    # 6. Extract sharp creases & run feature-preserving Taubin fairing + SDF zero-set projection
+    # Use the pre-fairing creases to constrain tangential smoothing.
     creases, uniq_u, uniq_v, sharp_u, sharp_v, bad_verts = _extract_quad_creases(
         verts, quads, sharp_angle_deg
     )
@@ -1947,7 +1918,7 @@ def dual_contour_extract(
         # Re-extract sharp creases on the faired geometry so crease weights stay exact
         creases, _, _, _, _, _ = _extract_quad_creases(verts, quads, sharp_angle_deg)
 
-    # 7. Anti-fold quad triangulation: align both split triangle normals with SDF gradient,
+    # Anti-fold quad triangulation: align both split triangle normals with SDF gradient,
     #    breaking ties by shorter diagonal to avoid groove fold-over self-intersections.
     p0 = verts[quads[:, 0]]
     p1 = verts[quads[:, 1]]
@@ -1982,12 +1953,14 @@ def dual_contour_extract(
         t_list.append(q13[:, [1, 2, 3]])
     tris = np.vstack(t_list)
 
-    if make_watertight:
-        tri_mesh = _ensure_watertight_manifold(verts, tris)
-    else:
-        tri_mesh = oriented(Mesh(verts, tris, {"kind": "dual_contour"}))
+    tri_mesh = Mesh(verts, tris, {"kind": "dual_contour"})
+    topo = topology(tri_mesh)
+    if make_watertight and (not topo["closed"] or topo["degenerate_faces"]):
+        tri_mesh, quads, topo = _ensure_watertight_manifold(verts, tris)
+        verts = tri_mesh.verts
+        creases, _, _, _, _, _ = _extract_quad_creases(verts, quads, sharp_angle_deg)
 
-    # 8. Extract sparse semantic weights & dominant per-quad face_tags (if any ops used tag/label)
+    # Semantic sampling follows any topology changes.
     weights_dict: dict[str, np.ndarray] = {}
     face_tags: list[str] | None = None
     semantic_summary: dict[str, Any] | None = None
@@ -2023,31 +1996,23 @@ def dual_contour_extract(
             "face_counts": face_counts,
         }
 
-    topo = topology(tri_mesh)
     quad_faces_list = [tuple(int(x) for x in row) for row in quads]
     quad_mesh_obj = None
     if extract_quads:
-        try:
-            from .quadmesh import QuadMesh
-            quad_mesh_obj = QuadMesh(
-                verts=verts.copy(),
-                faces=quad_faces_list,
-                creases=dict(creases),
-                weights=weights_dict,
-                face_tags=face_tags,
-                meta={
-                    "kind": "dual_contour",
-                    "sharp_angle_deg": float(sharp_angle_deg),
-                    **({"semantic_tags": semantic_summary} if semantic_summary else {}),
-                },
-            )
-        except Exception:
-            quad_mesh_obj = None
+        from .quadmesh import QuadMesh
+
+        quad_mesh_obj = QuadMesh(
+            verts=verts.copy(), faces=quad_faces_list, creases=dict(creases),
+            weights=weights_dict, face_tags=face_tags,
+            meta={"kind": "dual_contour", "sharp_angle_deg": float(sharp_angle_deg),
+                  **({"semantic_tags": semantic_summary} if semantic_summary else {})},
+        )
 
     info = {
         "method": "hermite_qef_dual_contouring",
         "exact": False,
         "n_active_cells": int(n_cells),
+        "n_sheet_vertices": int(len(owners)),
         "n_quads": int(len(quads)),
         "n_tris": int(len(tri_mesh.faces)),
         "n_creases": int(len(creases)),
@@ -2134,6 +2099,7 @@ def port_drift_check(
     probe_pts = np.vstack([bv, centroids, m01, m12, m20])
 
     port_reports = []
+    tree = get_bvh(sculpted_mesh)
     worst_drift = 0.0
     all_ok = True
     for port in fm.ports:
@@ -2156,7 +2122,7 @@ def port_drift_check(
         if len(pts_in) > 2000:
             step = max(1, len(pts_in) // 2000)
             pts_in = pts_in[::step]
-        dists = _unsigned_mesh_distance(pts_in, sculpted_mesh)
+        dists = tree.closest_points(pts_in)[0]
         dmax = float(dists.max())
         dmean = float(dists.mean())
         ok = dmax <= float(tol_m)
@@ -2177,6 +2143,27 @@ def port_drift_check(
         "tol_mm": round(float(tol_m) * 1000.0, 4),
         "ports": port_reports,
     }
+
+
+def _clip_roi(grid, lo, hi):
+    """Intersect the grid with a box, including cuts through the coarse interior."""
+    if grid.brick_signs:
+        keys = np.asarray(list(grid.brick_signs), dtype=np.int64)
+        lower = grid.origin + keys * (BRICK_SIZE * grid.voxel_size)
+        upper = lower + (BRICK_SIZE - 1) * grid.voxel_size
+        outside = ((upper < lo - grid.band_dist) | (lower > hi + grid.band_dist)).any(axis=1)
+        deep = ((lower > lo + grid.band_dist) & (upper < hi - grid.band_dist)).all(axis=1)
+        for key in map(tuple, keys[outside].tolist()):
+            del grid.brick_signs[key]
+        for key in map(tuple, keys[~outside & ~deep].tolist()):
+            if grid.brick_signs[key] < 0:
+                grid.ensure_brick(key)
+            del grid.brick_signs[key]
+    center, size = (lo + hi) * 0.5, hi - lo
+    for bk, block in grid.bricks.items():
+        pts = grid.brick_world_coords(bk)
+        wall = sdfkit.box(*pts.T, size=size, center=center)
+        np.maximum(block, wall.reshape(block.shape), out=block)
 
 
 def sculpt_mesh_roi(
@@ -2252,15 +2239,7 @@ def sculpt_mesh_roi(
 
     if roi_arr is not None:
         # Close the ROI SDF cleanly slightly outside roi_arr so DC produces a watertight solid
-        clip_lo = roi_arr[0] - h
-        clip_hi = roi_arr[1] + h
-        clip_c = 0.5 * (clip_lo + clip_hi)
-        clip_sz = clip_hi - clip_lo
-        for bk in list(grid.bricks.keys()):
-            pts = grid.brick_world_coords(bk)
-            old_v = grid.bricks[bk].ravel().astype(np.float64)
-            box_d = sdfkit.box(pts[:, 0], pts[:, 1], pts[:, 2], size=clip_sz, center=clip_c)
-            grid.bricks[bk] = np.maximum(old_v, box_d).reshape(BRICK_SIZE, BRICK_SIZE, BRICK_SIZE).astype(np.float32)
+        _clip_roi(grid, roi_arr[0] - h, roi_arr[1] + h)
 
     extracted = dual_contour_extract(
         grid, qef_lambda=qef_lambda, sharp_angle_deg=sharp_angle_deg,

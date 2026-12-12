@@ -360,7 +360,6 @@ def _minkowski_sdf_pair(a: Mesh, b: Mesh, *, resolution: int,
     from scipy.ndimage import distance_transform_edt
     from scipy.signal import fftconvolve
     from .. import sdf, sdfkit
-    from .offset_ops import _inside_grid
 
     lo_a, hi_a = a.verts.min(axis=0), a.verts.max(axis=0)
     lo_b, hi_b = b.verts.min(axis=0), b.verts.max(axis=0)
@@ -396,12 +395,12 @@ def _minkowski_sdf_pair(a: Mesh, b: Mesh, *, resolution: int,
     lo_b_p = lo_b - 0.5 * spacing
     nb = np.maximum(1, np.ceil((hi_b + 0.5 * spacing - lo_b_p) / spacing).astype(int) + 1)
 
-    ins_a = _inside_grid(na, lo_a_p, spacing, a, axis=2)
+    ins_a = _mesh_grid(na, lo_a_p, spacing, a, occupancy=True)
     if not ins_a.any():
         raise AttaError("minkowski_empty",
                         "operand A is thinner than the SDF grid spacing (%.3g mm)" % (spacing * 1e3),
                         path="resolution", fix="increase resolution or use exact mode on simpler meshes")
-    ins_b = _inside_grid(nb, lo_b_p, spacing, b, axis=2)
+    ins_b = _mesh_grid(nb, lo_b_p, spacing, b, occupancy=True)
     subvoxel_b = not ins_b.any()
     if subvoxel_b:
         # Sub-voxel operand B: evaluate at its centroid voxel so small tools still shift/dilate.
@@ -1361,55 +1360,30 @@ def _deform_prepare(args, scale, path):
 
 # ---------------------------------------------------------------- 6. morph
 
+def _mesh_grid(shape, org, spacing, mesh, *, occupancy=False):
+    """Chunked BVH samples for Minkowski occupancy and signed-distance morphs."""
+    from ..bvh import get_bvh
+
+    tree = get_bvh(mesh)
+    out = np.empty(math.prod(map(int, shape)), dtype=bool if occupancy else np.float64)
+    for i in range(0, len(out), 65536):
+        ids = np.arange(i, min(i + 65536, len(out)))
+        pts = org + spacing * np.column_stack(np.unravel_index(ids, shape))
+        within = ((pts >= tree.bmin[0]) & (pts <= tree.bmax[0])).all(axis=1)
+        inside = np.zeros(len(pts), dtype=bool)
+        inside[within] = tree.is_inside(pts[within])
+        if occupancy:
+            out[ids] = inside
+        else:
+            dist = tree.closest_points(pts)[0]
+            dist[inside] *= -1
+            out[ids] = dist
+    return out.reshape(shape)
+
+
 def _signed_distance_grid(shape, org: np.ndarray, spacing: float, mesh: Mesh) -> np.ndarray:
     """Sample exact signed distance to a closed triangle mesh on a regular grid."""
-    from scipy.spatial import cKDTree
-    from .offset_ops import _inside_grid, _point_tri_dist, _tri_arrays
-
-    _, _, tri = _tri_arrays(mesh)
-    nx, ny, nz = (int(x) for x in shape)
-    xs = org[0] + spacing * np.arange(nx)
-    ys = org[1] + spacing * np.arange(ny)
-    zs = org[2] + spacing * np.arange(nz)
-    gx, gy, gz = np.meshgrid(xs, ys, zs, indexing="ij")
-    pts = np.column_stack([gx.ravel(), gy.ravel(), gz.ravel()])
-
-    cen = tri.mean(axis=1)
-    radii = np.linalg.norm(tri - cen[:, None, :], axis=2).max(axis=1)
-    k = int(min(24, len(tri)))
-    _, idx = cKDTree(cen).query(pts, k=k, workers=1)
-    if k == 1:
-        idx = idx[:, None]
-    dist = np.empty(len(pts), dtype=np.float64)
-    for s in range(0, len(pts), 2048):
-        p = pts[s:s + 2048]
-        ii = idx[s:s + 2048]
-        dd = _point_tri_dist(p[:, None, :], tri[ii, 0], tri[ii, 1], tri[ii, 2])
-        dist[s:s + 2048] = dd.min(axis=1)
-
-    # Exact triangle-inequality pass so large triangles whose centroids lie far
-    # from clusters of small triangles can never be skipped.
-    if len(tri) > k:
-        for s in range(0, len(pts), 2048):
-            p = pts[s:s + 2048]
-            d_best = dist[s:s + 2048]
-            for j0 in range(0, len(tri), 256):
-                j1 = min(len(tri), j0 + 256)
-                c_b = cen[j0:j1]
-                r_b = radii[j0:j1]
-                # ||p - c_j|| - r_j is a lower bound on distance from p to triangle j.
-                diff = p[:, None, :] - c_b[None, :, :]
-                lb = np.sqrt(np.einsum("ijk,ijk->ij", diff, diff)) - r_b[None, :]
-                cand = lb < (d_best[:, None] - 1e-12)
-                if not cand.any():
-                    continue
-                pi, ji = np.nonzero(cand)
-                tj = j0 + ji
-                dd = _point_tri_dist(p[pi], tri[tj, 0], tri[tj, 1], tri[tj, 2])
-                np.minimum.at(d_best, pi, dd)
-
-    inside = _inside_grid(shape, org, spacing, mesh, axis=2).ravel()
-    return np.where(inside, -dist, dist).reshape(shape)
+    return _mesh_grid(shape, org, spacing, mesh)
 
 
 def morph_meshes(a: Mesh, b: Mesh, *, t: float = 0.5, resolution: int = 40,

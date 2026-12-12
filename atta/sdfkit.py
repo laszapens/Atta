@@ -219,103 +219,22 @@ def ellipsoid(X, Y, Z, radii=(1.0, 1.0, 1.0), center=(0.0, 0.0, 0.0)):
 
 
 def mesh_sdf(X, Y, Z, verts, faces, *, sign="winding"):
-    """Signed distance to a triangle mesh, sampled on a grid.
+    """Exact triangle distance with optional generalized winding sign."""
+    from .bvh import get_bvh
+    from .mesh import Mesh
 
-    Uses point-to-triangle distance for magnitude and a ray-parity test for
-    sign.  This is the bridge that lets an existing recipe become a field term
-    — e.g. smooth-union a mug into a creature's hand.
-    """
-    from . import metrology
-
-    v = np.asarray(verts, dtype=np.float64)
-    f = np.asarray(faces, dtype=np.int64)
-    pts = np.column_stack([X.ravel(), Y.ravel(), Z.ravel()])
-    dist = _point_tri_distance(pts, v, f)
-    inside = _ray_parity(pts, v, f) if sign == "winding" else np.zeros(len(pts), bool)
-    phi = np.where(inside, -dist, dist).reshape(X.shape)
-    return phi
-
-
-def _point_tri_distance(pts, verts, faces):
-    """Unsigned distance from points to a triangle soup (vectorised per face)."""
-    best = np.full(len(pts), np.inf)
-    a = verts[faces[:, 0]]
-    b = verts[faces[:, 1]]
-    c = verts[faces[:, 2]]
-    for i in range(len(faces)):
-        best = np.minimum(best, _pt_tri(pts, a[i], b[i], c[i]))
-    return best
-
-
-def _pt_tri(p, a, b, c):
-    """Point-to-triangle distance (Ericson, Real-Time Collision Detection)."""
-    ab = b - a
-    ac = c - a
-    ap = p - a
-    d1 = ap @ ab
-    d2 = ap @ ac
-    bp = p - b
-    d3 = bp @ ab
-    d4 = bp @ ac
-    cp = p - c
-    d5 = cp @ ab
-    d6 = cp @ ac
-    va = d3 * d6 - d5 * d4
-    vb = d5 * d2 - d1 * d6
-    vc = d1 * d4 - d3 * d2
-    denom = va + vb + vc
-    out = np.empty(len(p), dtype=np.float64)
-    # Regions
-    m = (d1 <= 0) & (d2 <= 0)
-    out[m] = np.linalg.norm(ap[m], axis=1)
-    m2 = (d3 >= 0) & (d4 <= d3)
-    out[m2] = np.linalg.norm(bp[m2], axis=1)
-    m3 = (d6 >= 0) & (d5 <= d6)
-    out[m3] = np.linalg.norm(cp[m3], axis=1)
-    m4 = (vc <= 0) & (d1 >= 0) & (d3 <= 0)
-    t = np.where(np.abs(d1 - d3) > 1e-18, d1 / (d1 - d3), 0.0)
-    out[m4] = np.linalg.norm(p[m4] - (a + t[m4, None] * ab), axis=1)
-    m5 = (vb <= 0) & (d2 >= 0) & (d6 <= 0)
-    t = np.where(np.abs(d2 - d6) > 1e-18, d2 / (d2 - d6), 0.0)
-    out[m5] = np.linalg.norm(p[m5] - (a + t[m5, None] * ac), axis=1)
-    m6 = (va <= 0) & ((d4 - d3) >= 0) & ((d5 - d6) >= 0)
-    t = np.where(np.abs((d4 - d3) + (d5 - d6)) > 1e-18,
-                 (d4 - d3) / ((d4 - d3) + (d5 - d6)), 0.0)
-    out[m6] = np.linalg.norm(p[m6] - (b + t[m6, None] * (c - b)), axis=1)
-    rest = ~(m | m2 | m3 | m4 | m5 | m6)
-    if rest.any():
-        den = np.where(np.abs(denom) > 1e-18, denom, 1.0)
-        v = vb[rest] / den[rest]
-        w = vc[rest] / den[rest]
-        proj = a + v[:, None] * ab + w[:, None] * ac
-        out[rest] = np.linalg.norm(p[rest] - proj, axis=1)
-    return out
-
-
-def _ray_parity(pts, verts, faces, direction=(0.0, 0.0, 1.0)):
-    """Inside test by counting ray-triangle hits (Möller-Trumbore)."""
-    d = np.asarray(direction, dtype=np.float64)
-    d = d / np.linalg.norm(d)
-    inside = np.zeros(len(pts), dtype=bool)
-    a = verts[faces[:, 0]]
-    e1 = verts[faces[:, 1]] - a
-    e2 = verts[faces[:, 2]] - a
-    for i in range(len(faces)):
-        h = np.cross(d, e2[i])
-        det = float(e1[i] @ h)
-        if abs(det) < 1e-15:
-            continue
-        inv = 1.0 / det
-        s = pts - a[i]
-        u = inv * (s @ h)
-        ok_u = (u >= 0.0) & (u <= 1.0)
-        q = np.cross(s, e1[i])
-        v = inv * (q @ d)
-        ok_v = (v >= 0.0) & (u + v <= 1.0)
-        t = inv * (q @ e2[i])
-        hit = ok_u & ok_v & (t > 1e-12)
-        inside ^= hit
-    return inside
+    mesh = Mesh(verts, faces)
+    tree = get_bvh(mesh)
+    coords = np.broadcast_arrays(X, Y, Z)
+    out = np.empty(coords[0].size, dtype=np.float64)
+    for start in range(0, len(out), 65536):
+        sl = slice(start, start + 65536)
+        pts = np.column_stack([v.flat[sl] for v in coords])
+        dist = tree.closest_points(pts)[0]
+        if sign == "winding":
+            dist[tree.is_inside(pts)] *= -1
+        out[sl] = dist
+    return out.reshape(coords[0].shape)
 
 
 # ---------------------------------------------------------------- modifiers
@@ -536,9 +455,9 @@ def worley(X, Y, Z, frequency=1.0, seed=0):
                 px = cx + fx
                 py = cy + fy
                 pz = cz + fz
-                d = np.sqrt((x - px) ** 2 + (y - py) ** 2 + (z - pz) ** 2)
-                best = np.minimum(best, d)
-    return np.clip(best, 0.0, 1.0)
+                d2 = (x - px) ** 2 + (y - py) ** 2 + (z - pz) ** 2
+                best = np.minimum(best, d2)
+    return np.sqrt(np.minimum(best, 1.0))
 
 
 def _noise_field(X, Y, Z, frequency=1.0, seed=0, octaves=1, kind="fbm"):
@@ -713,31 +632,54 @@ def tpms_eval(kind: str, X, Y, Z, period, *, offset=0.0, phase=(0.0, 0.0, 0.0)):
     u = k * X + (2.0 * math.pi * ph[0])
     v = k * Y + (2.0 * math.pi * ph[1])
     w = k * Z + (2.0 * math.pi * ph[2])
+    F, gx, gy, gz = _tpms_derivatives(key, u, v, w)
+    return F - offset, k * gx, k * gy, k * gz
+
+
+def _tpms_derivatives(key, u, v, w, *, second=False):
+    """Value, gradient and optional symmetric Hessian in angular coordinates."""
     sx, cx = np.sin(u), np.cos(u)
     sy, cy = np.sin(v), np.cos(v)
     sz, cz = np.sin(w), np.cos(w)
-
     if key == "gyroid":
-        F = sx * cy + sy * cz + sz * cx
-        gx = k * (cx * cy - sz * sx)
-        gy = k * (-sx * sy + cy * cz)
-        gz = k * (-sy * sz + cz * cx)
+        a, b, c = sx * cy, sy * cz, sz * cx
+        F = a + b + c
+        gx, gy, gz = cx * cy - sz * sx, cy * cz - sx * sy, cz * cx - sy * sz
+        if second:
+            xx, yy, zz = -a - c, -a - b, -b - c
+            xy, xz, yz = -cx * sy, -cz * sx, -cy * sz
     elif key == "schwarz_p":
         F = cx + cy + cz
-        gx = -k * sx
-        gy = -k * sy
-        gz = -k * sz
+        gx, gy, gz = -sx, -sy, -sz
+        if second:
+            xx, yy, zz = -cx, -cy, -cz
+            xy = xz = yz = 0.0
     elif key == "diamond":
-        F = sx * sy * sz + sx * cy * cz + cx * sy * cz + cx * cy * sz
-        gx = k * (cx * sy * sz + cx * cy * cz - sx * sy * cz - sx * cy * sz)
-        gy = k * (sx * cy * sz - sx * sy * cz + cx * cy * cz - cx * sy * sz)
-        gz = k * (sx * sy * cz - sx * cy * sz - cx * sy * sz + cx * cy * cz)
+        a, b, c, d = sx * sy * sz, sx * cy * cz, cx * sy * cz, cx * cy * sz
+        F = a + b + c + d
+        gx = cx * sy * sz + cx * cy * cz - sx * sy * cz - sx * cy * sz
+        gy = sx * cy * sz - sx * sy * cz + cx * cy * cz - cx * sy * sz
+        gz = sx * sy * cz - sx * cy * sz - cx * sy * sz + cx * cy * cz
+        if second:
+            xx = yy = zz = -F
+            xy, xz, yz = a - b - c + d, a - b + c - d, a + b - c - d
     else:  # neovius
-        F = 3.0 * (cx + cy + cz) + 4.0 * cx * cy * cz
-        gx = -k * sx * (3.0 + 4.0 * cy * cz)
-        gy = -k * sy * (3.0 + 4.0 * cx * cz)
-        gz = -k * sz * (3.0 + 4.0 * cx * cy)
-    return F - offset, gx, gy, gz
+        product = 4.0 * cx * cy * cz
+        F = 3.0 * (cx + cy + cz) + product
+        gx = -sx * (3.0 + 4.0 * cy * cz)
+        gy = -sy * (3.0 + 4.0 * cx * cz)
+        gz = -sz * (3.0 + 4.0 * cx * cy)
+        if second:
+            xx, yy, zz = -3 * cx - product, -3 * cy - product, -3 * cz - product
+            xy, xz, yz = 4 * sx * sy * cz, 4 * sx * cy * sz, 4 * cx * sy * sz
+    if not second:
+        return F, gx, gy, gz
+    H = np.empty((len(F), 3, 3))
+    H[:, 0, 0], H[:, 1, 1], H[:, 2, 2] = xx, yy, zz
+    H[:, 0, 1] = H[:, 1, 0] = xy
+    H[:, 0, 2] = H[:, 2, 0] = xz
+    H[:, 1, 2] = H[:, 2, 1] = yz
+    return F, np.column_stack((gx, gy, gz)), H
 
 
 def _edge_root_count(kind: str, axis: int, phi_rad, offset: float) -> int | None:
@@ -875,18 +817,13 @@ def tpms_sheet_distance(kind: str, X, Y, Z, period, thickness, *,
                         band_margin=None, newton_steps=3):
     """Metric signed distance (metres) to a thickened TPMS sheet of ``thickness`` m.
 
-    Normalising ``|F - offset|`` by a global median ``|grad F|`` leaves a
-    30-45 % thickness variation between necks and saddles (and volume drift).
-    Instead, this computes the first-order Sampson distance ``|F| / |grad F|``
-    with the *exact analytic* gradient everywhere, then refines every sample in
-    the narrow band around the sheet with ``newton_steps`` damped Newton
-    closest-point projections onto ``F(p) - offset = 0``:
+    Use a first-order distance away from the sheet. In the narrow band,
+    solve the closest-point KKT equations in radians, with x = p + delta:
 
-        p_{j+1} = p_j - clamp(G(p_j) * grad G(p_j) / |grad G(p_j)|^2, 0.22/k).
+        delta + mu * grad G(x) = 0,     G(x) = 0.
 
-    Inside the narrow band (which covers every active cell corner of
-    ``marching_tets``), ``||x - p||_2 - 0.5*thickness`` is the true Euclidean
-    signed distance in metres to the sheet wall, independent of field scale.
+    The Lagrangian Hessian I + mu * Hess G accounts for tangent motion
+    near saddles. All tolerances and step limits are independent of period.
     """
     from .errors import AttaError
 
@@ -904,9 +841,9 @@ def tpms_sheet_distance(kind: str, X, Y, Z, period, thickness, *,
 
     k = 2.0 * math.pi / period
     F, gx, gy, gz = tpms_eval(kind, X, Y, Z, period, offset=offset, phase=ph)
-    g_floor = 0.05 * k
-    gmag = np.sqrt(gx * gx + gy * gy + gz * gz + g_floor * g_floor)
-    d0 = np.abs(F) / gmag
+    gx, gy, gz = gx / k, gy / k, gz / k
+    g2 = gx * gx + gy * gy + gz * gz
+    d0 = np.abs(F) / np.sqrt(g2 + 0.05 ** 2) / k
     half_t = 0.5 * thickness
     if band_margin is None:
         margin = max(half_t, 0.15 * period)
@@ -915,33 +852,42 @@ def tpms_sheet_distance(kind: str, X, Y, Z, period, thickness, *,
     if newton_steps == 0:
         return d0 - half_t
 
-    # Narrow-band mask: generous enough to include every corner of every cell
-    # that can cross d == half_t, even where |grad F| varies by 1.8x.
-    band_limit = 1.6 * (half_t + margin)
-    mask = d0 <= band_limit
-    d_out = np.maximum(d0, half_t + 0.5 * margin)
-    if not bool(mask.any()):
-        return d_out - half_t
-
-    bx = X[mask].copy()
-    by = Y[mask].copy()
-    bz = Z[mask].copy()
-    px, py, pz = bx.copy(), by.copy(), bz.copy()
-    cap = 0.22 / k
-    g2_floor = (0.20 * k) ** 2
-    for _ in range(newton_steps):
-        G, jx, jy, jz = tpms_eval(kind, px, py, pz, period, offset=offset, phase=ph)
-        g2 = jx * jx + jy * jy + jz * jz
-        inv = G / np.maximum(g2, g2_floor)
-        dx, dy, dz = inv * jx, inv * jy, inv * jz
-        step = np.sqrt(dx * dx + dy * dy + dz * dz)
-        scale = np.where(step > cap, cap / np.maximum(step, 1e-30), 1.0)
-        px -= dx * scale
-        py -= dy * scale
-        pz -= dz * scale
-    dist_band = np.sqrt((bx - px) ** 2 + (by - py) ** 2 + (bz - pz) ** 2)
-    d_out[mask] = dist_band
-    return d_out - half_t
+    # Only materialise the small KKT systems for one packet at a time.
+    coords = np.broadcast_arrays(X, Y, Z)
+    band = np.flatnonzero(d0 <= 1.6 * (half_t + margin))
+    out = np.array(d0, dtype=np.float64, copy=True)
+    phase_rad = 2 * math.pi * np.asarray(ph)
+    for start in range(0, len(band), 32768):
+        idx = band[start:start + 32768]
+        p = np.column_stack([a.flat[idx] for a in coords]) * k + phase_rad
+        grad = np.column_stack([a.flat[idx] for a in (gx, gy, gz)])
+        # First Newton step at delta = mu = 0 is the normal projection.
+        mu = F.flat[idx] / np.maximum(g2.flat[idx], 1e-24)
+        # Keep the seed in the local basin at low-gradient necks.
+        mu *= 0.4 / np.maximum(0.4, np.abs(mu) * np.sqrt(g2.flat[idx]))
+        delta = -mu[:, None] * grad
+        active = np.arange(len(idx))
+        for _ in range(newton_steps):
+            x = p[active] + delta[active]
+            value, g, H = _tpms_derivatives(str(kind), *x.T, second=True)
+            rhs = np.column_stack((delta[active] + mu[active, None] * g, value - offset))
+            moving = (np.max(np.abs(rhs), axis=1) > 1e-12) & (np.sum(g * g, axis=1) > 1e-24)
+            active = active[moving]
+            if not len(active):
+                break
+            mat = np.zeros((len(active), 4, 4))
+            mat[:, :3, :3] = np.eye(3) + mu[active, None, None] * H[moving]
+            mat[:, 3, :3] = mat[:, :3, 3] = g[moving]
+            try:
+                step = np.linalg.solve(mat, rhs[moving, :, None])[..., 0]
+            except np.linalg.LinAlgError:
+                # A focal point can have a singular tangent Hessian.
+                step = np.einsum("nij,nj->ni", np.linalg.pinv(mat), rhs[moving])
+            scale = 0.5 / np.maximum(0.5, np.linalg.norm(step[:, :3], axis=1))
+            delta[active] -= step[:, :3] * scale[:, None]
+            mu[active] -= step[:, 3] * scale
+        out.flat[idx] = np.linalg.norm(delta, axis=1) / k
+    return out - half_t
 
 
 def tpms_sheet_volume_estimate(kind: str, size, period, thickness, *, offset=0.0) -> float:
@@ -1029,18 +975,16 @@ def prune_boundary_slivers(phi, clip_sdf, spacing, *, max_fraction=0.05):
     main_count = int(counts[main_idx])
     limit = max(1, int(math.ceil(float(max_fraction) * main_count)))
     near_clip = clip_sdf > -2.5 * float(spacing)
-    drop_ids = []
-    for cid in range(1, n_comp + 1):
-        if cid == main_idx + 1:
-            continue
-        if int(counts[cid - 1]) < limit and bool(np.any(near_clip[labels == cid])):
-            drop_ids.append(cid)
-    if not drop_ids:
+    drop = np.bincount(labels[near_clip], minlength=n_comp + 1) > 0
+    drop[0] = drop[main_idx + 1] = False
+    drop[1:] &= counts < limit
+    n_drop = int(np.count_nonzero(drop))
+    if not n_drop:
         return phi, 0
     out = np.array(phi, dtype=np.float64, copy=True)
-    drop_mask = np.isin(labels, drop_ids)
+    drop_mask = drop[labels]
     out[drop_mask] = np.maximum(np.abs(out[drop_mask]), 1e-3 * float(spacing))
-    return out, len(drop_ids)
+    return out, n_drop
 
 
 def cap_boundary(phi, spacing):
