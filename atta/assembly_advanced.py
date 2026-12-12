@@ -248,6 +248,147 @@ def mass_properties(
 
 # ------------------------------------------------------------------ kinematic motion sweep
 
+def _solid(mesh):
+    """Build and validate a double-precision native solid once per input mesh."""
+    import manifold3d as mf
+
+    raw = mf.Mesh64(vert_properties=np.ascontiguousarray(mesh.verts, dtype=np.float64),
+                    tri_verts=np.ascontiguousarray(mesh.faces, dtype=np.uint64))
+    raw.merge()
+    solid = mf.Manifold(raw)
+    if solid.status() != mf.Error.NoError or solid.is_empty():
+        raise ValueError("mesh is not a closed manifold")
+    return solid
+
+
+def _volume(a, b):
+    import manifold3d as mf
+
+    overlap = a ^ b
+    volume = abs(float(overlap.volume())) * 1e9
+    if overlap.status() != mf.Error.NoError or not math.isfinite(volume):
+        raise ValueError("invalid manifold intersection")
+    return volume
+
+
+def _gap(a, b, bound):
+    # min_gap clamps to the specified radius. A pair of actual vertices
+    # provides an upper bound independent of the contact configuration.
+    limit = bound + max(1e-8, bound * 1e-6)
+    gap = float(a.min_gap(b, limit))
+    if not 0 <= gap < limit:
+        raise ValueError("manifold distance failed to resolve")
+    return gap
+
+
+def _world_mesh(part):
+    return Mesh(part.mesh.verts @ part.pose.R.T + part.pose.t, part.mesh.faces,
+                dict(part.mesh.meta))
+
+
+class _MotionSolids:
+    """Local solids survive all frames. Unchanged world transforms are reused."""
+
+    def __init__(self):
+        self.local = {}
+        self.world = {}
+
+    def get(self, part):
+        pid = part.id
+        if pid not in self.local:
+            self.local[pid] = _solid(part.mesh)
+        M = part.pose.matrix()[:3]
+        if pid not in self.world or not np.array_equal(self.world[pid][0], M):
+            self.world[pid] = M, self.local[pid].transform(M)
+        return self.world[pid][1]
+
+    def check(self, placed, meshes, allow, collision, clearance, threshold):
+        from . import assembly as asm
+
+        col = (asm.collision_report(meshes, allow=allow, _handles=lambda pid: self.get(placed[pid]))
+               if collision else {"has_collision": False, "collisions": [], "complete": True, "unresolved": []})
+        minimum = None
+        if clearance:
+            boxes = {pid: asm._bbox_of(mesh) for pid, mesh in meshes.items()}
+            for a, b in asm.broadphase(boxes, margin_mm=threshold):
+                if asm._bbox_gap_mm(boxes[a], boxes[b]) > threshold + 1e-6:
+                    continue
+                try:
+                    bound = math.dist(meshes[a].verts[0], meshes[b].verts[0])
+                    gap = _gap(self.get(placed[a]), self.get(placed[b]), bound) * 1000
+                    minimum = gap if minimum is None else min(minimum, gap)
+                except Exception as exc:
+                    col["complete"] = False
+                    col["unresolved"].append({"a": a, "b": b, "error": str(exc)})
+        return col, minimum
+
+
+def _tangent_step(parts, mates, *, parameter=None):
+    """First-order continuation, solving Jx dx = -Jq dq at the previous pose."""
+    from . import assembly as asm
+
+    equations = mates
+    if parameter is not None:
+        i, field, previous, value = parameter
+        if previous == value:
+            return parts
+        equations = list(mates)
+        equations[i] = dict(mates[i], **{field: previous})
+    sys = asm._MateSystem(parts, equations)
+    if not sys.free or not mates:
+        return parts
+    if parameter is None:
+        # A prescribed part was already moved. The change of its incident
+        # equations is Jq dq to first order, including translation about a pivot.
+        rhs, J, _ = sys.evaluate(weighted=True)
+    else:
+        _, J, spans = sys.evaluate(weighted=True, report=True)
+        rhs = np.zeros(J.shape[0])
+        lo, hi = spans[i]["span"]
+        grad = _parameter_column(parts, equations[i], field, sys.L)
+        if grad is None or len(grad) != hi - lo:
+            return parts
+        rhs[lo:hi] = grad * (value - previous)
+    if np.any(rhs):
+        t, R = sys.t[sys.free], sys.R[sys.free]
+        dx = np.linalg.lstsq(J.toarray(), -rhs, rcond=1e-10)[0]
+        if (parameter is not None and field in ("angle_deg", "value_deg")
+                and equations[i]["type"] == "hinge" and 3 < abs(value - previous) < 150
+                and any(len(edges) > 1 for edges, _ in sys.blocks())):
+            # A finite hinge step traces a curved path in a closed linkage.
+            # Integrate the tangent in the starting exponential chart (RK4).
+            # On that path the log relative to the old target is exactly
+            # delta-angle times Z, so the right-hand side stays constant.
+            def tangent(x):
+                sys.perturb(sys.free, t, R, x)
+                chart = [asm.right_jacobian(w) for w in x.reshape(-1, 6)[:, 3:]]
+                _, jac, _ = sys.evaluate(weighted=True, chart=chart)
+                return np.linalg.lstsq(jac.toarray(), -rhs, rcond=1e-10)[0]
+
+            k2 = tangent(dx * .5)
+            k3 = tangent(k2 * .5)
+            dx = (dx + 2*k2 + 2*k3 + tangent(k3)) / 6.
+        sys.perturb(sys.free, t, R, dx)
+        return list(sys.placed().values())
+    return parts
+
+
+def _parameter_column(parts, mate, field, scale):
+    """Differentiate just the affected port equation, in public mm or degrees."""
+    from . import assembly as asm
+
+    value = float(mate.get(field, 0.))
+    h = max(1e-5, abs(value) * 1e-6)
+    def sample(x):
+        m = dict(mate, **{field: x})
+        return asm._MateSystem(parts, [m], scale).evaluate(weighted=True, jacobian=False)[0]
+
+    plus, minus = sample(value + h), sample(value - h)
+    if plus.shape != minus.shape:
+        return None
+    return (plus - minus) / (2. * h)
+
+
 def sweep_motion(
     spec: Mapping[str, Any],
     driver: Mapping[str, Any],
@@ -287,16 +428,11 @@ def sweep_motion(
     base_built = asm_mod.build(spec, quality=quality, root=root, solve=True,
                                max_nfev=max_nfev, tol_mm=tol_mm)
     base_parts: dict[str, asm_mod.Part] = base_built["parts"]
-    model = dict(spec.get("model") or {})
-    base_mates = [copy.deepcopy(dict(m)) for m in (model.get("mates") or []) if isinstance(m, Mapping)]
-
-    allow: set[tuple[str, str]] = set()
-    for m in base_mates:
-        if m.get("allow_interference") is True:
-            allow.add(tuple(sorted((str(m.get("a")), str(m.get("b"))))))
-    for row in model.get("allow_interference") or []:
-        if isinstance(row, Mapping):
-            allow.add(tuple(sorted((str(row.get("a")), str(row.get("b"))))))
+    base_mates = base_built["_mates"]
+    allow = {tuple(pair) for pair in base_built["assembly"]["allow_interference"]}
+    solids = _MotionSolids()
+    complete = True
+    previous_value = None
 
     is_mate_driver = "mate_id" in driver
     mate_id = str(driver.get("mate_id") or "")
@@ -321,7 +457,7 @@ def sweep_motion(
     env_max = np.full(3, -np.inf)
 
     for step_i, val in enumerate(values):
-        step_mates = copy.deepcopy(base_mates)
+        step_mates = [dict(m) for m in base_mates]
         step_parts: list[asm_mod.Part] = []
         for pid, p in base_parts.items():
             pose_seed = asm_mod.Pose(prev_poses[pid].t.copy(), prev_poses[pid].R.copy())
@@ -341,28 +477,32 @@ def sweep_motion(
                 is_fixed, p.spec, p.material, p.quality,
             ))
 
+        parameter = None
         if is_mate_driver:
-            matched = False
-            for m in step_mates:
-                if str(m.get("id")) == mate_id:
-                    m[mate_field] = float(val)
-                    matched = True
-            if not matched:
+            index = next((i for i, m in enumerate(step_mates) if str(m.get("id")) == mate_id), None)
+            if index is None:
                 raise AttaError("unknown_mate", "driver mate_id %r not found" % mate_id,
                                 path="driver.mate_id", fix="use an existing mate id")
+            if previous_value is None:
+                previous_value = step_mates[index].get(mate_field)
+            if previous_value is not None:
+                parameter = (index, mate_field, float(previous_value), val)
+            step_mates[index][mate_field] = val
 
-        solved = asm_mod.solve_poses(step_parts, step_mates, max_nfev=max_nfev, tol_mm=tol_mm)
+        step_parts = _tangent_step(step_parts, step_mates, parameter=parameter)
+        solved = asm_mod.solve_poses(step_parts, step_mates, max_nfev=max_nfev, tol_mm=tol_mm,
+                                     _allow_conflict_analysis=False, _continuation=parameter is not None or step_i > 0)
         placed = solved["parts"]
         # Update continuation seed when solve converged cleanly
         if solved["worst_residual_mm"] <= max(tol_mm * 10.0, 1.0):
+            previous_value = val
             prev_poses = {pid: asm_mod.Pose(p.pose.t.copy(), p.pose.R.copy()) for pid, p in placed.items()}
 
         max_residual = max(max_residual, float(solved["worst_residual_mm"]))
         world_meshes: dict[str, Mesh] = {}
         frame_poses: dict[str, dict] = {}
         for pid, part in placed.items():
-            wm = Mesh(part.mesh.verts @ part.pose.R.T + part.pose.t,
-                      part.mesh.faces.copy(), dict(part.mesh.meta))
+            wm = _world_mesh(part)
             world_meshes[pid] = wm
             if len(wm.verts):
                 env_min = np.minimum(env_min, wm.verts.min(axis=0))
@@ -372,13 +512,11 @@ def sweep_motion(
                 "rotate_deg": asm_mod._euler_deg(part.pose.R),
             }
 
-        col = asm_mod.collision_report(world_meshes, allow=allow) if check_collision else {"has_collision": False, "collisions": []}
-        clr = (asm_mod.clearance_report(world_meshes, threshold_mm=clearance_threshold_mm, max_samples=160)
-               if check_clearance else {"min_mm": None, "clearances": []})
-
+        col, c_min = solids.check(placed, world_meshes, allow, check_collision,
+                                  check_clearance, clearance_threshold_mm)
+        complete &= col["complete"]
         if col.get("has_collision"):
             collision_frames.append({"step": step_i, "value": val, "collisions": col["collisions"]})
-        c_min = clr.get("min_mm")
         if c_min is not None and (min_clearance_global is None or float(c_min) < min_clearance_global):
             min_clearance_global = float(c_min)
             closest_frame = {"step": step_i, "value": val, "min_mm": round(float(c_min), 4)}
@@ -387,6 +525,9 @@ def sweep_motion(
             "step": step_i,
             "value": val,
             "status": solved["status"],
+            "nfev": solved["solver"]["nfev"],
+            "complete": col["complete"],
+            "unresolved": col["unresolved"],
             "worst_residual_mm": solved["worst_residual_mm"],
             "has_collision": bool(col.get("has_collision")),
             "min_clearance_mm": c_min,
@@ -403,7 +544,8 @@ def sweep_motion(
 
     return {
         "schema": "atta.assembly.motion/v1",
-        "ok": (len(collision_frames) == 0 and max_residual <= max(tol_mm * 5.0, 0.1)),
+        "ok": (complete and len(collision_frames) == 0 and max_residual <= max(tol_mm * 5.0, 0.1)),
+        "complete": complete,
         "steps": len(frames),
         "max_residual_mm": round(float(max_residual), 6),
         "has_dynamic_collision": len(collision_frames) > 0,
@@ -458,7 +600,7 @@ def tolerance_stack(
             pname = str(item["param"])
             for p in model.get("parts") or []:
                 if str(p.get("id")) == pid:
-                    if isinstance(p.get("graph"), Mapping):
+                    if isinstance(p.get("graph"), Mapping) and "params" not in p:
                         p["graph"].setdefault("params", {})
                         p["graph"]["params"][pname] = float(p["graph"]["params"].get(pname, 0.0)) + float(delta)
                     else:
@@ -467,52 +609,112 @@ def tolerance_stack(
                     break
         return doc
 
-    def _measure_one(built: dict) -> float:
+    cache = {}
+    nominal_build = asm_mod.build(spec, quality=quality, root=root, cache=cache)
+    nominal_parts = nominal_build["parts"]
+    base_mates = nominal_build["_mates"]
+    indices = {str(m.get("id")): i for i, m in enumerate(base_mates)}
+    solids = _MotionSolids()
+
+    def measure(parts):
         kind = str(measurement.get("kind") or "port_distance").strip().lower()
+        ax = measurement.get("axis")
         if kind == "port_distance":
-            pa = built["parts"][str(measurement["a"])]
-            pb = built["parts"][str(measurement["b"])]
+            pa, pb = parts[str(measurement["a"])], parts[str(measurement["b"])]
             fa = asm_mod._frame_for(pa, str(measurement.get("port_a") or "center"))
             fb = asm_mod._frame_for(pb, str(measurement.get("port_b") or "center"))
-            d = (fb.origin - fa.origin) * 1000.0
-            ax = measurement.get("axis")
+            d = (fb.origin - fa.origin) * 1000.
             if isinstance(ax, str) and ax.lower() in ("x", "y", "z"):
                 return float(d["xyz".index(ax.lower())])
             if isinstance(ax, (list, tuple)) and len(ax) == 3:
-                u = np.asarray(ax, dtype=np.float64)
-                u = u / max(float(np.linalg.norm(u)), 1e-12)
-                return float(np.dot(d, u))
-            return float(np.linalg.norm(d))
-        if kind == "clearance":
-            ma = built["part_meshes"][str(measurement["a"])]
-            mb = built["part_meshes"][str(measurement["b"])]
-            info = probe.clearance(ma, mb, max_samples=400)
-            return float(info.get("min_mm") or 0.0)
+                u = np.asarray(ax, dtype=float)
+                return float(d @ u) / max(math.hypot(*u), 1e-12)
+            return math.hypot(*d)
         if kind == "bbox":
-            ax = str(measurement.get("axis") or "z").lower()
-            size = built["metrics"]["bbox_mm"]["size"]
-            return float(size["xyz".index(ax)])
+            k = "xyz".index(str(ax or "z").lower())
+            coords = [p.mesh.verts @ p.pose.R[k] + p.pose.t[k] for p in parts.values()]
+            return float(max(map(np.max, coords)) - min(map(np.min, coords))) * 1000.
+        if kind == "clearance":
+            a, b = parts[str(measurement["a"])], parts[str(measurement["b"])]
+            try:
+                handles = solids if a.mesh is nominal_parts[a.id].mesh and b.mesh is nominal_parts[b.id].mesh else _MotionSolids()
+                bound = math.dist(a.pose.point(a.mesh.verts[0]), b.pose.point(b.mesh.verts[0]))
+                return 1000. * _gap(handles.get(a), handles.get(b), bound)
+            except (ImportError, RuntimeError, ValueError):
+                return float(probe.clearance(_world_mesh(a), _world_mesh(b), max_samples=400)["min_mm"])
         raise AttaError("bad_measurement", "unknown measurement kind %r" % kind,
                         path="measurement.kind", fix="use port_distance, clearance, or bbox")
 
-    cache: dict = {}
-    nom_built = asm_mod.build(spec, quality=quality, root=root, cache=cache)
-    nominal = _measure_one(nom_built)
-
-    sens_rows = []
-    wc_half = 0.0
-    rss_sq = 0.0
-
+    nominal = measure(nominal_parts)
+    active = []
     for idx, item in enumerate(tolerances):
-        tid = str(item.get("id") or f"tol_{idx}")
-        tol = abs(float(item.get("tol_mm", item.get("tol", 0.0))))
+        tol = abs(float(item.get("tol_mm", item.get("tol", 0.))))
         if tol <= 1e-12:
             continue
-        h = max(tol * 0.5, 1e-3)
-        bp = asm_mod.build(_apply_delta(spec, item, +h), quality=quality, root=root, cache=cache)
-        bm = asm_mod.build(_apply_delta(spec, item, -h), quality=quality, root=root, cache=cache)
-        vp, vm = _measure_one(bp), _measure_one(bm)
-        slope = (vp - vm) / (2.0 * h)
+        mid = item.get("mate_id")
+        mi = indices.get(str(mid)) if mid is not None else None
+        if mid is not None and mi is None:
+            raise AttaError("unknown_mate", f"unknown tolerance mate {mid!r}", path="tolerances",
+                            fix="use an existing mate id")
+        active.append((str(item.get("id") or f"tol_{idx}"), item, tol, mi))
+
+    # Multiple right-hand sides, one factorization: dx/dp = -Jx^+ Jp.
+    # Limits or a parameter changing the row count need a pose-only re-solve.
+    system = asm_mod._MateSystem(nominal_parts.values(), base_mates)
+    free = system.free
+    nominal_t, nominal_R = system.t[free], system.R[free]
+    _, J, spans = system.evaluate(weighted=True, report=True)
+    rhs = np.zeros((J.shape[0], len(active)))
+    implicit = set()
+    for j, (_, item, _, mi) in enumerate(active):
+        if mi is None:
+            continue
+        mate = base_mates[mi]
+        field = str(item.get("field") or "offset_mm")
+        lo, hi = spans[mi]["span"]
+        grad = _parameter_column(system.parts, mate, field, system.L)
+        if grad is not None and len(grad) == hi - lo:
+            rhs[lo:hi, j] = -grad
+            implicit.add(j)
+    slopes = (np.linalg.lstsq(J.toarray(), rhs, rcond=1e-10)[0] if implicit
+              else np.zeros((J.shape[1], len(active))))
+
+    def predicted(delta):
+        system.perturb(free, nominal_t, nominal_R, slopes @ delta)
+        return system.placed()
+
+    def evaluate(delta):
+        # A geometry change can move ports or change attachment transforms.
+        # Only that case requires a rebuild. Unchanged part meshes stay cached.
+        if any(mi is None and d != 0 for d, (_, _, _, mi) in zip(delta, active)):
+            doc = spec
+            for d, (_, item, _, _) in zip(delta, active):
+                if d:
+                    doc = _apply_delta(doc, item, d)
+            return measure(asm_mod.build(doc, quality=quality, root=root, cache=cache)["parts"])
+        mates = [dict(m) for m in base_mates]
+        for d, (_, item, _, mi) in zip(delta, active):
+            if d and mi is not None:
+                key = str(item.get("field") or "offset_mm")
+                mates[mi][key] = float(mates[mi].get(key, 0.)) + d
+        seed = predicted(delta)
+        solved = asm_mod.solve_poses(list(seed.values()), mates, _diagnostics=False,
+                                     _allow_conflict_analysis=False, _multi_start=False)
+        return measure(solved["parts"])
+
+    sens_rows = []
+    wc_half = rss_sq = 0.
+    for j, (tid, item, tol, mi) in enumerate(active):
+        # Use unrounded measurements. The differential step is independent
+        # of the specified manufacturing spread.
+        h = 1e-4 if mi is not None else 1e-3
+        delta = np.zeros(len(active))
+        delta[j] = h
+        if j in implicit:
+            vp, vm = measure(predicted(delta)), measure(predicted(-delta))
+        else:
+            vp, vm = evaluate(delta), evaluate(-delta)
+        slope = (vp - vm) / (2. * h)
         contrib = abs(slope) * tol
         wc_half += contrib
         rss_sq += contrib * contrib
@@ -545,15 +747,8 @@ def tolerance_stack(
         rng = np.random.default_rng(int(seed))
         samples = []
         for _ in range(int(monte_carlo)):
-            doc_mc = copy.deepcopy(dict(spec))
-            for item in tolerances:
-                tol = abs(float(item.get("tol_mm", item.get("tol", 0.0))))
-                if tol <= 1e-12:
-                    continue
-                delta = float(rng.normal(0.0, tol / 3.0))
-                doc_mc = _apply_delta(doc_mc, item, delta)
-            b_mc = asm_mod.build(doc_mc, quality=quality, root=root, cache=cache)
-            samples.append(_measure_one(b_mc))
+            delta = rng.normal(size=len(active)) * np.array([row[2] / 3. for row in active])
+            samples.append(evaluate(delta))
         arr = np.asarray(samples, dtype=np.float64)
         mc_report = {
             "n": len(samples),
@@ -597,72 +792,91 @@ def seat_contact(
     max_travel_mm: float = 200.0,
     tol_mm: float = 0.02,
 ) -> dict:
-    """Slide ``mesh_moving`` along ``axis`` until exact flush contact (``target_gap_mm``).
+    """Seat a translating mesh by conservative advancement on two cached solids."""
+    u = np.array(axis, dtype=float).reshape(3)
+    norm = math.hypot(*u)
+    if not math.isfinite(norm) or norm < 1e-12:
+        raise AttaError("bad_axis", "seat axis must be nonzero", path="axis",
+                        fix="use a finite direction vector")
+    u /= norm
+    target_m = float(target_gap_mm) / 1000.
+    max_m = max(0., float(max_travel_mm) / 1000.)
+    tol_m = max(1e-10, float(tol_mm) / 1000.)
 
-    Uses exact manifold interference + sampled clearance bisection so arbitrary
-    non-convex surfaces seat without penetration.
-    """
-    u = np.asarray(axis, dtype=np.float64).reshape(3)
-    u = u / max(float(np.linalg.norm(u)), 1e-12)
-    target_m = float(target_gap_mm) / 1000.0
-    max_m = max(0.005, float(max_travel_mm) / 1000.0)
-    tol_m = max(1e-6, float(tol_mm) / 1000.0)
+    def failure(reason, complete=True):
+        return {"ok": False, "complete": complete, "shift_mm": 0., "reason": reason}
 
-    def _shift(d_m: float) -> Mesh:
-        return Mesh(mesh_moving.verts + u * d_m, mesh_moving.faces.copy(), dict(mesh_moving.meta))
-
-    def _intersects(d_m: float) -> bool:
-        info = probe.interference(mesh_fixed, _shift(d_m))
-        return bool(info.get("intersects"))
-
-    # Phase 1: Bracket transition between separated (lo) and intersecting (hi)
-    init_hit = _intersects(0.0)
-    if init_hit:
-        # Back out along -u until separated
-        hi = 0.0
-        lo = -0.001
-        while _intersects(lo) and abs(lo) < max_m:
-            lo *= 2.0
-        if _intersects(lo):
-            return {"ok": False, "shift_mm": 0.0, "reason": "could_not_separate_within_max_travel"}
-    else:
-        lo = 0.0
-        # Step forward along +u until contact/intersection
-        step = max(0.002, max_m / 40.0)
-        hi = step
-        found = False
-        while hi <= max_m:
-            if _intersects(hi):
-                found = True
-                break
-            lo = hi
-            hi += step
-        if not found:
-            return {"ok": False, "shift_mm": 0.0, "reason": "no_contact_within_max_travel"}
-
-    # Phase 2: Bisect to tol_m precision
-    for _ in range(36):
-        if (hi - lo) <= tol_m:
-            break
-        mid = 0.5 * (lo + hi)
-        if _intersects(mid):
-            hi = mid
+    # Intersect the swept AABB slabs with the permitted travel. This also
+    # brackets contacts with sheets thinner than the old uniform step.
+    enter, leave = -max_m, max_m
+    lower = mesh_fixed.verts.min(axis=0) - mesh_moving.verts.max(axis=0)
+    upper = mesh_fixed.verts.max(axis=0) - mesh_moving.verts.min(axis=0)
+    for a, b, speed in zip(lower, upper, u):
+        if abs(speed) < 1e-14:
+            if a > 0 or b < 0:
+                return failure("no_contact_within_max_travel")
         else:
-            lo = mid
+            x, y = a / speed, b / speed
+            enter, leave = max(enter, min(x, y)), min(leave, max(x, y))
+    if enter > leave or leave < 0.:
+        return failure("no_contact_within_max_travel")
 
-    # Final shift backs off by target_gap_mm from contact boundary
-    final_d_m = lo - target_m
-    final_mesh = _shift(final_d_m)
-    col = probe.interference(mesh_fixed, final_mesh)
-    clr = probe.clearance(mesh_fixed, final_mesh, max_samples=240)
-    return {
-        "ok": not bool(col.get("intersects")),
-        "shift_mm": round(final_d_m * 1000.0, 4),
-        "translate_mm": [round(float(x * 1000.0), 4) for x in (u * final_d_m)],
-        "final_gap_mm": clr.get("min_mm"),
-        "intersects": bool(col.get("intersects")),
-        "mesh": final_mesh,
-    }
+    try:
+        a, b = _solid(mesh_fixed), _solid(mesh_moving)
+        def shifted(d):
+            return b.translate(tuple(u * d))
+
+        def hit(d):
+            return _volume(a, shifted(d)) > 1e-3
+
+        def gap(d):
+            bound = math.dist(mesh_fixed.verts[0], mesh_moving.verts[0] + u * d)
+            return _gap(a, shifted(d), bound)
+
+        if enter < 0 and hit(0.):
+            lo, hi = enter, 0.
+            if hit(lo):
+                return failure("could_not_separate_within_max_travel")
+        else:
+            lo = max(enter, 0.)
+            hi = lo
+            # Translation by the measured gap cannot cross first contact.
+            # min_gap uses the native BVH and does not reconstruct the mesh.
+            for _ in range(128):
+                distance = gap(lo)
+                if distance <= tol_m * .25:
+                    hi = lo
+                    break
+                if lo + distance > leave + 1e-12:
+                    return failure("no_contact_within_max_travel")
+                hi = min(leave, lo + distance)
+                if hit(hi):
+                    break
+                lo = hi
+            else:
+                return failure("contact_search_did_not_converge", False)
+
+        while hi - lo > tol_m:
+            mid = (lo + hi) * .5
+            if hit(mid):
+                hi = mid
+            else:
+                lo = mid
+
+        final = lo - target_m
+        if abs(final) > max_m + 1e-12:
+            return failure("target_gap_exceeds_max_travel")
+        intersects = hit(final)
+        final_gap = gap(final)
+    except Exception as exc:  # backend failure cannot certify contact
+        return failure("manifold: %s" % exc, False)
+
+    movement = u * final
+    return {"ok": not intersects, "complete": True, "intersects": intersects,
+            "shift_mm": round(float(final * 1000.), 4),
+            "translate_mm": np.round(movement * 1000., 4).tolist(),
+            "final_gap_mm": round(final_gap * 1000., 4),
+            "mesh": Mesh(mesh_moving.verts + movement, mesh_moving.faces.copy(), dict(mesh_moving.meta))}
 
 
 def resolve_collisions(
@@ -671,96 +885,122 @@ def resolve_collisions(
     target_clearance_mm: float = 0.2,
     max_iters: int = 8,
 ) -> dict:
-    """Perception-guided minimal-displacement collision repair for non-fixed parts.
-
-    Uses ``assembly_perception`` overlap & separation hints to nudge colliding
-    free parts cleanly apart while reporting exact before/after collision volume.
-    """
-    from . import assembly as asm_mod
-    from . import assembly_perception as asm_perc
+    """Move along feasible separation directions and reproject nonlinear mates."""
+    from . import assembly as asm
+    from ._constraint_graph import rank_svd
+    from ._mate_math import skew
 
     t0 = time.perf_counter()
-    parts: dict[str, asm_mod.Part] = {
-        pid: asm_mod.Part(p.id, p.mesh, p.local_bbox, p.ports,
-                          asm_mod.Pose(p.pose.t.copy(), p.pose.R.copy()),
-                          p.fixed, p.spec, p.material, p.quality)
-        for pid, p in (built.get("parts") or {}).items()
-    }
-    world_meshes = {
-        pid: Mesh(p.mesh.verts @ p.pose.R.T + p.pose.t, p.mesh.faces.copy(), dict(p.mesh.meta))
-        for pid, p in parts.items()
-    }
-    init_col = asm_mod.collision_report(world_meshes)
-    init_vol = sum(float(c.get("volume_mm3") or 0.0) for c in init_col["collisions"])
-    if not init_col["has_collision"]:
-        return {
-            "ok": True, "repaired": False, "iterations": 0,
-            "initial_collision_mm3": 0.0, "final_collision_mm3": 0.0,
-            "adjustments_mm": {}, "parts": parts, "part_meshes": world_meshes,
-            "ms": round((time.perf_counter() - t0) * 1000.0, 1),
-        }
+    original = built["parts"]
+    mates = built.get("_mates", [])
+    report = built.get("assembly", {})
+    allow = {tuple(sorted(p)) for p in report.get("allow_interference", [])}
+    parts = dict(original)
+    meshes = {pid: _world_mesh(p) for pid, p in parts.items()}
+    col = asm.collision_report(meshes, allow=allow)
+    complete = col["complete"]
+    if report.get("mates") and not mates:
+        complete = False  # no equations to certify a projected move
 
-    adjustments: dict[str, np.ndarray] = {pid: np.zeros(3) for pid in parts}
+    def volume(check):
+        return sum(float(c["volume_mm3"] or 0.) for c in check["collisions"])
+
+    initial_volume = current_volume = volume(col)
+    initial_r, _ = asm.mate_residuals(mates, parts, weighted=False)
+    gap = max(0., target_clearance_mm / 1000.)
     iters = 0
-    for it in range(max(1, int(max_iters))):
-        iters = it + 1
-        cur_col = asm_mod.collision_report(world_meshes)
-        if not cur_col["has_collision"]:
+
+    def directions(sys, row, null, scale):
+        """Project relative separation gradients. Try both signs of each
+        axis, since the shallowest penetration may be fully constrained.
+        """
+        a, b = row["a"], row["b"]
+        va, vb = meshes[a].verts, meshes[b].verts
+        lo_a, hi_a = va.min(axis=0), va.max(axis=0)
+        lo_b, hi_b = vb.min(axis=0), vb.max(axis=0)
+        contact = .5 * (np.maximum(lo_a, lo_b) + np.minimum(hi_a, hi_b))
+        candidates = []
+        for use_contact in (False, True):
+            G = np.zeros((3, len(scale)))
+            for pid, sign in ((a, -1.), (b, 1.)):
+                idx = sys.index[pid]
+                if idx in sys.fixed:
+                    continue
+                k = sys.free.index(idx) * 6
+                p = parts[pid]
+                local = (p.pose.R.T @ (contact - p.pose.t) if use_contact
+                         else p.mesh.verts.mean(axis=0))
+                G[:, k:k+3] = sign * np.eye(3)
+                G[:, k+3:k+6] = -sign * p.pose.R @ skew(local)
+            for axis, grad in enumerate(G / scale):
+                projected = null.T @ (null @ grad)
+                gain = float(grad @ projected)
+                if gain <= 1e-12:
+                    continue
+                for travel in (hi_a[axis] - lo_b[axis] + gap, lo_a[axis] - hi_b[axis] - gap):
+                    dx = projected * (travel / gain)
+                    candidates.append((math.hypot(*dx), dx / scale))
+        return sorted(candidates, key=lambda pair: pair[0])
+
+    def polish(sys, scale):
+        # Re-linearize after finite rotations. Never accept a step that
+        # worsens a previously satisfied row, including unilateral limits.
+        for _ in range(6):
+            r, J, _ = sys.evaluate()
+            if np.all(abs(r) <= np.maximum(1e-10, abs(initial_r) + 1e-12)):
+                return True
+            correction = np.linalg.lstsq(J.toarray() / scale, -r, rcond=1e-10)[0] / scale
+            sys.perturb(sys.free, sys.t[sys.free], sys.R[sys.free], correction)
+        return False
+
+    while complete and col["has_collision"] and iters < int(max_iters):
+        sys = asm._MateSystem(parts.values(), mates)
+        if not sys.free:
             break
-        moved_any = False
-        for row in cur_col["collisions"]:
-            a_id, b_id = str(row["a"]), str(row["b"])
-            pa, pb = parts[a_id], parts[b_id]
-            if pa.fixed and pb.fixed:
-                continue
-            # Choose direction from center-to-center (or overlap bbox thinnest axis)
-            ma, mb = world_meshes[a_id], world_meshes[b_id]
-            ca = ma.verts.mean(axis=0)
-            cb = mb.verts.mean(axis=0)
-            ov = row.get("overlap_bbox_mm")
-            if isinstance(ov, Mapping) and ov.get("size"):
-                ov_sz = np.asarray(ov["size"], dtype=np.float64)
-                ax_i = int(np.argmin(ov_sz))
-                dir_vec = np.zeros(3, dtype=np.float64)
-                dir_vec[ax_i] = 1.0 if (cb[ax_i] - ca[ax_i]) >= 0 else -1.0
-            else:
-                d = cb - ca
-                n = float(np.linalg.norm(d))
-                dir_vec = d / n if n > 1e-9 else np.array([0.0, 0.0, 1.0])
-
-            # Prefer moving the non-fixed part; if both free, move B away from A
-            mover_id = b_id if not pb.fixed else a_id
-            fixed_id = a_id if mover_id == b_id else b_id
-            move_dir = dir_vec if mover_id == b_id else -dir_vec
-
-            seated = seat_contact(
-                world_meshes[fixed_id], world_meshes[mover_id],
-                axis=-move_dir,  # seat_contact backs out along -axis when intersecting
-                target_gap_mm=target_clearance_mm,
-            )
-            if seated.get("ok"):
-                shift_m = np.asarray(seated["translate_mm"], dtype=np.float64) / 1000.0
-                parts[mover_id].pose.t = parts[mover_id].pose.t + shift_m
-                adjustments[mover_id] += shift_m * 1000.0
-                world_meshes[mover_id] = seated["mesh"]
-                moved_any = True
-        if not moved_any:
+        _, J, _ = sys.evaluate()
+        scale = np.tile([1., 1., 1., sys.L, sys.L, sys.L], len(sys.free))
+        # Rotations are scaled by a characteristic length before projection.
+        _, _, null, _ = rank_svd(J.multiply(1. / scale))
+        if not len(null):
+            break
+        iters += 1
+        base_t, base_R = sys.t[sys.free], sys.R[sys.free]
+        moved = False
+        for row in col["collisions"]:
+            for _, dx in directions(sys, row, null, scale):
+                sys.perturb(sys.free, base_t, base_R, dx)
+                if not polish(sys, scale):
+                    continue
+                trial = sys.placed()
+                world = {pid: _world_mesh(p) for pid, p in trial.items()}
+                check = asm.collision_report(world, allow=allow)
+                if not check["complete"] or volume(check) >= current_volume:
+                    continue
+                current_volume = volume(check)
+                parts, meshes, col = trial, world, check
+                moved = True
+                break
+            if moved:
+                break
+        if not moved:
             break
 
-    final_col = asm_mod.collision_report(world_meshes)
-    final_vol = sum(float(c.get("volume_mm3") or 0.0) for c in final_col["collisions"])
+    adjustments, rotations = {}, {}
+    for pid, part in parts.items():
+        diff = 1000. * (part.pose.t - original[pid].pose.t)
+        if math.hypot(*diff) > 1e-6:
+            adjustments[pid] = np.round(diff, 6).tolist()
+        if not np.allclose(part.pose.R, original[pid].pose.R, atol=1e-10, rtol=0.):
+            rotations[pid] = asm._euler_deg(part.pose.R)
+    final_r, _ = asm.mate_residuals(mates, parts, weighted=False)
+    ok = complete and not col["has_collision"]
     return {
-        "ok": not final_col["has_collision"],
-        "repaired": bool(not final_col["has_collision"]),
+        "ok": ok, "complete": complete, "repaired": bool(ok and initial_volume > 0.),
         "iterations": iters,
-        "initial_collision_mm3": round(init_vol, 4),
-        "final_collision_mm3": round(final_vol, 4),
-        "adjustments_mm": {
-            pid: [round(float(x), 4) for x in vec]
-            for pid, vec in adjustments.items()
-            if float(np.linalg.norm(vec)) > 1e-6
-        },
-        "parts": parts,
-        "part_meshes": world_meshes,
-        "ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        "initial_collision_mm3": round(initial_volume, 4),
+        "final_collision_mm3": round(current_volume, 4),
+        "max_mate_residual_mm": float(np.max(abs(final_r), initial=0.)) * 1000.,
+        "adjustments_mm": adjustments, "rotations_deg": rotations,
+        "parts": parts, "part_meshes": meshes,
+        "ms": round((time.perf_counter() - t0) * 1000., 1),
     }

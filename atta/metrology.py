@@ -532,8 +532,15 @@ def _tri_tri_intersect_batch(v, f, ca, cb, spans=None):
         proj = np.einsum("nij,nikj->nik", inward, rel)
         margin = 16 * span[pending, None] * tol[pending]
         pending = pending[~(proj.max(axis=2) < -margin).any(axis=1)]
+    # Coincident assembly instances can repeat the same triangle pair
+    # thousands of times under different vertex IDs. Reuse the exact test
+    # within this BVH batch only, without merging faces or rounding positions.
+    exact = {}
     for i in pending:
-        hit[i] = _exact_overlap(a[i], b[i])
+        key = (a[i].tobytes(), b[i].tobytes())
+        if key not in exact:
+            exact[key] = _exact_overlap(a[i], b[i])
+        hit[i] = exact[key]
     return hit
 
 

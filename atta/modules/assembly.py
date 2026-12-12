@@ -563,34 +563,23 @@ def assembly(
     )
     payload = {k: v for k, v in res.items() if k not in ("parts", "part_meshes")}
     committed_id = None
-    if commit and res.get("ok") and res.get("adjustments_mm"):
+    moved = set(res.get("adjustments_mm", {})) | set(res.get("rotations_deg", {}))
+    if commit and res.get("ok") and moved:
+        # A projected displacement may move several parts and rotate them
+        # about offset pivots. Persist their full solved poses in public units.
         patched_spec = copy.deepcopy(dict(spec_obj))
-        new_placements = copy.deepcopy(dict(built.get("placements") or {}))
-        for pid, delta_mm in (res.get("adjustments_mm") or {}).items():
-            patched_spec = _apply_part_translation_mm(
-                patched_spec, pid, delta_mm, placements=built.get("placements")
-            )
-            new_placements = _shift_placement(new_placements, pid, delta_mm)
-        new_pmeshes = res["part_meshes"]
-        rebuilt = dict(built)
-        rebuilt["parts"] = res["parts"]
-        rebuilt["part_meshes"] = new_pmeshes
-        rebuilt["placements"] = new_placements
-        rebuilt["mesh"] = assemblymod.concat(new_pmeshes.values())
-        rebuilt["metrics"] = metrology.measure(
-            rebuilt["mesh"], wall=False, dihedral=True, curvature=False
-        )
-        rebuilt["mass_properties"] = adv.mass_properties(rebuilt)
-        asm_info = dict(built.get("assembly") or {})
-        asm_info["collision"] = assemblymod.collision_report(new_pmeshes)
-        asm_info["clearance"] = assemblymod.clearance_report(new_pmeshes)
-        rebuilt["assembly"] = asm_info
-        committed = build_and_commit(
-            patched_spec,
-            quality=q,
-            name=f"{asm_name}_repaired",
-            built=rebuilt,
-        )
+        for raw in patched_spec["model"]["parts"]:
+            if raw["id"] in moved:
+                matrix = res["parts"][raw["id"]].pose.matrix()
+                matrix[:3, 3] *= 1000.
+                raw.pop("attach", None)
+                raw["transform"] = {"matrix": matrix.tolist()}
+        rebuilt = assemblymod.build(patched_spec, quality=q)
+        collision = rebuilt["assembly"]["collision"]
+        if rebuilt["assembly"]["conflicts"] or collision["has_collision"] or not collision["complete"]:
+            raise AttaError("assembly_repair", "repaired placements failed rebuild verification",
+                            path="model.parts", fix="review the mates and initial attachments")
+        committed = build_and_commit(patched_spec, quality=q, name=f"{asm_name}_repaired", built=rebuilt)
         committed_id = committed["model_id"]
     out = {
         "status": "ok" if res.get("ok") else "failed",
