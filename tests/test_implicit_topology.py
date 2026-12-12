@@ -31,6 +31,41 @@ def _graph(features, name="implicit_test", output="out"):
 
 # ------------------------------------------------ analytic unit-cell & block genus
 
+@pytest.mark.parametrize("field", ["schwarz_p", "gyroid", "diamond", "neovius"])
+def test_tpms_distance_along_exact_surface_normals(field, monkeypatch):
+    period, thickness = .02, .003
+    foot = np.array([.0017, .0025, .0071])
+    offset, *grad = sdfkit.tpms_eval(field, *foot, period)
+    normal = np.asarray(grad) / np.linalg.norm(grad)
+    distances = np.linspace(-.0008, .0008, 33)
+    pts = foot[:, None] + normal[:, None] * distances
+    monkeypatch.setattr(np.linalg, "solve", lambda *_: pytest.fail("dense KKT solve"))
+    result = sdfkit.tpms_sheet_distance(field, *pts, period, thickness, offset=offset)
+    np.testing.assert_allclose(result, abs(distances) - thickness / 2, rtol=0, atol=1e-13)
+
+
+def test_tpms_periodic_grid_and_warped_grid_match_point_queries():
+    axis = np.linspace(-.02, .02, 17)
+    grid = np.meshgrid(axis, axis, axis, indexing="ij")
+    for shift in (0., .0001):
+        grid[1][12, 13, 14] += shift
+        options = dict(period=.02, thickness=.003, offset=.05, phase=(.07, .13, .21))
+        expected = sdfkit.tpms_sheet_distance("gyroid", *(a.ravel() for a in grid), **options)
+        got = sdfkit.tpms_sheet_distance("gyroid", *grid, **options)
+        np.testing.assert_allclose(got.ravel(), expected, rtol=0, atol=1e-13)
+
+
+def test_kkt_step_handles_singular_hessian_and_focal_point():
+    # The first A is singular but the full KKT matrix is invertible.
+    # In the second system a tangent direction has zero curvature.
+    delta = np.array([[.1, .2, .3], [.3, .4, .5]]).T
+    g = np.array([[1., 0., 0.], [0., 1., 0.]]).T
+    h = np.zeros((6, 2))
+    h[0] = -1
+    step = sdfkit._tpms_kkt_step(delta, np.ones(2), g, h, np.array([.2, .3]))
+    np.testing.assert_allclose(np.array(step).T, [[.2, .2, .3, 1.1], [0, .3, .5, 1.1]], atol=1e-15)
+
+
 def test_tpms_unit_cell_genus_constants():
     """Verify crystallographic primitive vs conventional cubic cell genus constants."""
     p = sdfkit.tpms_unit_cell_genus("schwarz_p")

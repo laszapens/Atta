@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Atta v1.3.5 ("gauss-core") ultra-compact 4-tool MCP & agent surface.
+"""Atta v1.3.6 ("gauss-core") ultra-compact 4-tool MCP & agent surface.
 
 Default ``core`` profile exposes exactly 4 tools (< 4,200 JSON chars total):
 ``atta_model``, ``atta_inspect``, ``atta_deliver``, ``atta_module``.

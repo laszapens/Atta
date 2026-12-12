@@ -15,7 +15,7 @@ Supported entities
 * ``circle`` — ``{id, type:"circle", center, radius, fixed_radius?:bool, construction?:bool, tag?:str}``
 * ``arc``    — ``{id, type:"arc", center, p1, p2, radius?:float, cw?:bool, construction?:bool, tag?:str}``
 
-Supported constraints (20 industrial 2D types)
+Supported constraints (including fix)
 ----------------------------------------------
 ``fix``, ``coincident``, ``horizontal``, ``vertical``, ``distance``,
 ``distance_x``, ``distance_y``, ``length``, ``radius``, ``diameter``,
@@ -34,6 +34,7 @@ from typing import Any
 
 import numpy as np
 
+from ._constraint_graph import conflict_scores, edge_blocks, minimal_conflict, rank_svd
 from .errors import AttaError
 
 SCHEMA = "atta.sketch2d/v1"
@@ -98,7 +99,6 @@ class _VarSlot:
     fixed: bool = False
     lb: float = -np.inf
     ub: float = np.inf
-    free_idx: int = -1
 
 
 @dataclass
@@ -139,13 +139,185 @@ class _ArcRec:
 
 
 @dataclass
+class _Equation:
+    op: str
+    cols: tuple[int, ...]
+    params: tuple[float, ...] = ()
+
+
+@dataclass
 class _ConstraintTerm:
     id: str
     ctype: str
-    nrows: int
-    touched_vars: tuple[int, ...]
-    eval_fn: Any
+    equations: list[_Equation]
     user_index: int  # -1 for intrinsic arc radius constraints
+
+    @property
+    def nrows(self):
+        return len(self.equations)
+
+
+def _xy(point):
+    return point.x_var, point.y_var
+
+
+def _linear(cols, weights, value=0.):
+    return _Equation("linear", tuple(cols), (*weights, value))
+
+
+def _radius_row(a, b, radius):
+    return _Equation("length", (*_xy(a), *_xy(b), radius), (-1., 0.))
+
+
+def _dot(a, b):
+    return np.einsum("ij,ij->i", a, b)
+
+
+def _perp(v):
+    return np.column_stack((-v[:, 1], v[:, 0]))
+
+
+def _length(v):
+    n = np.sqrt(_dot(v, v) + 1e-24)
+    return n, v / n[:, None]
+
+
+class _SketchEquations:
+    """Batch rows by primitive and arity. Scatter local partials into CSR.
+
+    Repeated indices are intentional, e.g. two lines sharing a point.
+    Summing their contributions in CSR implements the chain rule.
+    """
+
+    def __init__(self, terms, slots, scale):
+        self.scale = scale
+        self.free = np.array([i for i, v in enumerate(slots) if not v.fixed], dtype=int)
+        self.shape = (sum(t.nrows for t in terms), len(slots))
+        groups = {}
+        indices = []
+        for term in terms:
+            for eq in term.equations:
+                key = (eq.op, len(eq.cols))
+                groups.setdefault(key, []).append((len(indices), eq.cols, eq.params))
+                indices.append(eq.cols)
+        self.indptr = np.cumsum([0] + [len(c) for c in indices])
+        self.indices = np.array([i for row in indices for i in row], dtype=int)
+        self.groups = []
+        for (op, width), entries in groups.items():
+            rows, cols, params = zip(*entries)
+            rows = np.asarray(rows)
+            positions = self.indptr[rows, None] + np.arange(width)
+            self.groups.append((op, rows, np.asarray(cols), np.asarray(params), positions))
+
+    def evaluate(self, vals, *, full=False):
+        from scipy.sparse import csr_matrix
+
+        residual = np.empty(self.shape[0])
+        data = np.empty(len(self.indices))
+        for op, rows, cols, p, pos in self.groups:
+            v = vals[cols]
+            if op == "linear":
+                g = p[:, :-1]
+                r = _dot(v, g) - p[:, -1]
+            elif op == "length":
+                n, u = _length(v[:, 2:4] - v[:, :2])
+                r = n + _dot(v[:, 4:], p[:, :-1]) - p[:, -1]
+                g = np.hstack((-u, u, p[:, :-1]))
+            elif op == "equal":
+                n1, u1 = _length(v[:, 2:4] - v[:, :2])
+                n2, u2 = _length(v[:, 6:8] - v[:, 4:6])
+                r = n1 - n2
+                g = np.hstack((-u1, u1, u2, -u2))
+            elif op == "angle":
+                # Period pi for unoriented parallel/perpendicular, 2pi for a dimension.
+                d = v[:, 2:4] - v[:, :2]
+                a = np.arctan2(d[:, 1], d[:, 0])
+                ga = _perp(d) / np.maximum(_dot(d, d), 1e-24)[:, None]
+                if v.shape[1] == 8:
+                    e = v[:, 6:8] - v[:, 4:6]
+                    a = np.arctan2(e[:, 1], e[:, 0]) - a
+                    gb = _perp(e) / np.maximum(_dot(e, e), 1e-24)[:, None]
+                    g = np.hstack((ga, -ga, -gb, gb))
+                else:
+                    g = np.hstack((-ga, ga))
+                err = a - p[:, 0]
+                r = self.scale * (err - p[:, 1] * np.rint(err / p[:, 1]))
+                g *= self.scale
+            else:
+                # Project a linear combination of points onto a unit line or
+                # its normal. d(unit(d))/dd = (I - u u.T) / |d|.
+                n, u = _length(v[:, 2:4] - v[:, :2])
+                w = (v[:, 4:6] * p[:, 0:1] + v[:, 6:8] * p[:, 1:2]
+                     + v[:, 8:10] * p[:, 2:3])
+                axis = _perp(u) if op == "normal" else u
+                r = _dot(w, axis) + _dot(v[:, 10:], p[:, 3:-1]) - p[:, -1]
+                dw = -_perp(w) if op == "normal" else w
+                gd = (dw - _dot(dw, u)[:, None] * u) / n[:, None]
+                g = np.hstack((-gd, gd, axis * p[:, 0:1], axis * p[:, 1:2],
+                               axis * p[:, 2:3], p[:, 3:-1]))
+            residual[rows] = r
+            data[pos] = g
+        J = csr_matrix((data, self.indices.copy(), self.indptr.copy()), shape=self.shape)
+        J.sum_duplicates()
+        J.eliminate_zeros()
+        return residual, J if full else J[:, self.free]
+
+
+def _damped_solve(eq, base, x0, lb, ub, residual, jac, tol, budget):
+    """Try a few interior LM steps with the same displacement prior as TRF.
+
+    Return only a converged solution. A bound, a stalled model, or a poorly
+    conditioned normal system leaves the original seed intact for TRF.
+    """
+    if budget < 2 or np.any(x0 <= lb) or np.any(x0 >= ub):
+        return None, 0
+    dense = len(x0) <= 96 and jac.shape[0] * len(x0) <= 262144
+    if dense:
+        from scipy.linalg import cho_factor, cho_solve
+    else:
+        from scipy.sparse.linalg import spsolve
+
+    x = x0
+    cost = residual @ residual
+    damping = 1e-6
+    goal = min(1e-9, tol * 1e-3)
+    for step in range(min(12, budget - 1)):
+        J = jac.toarray() if dense else jac
+        normal = J.T @ J
+        rhs = -(J.T @ residual + 1e-12 * (x - x0))
+        if not np.isfinite(rhs).all() or not rhs.any():
+            return None, step
+        # Isotropic damping selects a minimum-norm step in free directions.
+        diag = normal.diagonal()
+        mu = max(1., float(diag.max())) * damping + 1e-12
+        try:
+            if dense:
+                normal.flat[::len(x) + 1] += mu
+                delta = cho_solve(cho_factor(normal, check_finite=False), rhs,
+                                  check_finite=False)
+            else:
+                normal.setdiag(diag + mu)
+                delta = spsolve(normal, rhs)
+        except np.linalg.LinAlgError:
+            return None, step
+        trial = x + delta
+        if not np.isfinite(trial).all() or np.any(trial <= lb) or np.any(trial >= ub):
+            return None, step
+        vals = base.copy()
+        vals[eq.free] = trial
+        r, candidate = eq.evaluate(vals)
+        if np.max(np.abs(r)) <= goal:
+            return (vals, r), step + 1
+        offset = trial - x0
+        next_cost = r @ r + 1e-12 * (offset @ offset)
+        if next_cost < cost * (1. - 1e-10):
+            x, residual, jac, cost = trial, r, candidate, next_cost
+            damping = max(1e-12, damping * .1)
+        elif next_cost >= cost * (1. + 1e-10) and damping < .01:
+            damping *= 10.
+        else:
+            return None, step + 1
+    return None, step + 1
 
 
 class _SketchSystem:
@@ -351,53 +523,44 @@ class _SketchSystem:
         else:
             self.l_ref = 20.0
 
-        # Intrinsic arc endpoint-on-circle constraints: |p1 - c| = r and |p2 - c| = r
-        for aid, arc in self.arcs.items():
-            pc = self.points[arc.center]
-            p1 = self.points[arc.p1]
-            p2 = self.points[arc.p2]
-            rv = arc.r_var
-            t_vars = tuple(sorted({pc.x_var, pc.y_var, p1.x_var, p1.y_var, p2.x_var, p2.y_var, rv}))
-
-            def _arc_res(vals: np.ndarray, pc=pc, p1=p1, p2=p2, rv=rv) -> np.ndarray:
-                cx, cy = vals[pc.x_var], vals[pc.y_var]
-                r = vals[rv]
-                d1 = math.hypot(vals[p1.x_var] - cx, vals[p1.y_var] - cy)
-                d2 = math.hypot(vals[p2.x_var] - cx, vals[p2.y_var] - cy)
-                return np.array([d1 - r, d2 - r], dtype=np.float64)
-
-            self.terms.append(_ConstraintTerm(
-                id=f"_arc_radius:{aid}",
-                ctype="_arc_intrinsic",
-                nrows=2,
-                touched_vars=t_vars,
-                eval_fn=_arc_res,
-                user_index=-1,
-            ))
-
-        # Parse user constraints
+        # Fixes are substitutions. Keep their rows for the receipt and for
+        # conflicting duplicate targets, but never overwrite a previous pin.
+        self.pinned = set()
         raw_cons = sketch.get("constraints") or []
         if not isinstance(raw_cons, (list, tuple)):
             raise AttaError("bad_sketch", "sketch.constraints must be a list",
                             path="sketch.constraints", fix="pass a list of constraint dicts")
-
         for ci, con in enumerate(raw_cons):
             if not isinstance(con, Mapping):
                 raise AttaError("bad_sketch", f"constraints[{ci}] must be an object",
                                 path=f"sketch.constraints[{ci}]",
                                 fix='use {"type":"length","entity":"l0","value":40}')
-            raw_dict = dict(con)
-            self.raw_constraints.append(raw_dict)
-            term = self._build_constraint_term(raw_dict, ci, init_vals)
-            if term is not None:
-                self.terms.append(term)
-
-        # Assign free variable indices
-        fidx = 0
-        for slot in self.vars:
-            if not slot.fixed:
-                slot.free_idx = fidx
-                fidx += 1
+            self.raw_constraints.append(dict(con))
+        for aid, arc in self.arcs.items():
+            rows = [_radius_row(self.points[arc.center], self.points[pt], arc.r_var)
+                    for pt in (arc.p1, arc.p2)]
+            self.terms.append(_ConstraintTerm(f"_arc_radius:{aid}", "_arc_intrinsic", rows, -1))
+        user_terms = {}
+        # A driving dimension decides which member contains the other
+        # when equal initial radii would make internal tangency ambiguous.
+        self.radius_targets = {}
+        for con in self.raw_constraints:
+            raw = str(con.get("type") or con.get("op") or "").strip().lower()
+            kind = _CONSTRAINT_ALIASES.get(raw, raw)
+            if kind in ("radius", "diameter"):
+                target = float(con.get("value", con.get("value_mm")))
+                self.radius_targets[con.get("entity", con.get("a"))] = target / (2 if kind == "diameter" else 1)
+        for fix_pass in (True, False):
+            for ci, con in enumerate(self.raw_constraints):
+                raw = str(con.get("type") or con.get("op") or "").strip().lower()
+                kind = _CONSTRAINT_ALIASES.get(raw, raw)
+                if (kind == "fix") != fix_pass:
+                    continue
+                cid = str(con.get("id") or f"c{ci}_{kind}")
+                rows = self._constraint_rows(con, ci, kind)
+                user_terms[ci] = _ConstraintTerm(cid, kind, rows, ci)
+        self.terms.extend(user_terms[i] for i in range(len(user_terms)))
+        self.equations = _SketchEquations(self.terms, self.vars, self.l_ref)
 
     def _line_pts(self, lid: str, path: str) -> tuple[_PointRec, _PointRec]:
         if lid not in self.lines:
@@ -417,404 +580,150 @@ class _SketchSystem:
                         path=path,
                         fix="use one of: " + ", ".join(sorted(list(self.circles) + list(self.arcs))))
 
-    def _build_constraint_term(
-        self, con: dict[str, Any], ci: int, init_vals: np.ndarray
-    ) -> _ConstraintTerm | None:
-        cpath = f"sketch.constraints[{ci}]"
-        raw_t = str(con.get("type") or con.get("op") or "").strip().lower()
-        ctype = _CONSTRAINT_ALIASES.get(raw_t, raw_t)
-        cid = str(con.get("id") or f"c{ci}_{ctype}")
-        if ctype not in CONSTRAINT_TYPES:
-            raise AttaError("bad_constraint", f"unknown sketch constraint type {raw_t!r}",
-                            path=f"{cpath}.type",
-                            fix="use one of: " + ", ".join(CONSTRAINT_TYPES))
-        L = self.l_ref
+    def _constraint_rows(self, con, ci, kind):
+        path = f"sketch.constraints[{ci}]"
 
-        if ctype == "fix":
-            target = con.get("entity", con.get("point", con.get("a")))
-            if isinstance(target, str) and (target in self.circles or target in self.arcs) and ("radius" in con or "r" in con):
-                pc, rv, _ = self._circle_or_arc(target, f"{cpath}.entity")
-                r_val = float(con.get("radius", con.get("r")))
-                touched = (rv,)
-                return _ConstraintTerm(cid, ctype, 1, touched,
-                                       lambda vals, rv=rv, r_val=r_val: np.array([vals[rv] - r_val]), ci)
-            pid = self._resolve_point_id(target, f"{cpath}.entity")
-            pr = self.points[pid]
-            has_x = "x" in con and con["x"] is not None
-            has_y = "y" in con and con["y"] is not None
-            at = con.get("at") or con.get("xy")
-            if at is not None and isinstance(at, (list, tuple, np.ndarray)) and len(at) == 2:
-                tx, ty = float(at[0]), float(at[1])
-                return _ConstraintTerm(
-                    cid, ctype, 2, (pr.x_var, pr.y_var),
-                    lambda vals, pr=pr, tx=tx, ty=ty: np.array([vals[pr.x_var] - tx, vals[pr.y_var] - ty]), ci,
-                )
-            if has_x and not has_y:
-                tx = float(con["x"])
-                return _ConstraintTerm(cid, ctype, 1, (pr.x_var,),
-                                       lambda vals, pr=pr, tx=tx: np.array([vals[pr.x_var] - tx]), ci)
-            if has_y and not has_x:
-                ty = float(con["y"])
-                return _ConstraintTerm(cid, ctype, 1, (pr.y_var,),
-                                       lambda vals, pr=pr, ty=ty: np.array([vals[pr.y_var] - ty]), ci)
-            tx = float(con["x"]) if has_x else float(init_vals[pr.x_var])
-            ty = float(con["y"]) if has_y else float(init_vals[pr.y_var])
-            return _ConstraintTerm(
-                cid, ctype, 2, (pr.x_var, pr.y_var),
-                lambda vals, pr=pr, tx=tx, ty=ty: np.array([vals[pr.x_var] - tx, vals[pr.y_var] - ty]), ci,
-            )
+        def point(ref):
+            return self.points[self._resolve_point_id(ref, path)]
 
-        if ctype == "coincident":
-            pa = self.points[self._resolve_point_id(con.get("a", con.get("p1")), f"{cpath}.a")]
-            pb = self.points[self._resolve_point_id(con.get("b", con.get("p2")), f"{cpath}.b")]
-            tv = tuple(sorted({pa.x_var, pa.y_var, pb.x_var, pb.y_var}))
-            return _ConstraintTerm(
-                cid, ctype, 2, tv,
-                lambda vals, pa=pa, pb=pb: np.array([vals[pb.x_var] - vals[pa.x_var],
-                                                     vals[pb.y_var] - vals[pa.y_var]]), ci,
-            )
+        def line(ref):
+            return self._line_pts(str(ref), path)
 
-        if ctype in ("horizontal", "vertical"):
-            ent = con.get("entity", con.get("line"))
-            if isinstance(ent, str) and ent in self.lines:
-                pa, pb = self._line_pts(ent, f"{cpath}.entity")
+        def circle(ref):
+            return self._circle_or_arc(str(ref), path)
+
+        def delta(a, b):
+            return self.vars[b].value - self.vars[a].value
+
+        def project(ab, c, d, e, weights, *, normal=True, target=0., radius=None):
+            cols = (*_xy(ab[0]), *_xy(ab[1]), *_xy(c), *_xy(d), *_xy(e))
+            return _Equation("normal" if normal else "dot", cols + (() if radius is None else (radius,)),
+                             (*weights, target) if radius is None else (*weights, -target, 0.))
+
+        def point_line(pt, ab, target, signed=True, radius=None):
+            a, b = ab
+            if not signed:
+                # Freeze a side, including the deterministic +normal branch
+                # when a line passes exactly through the centre.
+                cross = (delta(a.x_var, b.x_var) * delta(a.y_var, pt.y_var)
+                         - delta(a.y_var, b.y_var) * delta(a.x_var, pt.x_var))
+                target = -abs(target) if cross < 0 else abs(target)
+            return project(ab, pt, a, a, (1., -1., 0.), target=target, radius=radius)
+
+        def midpoint(pt, a, b):
+            return [_linear((i, j, k), (1., -.5, -.5)) for i, j, k in zip(_xy(pt), _xy(a), _xy(b))]
+
+        a = con.get("a", con.get("p1"))
+        b = con.get("b", con.get("p2"))
+        entity = con.get("entity", con.get("line"))
+        value = con.get("value", con.get("value_mm"))
+        if kind == "fix":
+            ref = con.get("entity", con.get("point", a))
+            if isinstance(ref, str) and (ref in self.circles or ref in self.arcs) and (
+                    "radius" in con or "r" in con):
+                targets = [(circle(ref)[1], float(con.get("radius", con.get("r"))))]
             else:
-                pa = self.points[self._resolve_point_id(con.get("a", con.get("p1")), f"{cpath}.a")]
-                pb = self.points[self._resolve_point_id(con.get("b", con.get("p2")), f"{cpath}.b")]
-            if ctype == "horizontal":
-                tv = tuple(sorted({pa.y_var, pb.y_var}))
-                return _ConstraintTerm(cid, ctype, 1, tv,
-                                       lambda vals, pa=pa, pb=pb: np.array([vals[pb.y_var] - vals[pa.y_var]]), ci)
-            tv = tuple(sorted({pa.x_var, pb.x_var}))
-            return _ConstraintTerm(cid, ctype, 1, tv,
-                                   lambda vals, pa=pa, pb=pb: np.array([vals[pb.x_var] - vals[pa.x_var]]), ci)
+                xy = _xy(point(ref))
+                at = con.get("at", con.get("xy"))
+                if at is not None:
+                    targets = list(zip(xy, map(float, at), strict=True))
+                else:
+                    targets = [(v, float(con[axis])) for v, axis in zip(xy, "xy")
+                               if con.get(axis) is not None]
+                    if not targets:
+                        targets = [(v, self.vars[v].value) for v in xy]
+            for vi, val in targets:
+                slot = self.vars[vi]
+                if not math.isfinite(val) or val < slot.lb or val > slot.ub:
+                    raise AttaError("bad_constraint", "invalid fix target", path=path,
+                                    fix="use finite coordinates and a positive radius")
+                if not slot.fixed:
+                    self.pinned.add(vi)
+                    slot.fixed, slot.value = True, val
+            return [_linear((vi,), (1.,), val) for vi, val in targets]
 
-        if ctype in ("distance_x", "distance_y"):
-            ent = con.get("entity", con.get("line"))
-            if isinstance(ent, str) and ent in self.lines:
-                pa, pb = self._line_pts(ent, f"{cpath}.entity")
+        if kind in ("coincident", "concentric"):
+            return [_linear((i, j), (-1., 1.)) for i, j in zip(_xy(point(a)), _xy(point(b)))]
+        if kind in ("horizontal", "vertical", "distance_x", "distance_y"):
+            pa, pb = line(entity) if isinstance(entity, str) and entity in self.lines else (point(a), point(b))
+            k = 1 if kind in ("horizontal", "distance_y") else 0
+            i, j = _xy(pa)[k], _xy(pb)[k]
+            target = float(value or 0.) if kind.startswith("distance") else 0.
+            if not con.get("signed", True):
+                target = -abs(target) if delta(i, j) < 0 else abs(target)
+            return [_linear((i, j), (-1., 1.), target)]
+        if kind in ("length", "distance"):
+            if kind == "length":
+                pa, pb = line(entity or a)
             else:
-                pa = self.points[self._resolve_point_id(con.get("a", con.get("p1")), f"{cpath}.a")]
-                pb = self.points[self._resolve_point_id(con.get("b", con.get("p2")), f"{cpath}.b")]
-            val = float(con.get("value", con.get("value_mm", 0.0)))
-            signed = bool(con.get("signed", True))
-            if ctype == "distance_x":
-                tv = tuple(sorted({pa.x_var, pb.x_var}))
-                if signed:
-                    return _ConstraintTerm(cid, ctype, 1, tv,
-                                           lambda vals, pa=pa, pb=pb, val=val: np.array([(vals[pb.x_var] - vals[pa.x_var]) - val]), ci)
-                return _ConstraintTerm(cid, ctype, 1, tv,
-                                       lambda vals, pa=pa, pb=pb, val=val: np.array([abs(vals[pb.x_var] - vals[pa.x_var]) - abs(val)]), ci)
-            tv = tuple(sorted({pa.y_var, pb.y_var}))
-            if signed:
-                return _ConstraintTerm(cid, ctype, 1, tv,
-                                       lambda vals, pa=pa, pb=pb, val=val: np.array([(vals[pb.y_var] - vals[pa.y_var]) - val]), ci)
-            return _ConstraintTerm(cid, ctype, 1, tv,
-                                   lambda vals, pa=pa, pb=pb, val=val: np.array([abs(vals[pb.y_var] - vals[pa.y_var]) - abs(val)]), ci)
-
-        if ctype == "length":
-            lid = str(con.get("entity", con.get("line", con.get("a", ""))))
-            pa, pb = self._line_pts(lid, f"{cpath}.entity")
-            val = float(con.get("value", con.get("value_mm")))
-            tv = tuple(sorted({pa.x_var, pa.y_var, pb.x_var, pb.y_var}))
-            return _ConstraintTerm(
-                cid, ctype, 1, tv,
-                lambda vals, pa=pa, pb=pb, val=val: np.array([
-                    math.hypot(vals[pb.x_var] - vals[pa.x_var], vals[pb.y_var] - vals[pa.y_var]) - val
-                ]), ci,
-            )
-
-        if ctype == "distance":
-            val = float(con.get("value", con.get("value_mm")))
-            a_ref = con.get("a", con.get("point", con.get("p1")))
-            b_ref = con.get("b", con.get("line", con.get("p2")))
-            # Point-to-line distance if one side is a line
-            if isinstance(b_ref, str) and b_ref in self.lines:
-                pt = self.points[self._resolve_point_id(a_ref, f"{cpath}.a")]
-                la, lb = self._line_pts(b_ref, f"{cpath}.b")
-                signed = bool(con.get("signed", False))
-                tv = tuple(sorted({pt.x_var, pt.y_var, la.x_var, la.y_var, lb.x_var, lb.y_var}))
-
-                def _pt_line_dist(vals, pt=pt, la=la, lb=lb, val=val, signed=signed):
-                    dx = vals[lb.x_var] - vals[la.x_var]
-                    dy = vals[lb.y_var] - vals[la.y_var]
-                    ln = max(math.hypot(dx, dy), 1e-12)
-                    s = ((vals[pt.x_var] - vals[la.x_var]) * (-dy) + (vals[pt.y_var] - vals[la.y_var]) * dx) / ln
-                    if signed or abs(val) < 1e-12:
-                        return np.array([s - val])
-                    return np.array([math.sqrt(s * s + 1e-24) - abs(val)])
-
-                return _ConstraintTerm(cid, ctype, 1, tv, _pt_line_dist, ci)
-            if isinstance(a_ref, str) and a_ref in self.lines:
-                pt = self.points[self._resolve_point_id(b_ref, f"{cpath}.b")]
-                la, lb = self._line_pts(a_ref, f"{cpath}.a")
-                signed = bool(con.get("signed", False))
-                tv = tuple(sorted({pt.x_var, pt.y_var, la.x_var, la.y_var, lb.x_var, lb.y_var}))
-
-                def _line_pt_dist(vals, pt=pt, la=la, lb=lb, val=val, signed=signed):
-                    dx = vals[lb.x_var] - vals[la.x_var]
-                    dy = vals[lb.y_var] - vals[la.y_var]
-                    ln = max(math.hypot(dx, dy), 1e-12)
-                    s = ((vals[pt.x_var] - vals[la.x_var]) * (-dy) + (vals[pt.y_var] - vals[la.y_var]) * dx) / ln
-                    if signed or abs(val) < 1e-12:
-                        return np.array([s - val])
-                    return np.array([math.sqrt(s * s + 1e-24) - abs(val)])
-
-                return _ConstraintTerm(cid, ctype, 1, tv, _line_pt_dist, ci)
-            pa = self.points[self._resolve_point_id(a_ref, f"{cpath}.a")]
-            pb = self.points[self._resolve_point_id(b_ref, f"{cpath}.b")]
-            tv = tuple(sorted({pa.x_var, pa.y_var, pb.x_var, pb.y_var}))
-            return _ConstraintTerm(
-                cid, ctype, 1, tv,
-                lambda vals, pa=pa, pb=pb, val=val: np.array([
-                    math.hypot(vals[pb.x_var] - vals[pa.x_var], vals[pb.y_var] - vals[pa.y_var]) - val
-                ]), ci,
-            )
-
-        if ctype in ("radius", "diameter"):
-            eid = str(con.get("entity", con.get("a", "")))
-            _, rv, _ = self._circle_or_arc(eid, f"{cpath}.entity")
-            val = float(con.get("value", con.get("value_mm")))
-            target_r = val * 0.5 if ctype == "diameter" else val
-            return _ConstraintTerm(cid, ctype, 1, (rv,),
-                                   lambda vals, rv=rv, target_r=target_r: np.array([vals[rv] - target_r]), ci)
-
-        if ctype in ("parallel", "perpendicular"):
-            la1, la2 = self._line_pts(str(con.get("a", "")), f"{cpath}.a")
-            lb1, lb2 = self._line_pts(str(con.get("b", "")), f"{cpath}.b")
-            tv = tuple(sorted({la1.x_var, la1.y_var, la2.x_var, la2.y_var,
-                               lb1.x_var, lb1.y_var, lb2.x_var, lb2.y_var}))
-            if ctype == "parallel":
-                def _par(vals, la1=la1, la2=la2, lb1=lb1, lb2=lb2, L=L):
-                    dx1, dy1 = vals[la2.x_var] - vals[la1.x_var], vals[la2.y_var] - vals[la1.y_var]
-                    dx2, dy2 = vals[lb2.x_var] - vals[lb1.x_var], vals[lb2.y_var] - vals[lb1.y_var]
-                    n1, n2 = max(math.hypot(dx1, dy1), 1e-12), max(math.hypot(dx2, dy2), 1e-12)
-                    return np.array([L * (dx1 * dy2 - dy1 * dx2) / (n1 * n2)])
-                return _ConstraintTerm(cid, ctype, 1, tv, _par, ci)
-
-            def _perp(vals, la1=la1, la2=la2, lb1=lb1, lb2=lb2, L=L):
-                dx1, dy1 = vals[la2.x_var] - vals[la1.x_var], vals[la2.y_var] - vals[la1.y_var]
-                dx2, dy2 = vals[lb2.x_var] - vals[lb1.x_var], vals[lb2.y_var] - vals[lb1.y_var]
-                n1, n2 = max(math.hypot(dx1, dy1), 1e-12), max(math.hypot(dx2, dy2), 1e-12)
-                return np.array([L * (dx1 * dx2 + dy1 * dy2) / (n1 * n2)])
-            return _ConstraintTerm(cid, ctype, 1, tv, _perp, ci)
-
-        if ctype == "angle":
-            target_rad = math.radians(float(con.get("value_deg", con.get("value", 0.0))))
-            a_id = str(con.get("a", con.get("entity", "")))
-            la1, la2 = self._line_pts(a_id, f"{cpath}.a")
-            b_raw = con.get("b")
-            if b_raw is None:
-                # Angle of line `a` relative to +X axis
-                tv = tuple(sorted({la1.x_var, la1.y_var, la2.x_var, la2.y_var}))
-                def _ang1(vals, la1=la1, la2=la2, target_rad=target_rad, L=L):
-                    dx = vals[la2.x_var] - vals[la1.x_var]
-                    dy = vals[la2.y_var] - vals[la1.y_var]
-                    th = math.atan2(dy, dx)
-                    err = math.atan2(math.sin(th - target_rad), math.cos(th - target_rad))
-                    return np.array([L * err])
-                return _ConstraintTerm(cid, ctype, 1, tv, _ang1, ci)
-            lb1, lb2 = self._line_pts(str(b_raw), f"{cpath}.b")
-            tv = tuple(sorted({la1.x_var, la1.y_var, la2.x_var, la2.y_var,
-                               lb1.x_var, lb1.y_var, lb2.x_var, lb2.y_var}))
-            def _ang2(vals, la1=la1, la2=la2, lb1=lb1, lb2=lb2, target_rad=target_rad, L=L):
-                dx1, dy1 = vals[la2.x_var] - vals[la1.x_var], vals[la2.y_var] - vals[la1.y_var]
-                dx2, dy2 = vals[lb2.x_var] - vals[lb1.x_var], vals[lb2.y_var] - vals[lb1.y_var]
-                th = math.atan2(dx1 * dy2 - dy1 * dx2, dx1 * dx2 + dy1 * dy2)
-                err = math.atan2(math.sin(th - target_rad), math.cos(th - target_rad))
-                return np.array([L * err])
-            return _ConstraintTerm(cid, ctype, 1, tv, _ang2, ci)
-
-        if ctype == "equal":
-            a_id = str(con.get("a", ""))
-            b_id = str(con.get("b", ""))
-            if a_id in self.lines and b_id in self.lines:
-                la1, la2 = self._line_pts(a_id, f"{cpath}.a")
-                lb1, lb2 = self._line_pts(b_id, f"{cpath}.b")
-                tv = tuple(sorted({la1.x_var, la1.y_var, la2.x_var, la2.y_var,
-                                   lb1.x_var, lb1.y_var, lb2.x_var, lb2.y_var}))
-                return _ConstraintTerm(
-                    cid, ctype, 1, tv,
-                    lambda vals, la1=la1, la2=la2, lb1=lb1, lb2=lb2: np.array([
-                        math.hypot(vals[la2.x_var] - vals[la1.x_var], vals[la2.y_var] - vals[la1.y_var])
-                        - math.hypot(vals[lb2.x_var] - vals[lb1.x_var], vals[lb2.y_var] - vals[lb1.y_var])
-                    ]), ci,
-                )
-            _, rva, _ = self._circle_or_arc(a_id, f"{cpath}.a")
-            _, rvb, _ = self._circle_or_arc(b_id, f"{cpath}.b")
-            tv = tuple(sorted({rva, rvb}))
-            return _ConstraintTerm(cid, ctype, 1, tv,
-                                   lambda vals, rva=rva, rvb=rvb: np.array([vals[rva] - vals[rvb]]), ci)
-
-        if ctype == "concentric":
-            pa = self.points[self._resolve_point_id(con.get("a"), f"{cpath}.a")]
-            pb = self.points[self._resolve_point_id(con.get("b"), f"{cpath}.b")]
-            tv = tuple(sorted({pa.x_var, pa.y_var, pb.x_var, pb.y_var}))
-            return _ConstraintTerm(
-                cid, ctype, 2, tv,
-                lambda vals, pa=pa, pb=pb: np.array([vals[pb.x_var] - vals[pa.x_var],
-                                                     vals[pb.y_var] - vals[pa.y_var]]), ci,
-            )
-
-        if ctype == "tangent":
-            a_id = str(con.get("a", ""))
-            b_id = str(con.get("b", ""))
-            a_is_line = a_id in self.lines
-            b_is_line = b_id in self.lines
-            if a_is_line ^ b_is_line:
-                lid = a_id if a_is_line else b_id
-                cid_ent = b_id if a_is_line else a_id
-                la1, la2 = self._line_pts(lid, f"{cpath}.a")
-                pc, rv, arc_rec = self._circle_or_arc(cid_ent, f"{cpath}.b")
-                # Check if line and arc share a common endpoint -> smooth radial-perpendicular tangency
-                shared_pt: _PointRec | None = None
-                if arc_rec is not None:
-                    ln_rec = self.lines[lid]
-                    shared_ids = {ln_rec.p1, ln_rec.p2} & {arc_rec.p1, arc_rec.p2}
-                    if shared_ids:
-                        shared_pt = self.points[next(iter(shared_ids))]
-                if shared_pt is not None:
-                    tv = tuple(sorted({la1.x_var, la1.y_var, la2.x_var, la2.y_var,
-                                       pc.x_var, pc.y_var, shared_pt.x_var, shared_pt.y_var}))
-                    def _tan_shared(vals, la1=la1, la2=la2, pc=pc, sp=shared_pt):
-                        dx = vals[la2.x_var] - vals[la1.x_var]
-                        dy = vals[la2.y_var] - vals[la1.y_var]
-                        ln = max(math.hypot(dx, dy), 1e-12)
-                        rx = vals[sp.x_var] - vals[pc.x_var]
-                        ry = vals[sp.y_var] - vals[pc.y_var]
-                        return np.array([(rx * dx + ry * dy) / ln])
-                    return _ConstraintTerm(cid, ctype, 1, tv, _tan_shared, ci)
-
-                tv = tuple(sorted({la1.x_var, la1.y_var, la2.x_var, la2.y_var,
-                                   pc.x_var, pc.y_var, rv}))
-                def _tan_lc(vals, la1=la1, la2=la2, pc=pc, rv=rv):
-                    dx = vals[la2.x_var] - vals[la1.x_var]
-                    dy = vals[la2.y_var] - vals[la1.y_var]
-                    ln = max(math.hypot(dx, dy), 1e-12)
-                    s = ((vals[pc.x_var] - vals[la1.x_var]) * (-dy)
-                         + (vals[pc.y_var] - vals[la1.y_var]) * dx) / ln
-                    return np.array([math.sqrt(s * s + 1e-24) - vals[rv]])
-                return _ConstraintTerm(cid, ctype, 1, tv, _tan_lc, ci)
-
-            # Circle/Arc to Circle/Arc tangency
-            pca, rva, _ = self._circle_or_arc(a_id, f"{cpath}.a")
-            pcb, rvb, _ = self._circle_or_arc(b_id, f"{cpath}.b")
+                a = con.get("a", con.get("point", a))
+                b = con.get("b", con.get("line", b))
+                for ref, other in ((b, a), (a, b)):
+                    if isinstance(ref, str) and ref in self.lines:
+                        return [point_line(point(other), line(ref), float(value), con.get("signed", False))]
+                pa, pb = point(a), point(b)
+            if float(value) == 0:
+                return [_linear((i, j), (-1., 1.)) for i, j in zip(_xy(pa), _xy(pb))]
+            return [_Equation("length", (*_xy(pa), *_xy(pb)), (float(value),))]
+        if kind in ("radius", "diameter"):
+            _, rv, _ = circle(entity or a)
+            return [_linear((rv,), (1.,), float(value) * (.5 if kind == "diameter" else 1.))]
+        if kind in ("parallel", "perpendicular", "angle", "equal", "collinear"):
+            if kind == "equal" and a not in self.lines:
+                return [_linear((circle(a)[1], circle(b)[1]), (1., -1.))]
+            ab = line(a or entity)
+            pts = ab + (() if kind == "angle" and b is None else line(b))
+            cols = tuple(i for pt in pts for i in _xy(pt))
+            if kind == "collinear":
+                return [point_line(pt, ab, 0.) for pt in pts[2:]]
+            if kind == "equal":
+                return [_Equation("equal", cols)]
+            angle = (math.radians(float(con.get("value_deg", value or 0.))) if kind == "angle"
+                     else math.pi / 2 if kind == "perpendicular" else 0.)
+            return [_Equation("angle", cols, (angle, math.tau if kind == "angle" else math.pi))]
+        if kind == "tangent":
+            if (a in self.lines) != (b in self.lines):
+                lid, cid = (a, b) if a in self.lines else (b, a)
+                ab = line(lid)
+                pc, rv, arc = circle(cid)
+                if arc:
+                    for pid in (arc.p1, arc.p2):
+                        if pid in (self.lines[lid].p1, self.lines[lid].p2):
+                            return [project(ab, self.points[pid], pc, pc, (1., -1., 0.), normal=False)]
+                return [point_line(pc, ab, 1., False, rv)]
+            ca, ra, _ = circle(a)
+            cb, rb, _ = circle(b)
             mode = str(con.get("mode", "auto")).strip().lower()
+            r1 = self.radius_targets.get(a, self.vars[ra].value)
+            r2 = self.radius_targets.get(b, self.vars[rb].value)
             if mode == "auto":
-                d0 = math.hypot(init_vals[pcb.x_var] - init_vals[pca.x_var],
-                                init_vals[pcb.y_var] - init_vals[pca.y_var])
-                r10, r20 = float(init_vals[rva]), float(init_vals[rvb])
-                mode = "internal" if abs(d0 - abs(r10 - r20)) < abs(d0 - (r10 + r20)) else "external"
-            tv = tuple(sorted({pca.x_var, pca.y_var, pcb.x_var, pcb.y_var, rva, rvb}))
+                dist = math.hypot(delta(ca.x_var, cb.x_var), delta(ca.y_var, cb.y_var))
+                mode = "internal" if abs(dist - abs(r1 - r2)) < abs(dist - r1 - r2) else "external"
+            weights = (-1., -1.)
             if mode == "internal":
-                def _tan_cc_in(vals, pca=pca, pcb=pcb, rva=rva, rvb=rvb):
-                    d = math.hypot(vals[pcb.x_var] - vals[pca.x_var], vals[pcb.y_var] - vals[pca.y_var])
-                    return np.array([d - abs(vals[rva] - vals[rvb])])
-                return _ConstraintTerm(cid, ctype, 1, tv, _tan_cc_in, ci)
-
-            def _tan_cc_ext(vals, pca=pca, pcb=pcb, rva=rva, rvb=rvb):
-                d = math.hypot(vals[pcb.x_var] - vals[pca.x_var], vals[pcb.y_var] - vals[pca.y_var])
-                return np.array([d - (vals[rva] + vals[rvb])])
-            return _ConstraintTerm(cid, ctype, 1, tv, _tan_cc_ext, ci)
-
-        if ctype == "point_on_line":
-            pt = self.points[self._resolve_point_id(con.get("point", con.get("a")), f"{cpath}.point")]
-            la, lb = self._line_pts(str(con.get("line", con.get("b", ""))), f"{cpath}.line")
-            tv = tuple(sorted({pt.x_var, pt.y_var, la.x_var, la.y_var, lb.x_var, lb.y_var}))
-            def _pol(vals, pt=pt, la=la, lb=lb):
-                dx = vals[lb.x_var] - vals[la.x_var]
-                dy = vals[lb.y_var] - vals[la.y_var]
-                ln = max(math.hypot(dx, dy), 1e-12)
-                return np.array([((vals[pt.x_var] - vals[la.x_var]) * (-dy)
-                                  + (vals[pt.y_var] - vals[la.y_var]) * dx) / ln])
-            return _ConstraintTerm(cid, ctype, 1, tv, _pol, ci)
-
-        if ctype == "point_on_circle":
-            pt = self.points[self._resolve_point_id(con.get("point", con.get("a")), f"{cpath}.point")]
-            pc, rv, _ = self._circle_or_arc(str(con.get("circle", con.get("entity", con.get("b", "")))),
-                                            f"{cpath}.circle")
-            tv = tuple(sorted({pt.x_var, pt.y_var, pc.x_var, pc.y_var, rv}))
-            return _ConstraintTerm(
-                cid, ctype, 1, tv,
-                lambda vals, pt=pt, pc=pc, rv=rv: np.array([
-                    math.hypot(vals[pt.x_var] - vals[pc.x_var], vals[pt.y_var] - vals[pc.y_var]) - vals[rv]
-                ]), ci,
-            )
-
-        if ctype == "midpoint":
-            pt = self.points[self._resolve_point_id(con.get("point", con.get("a")), f"{cpath}.point")]
-            la, lb = self._line_pts(str(con.get("line", con.get("b", ""))), f"{cpath}.line")
-            tv = tuple(sorted({pt.x_var, pt.y_var, la.x_var, la.y_var, lb.x_var, lb.y_var}))
-            return _ConstraintTerm(
-                cid, ctype, 2, tv,
-                lambda vals, pt=pt, la=la, lb=lb: np.array([
-                    vals[pt.x_var] - 0.5 * (vals[la.x_var] + vals[lb.x_var]),
-                    vals[pt.y_var] - 0.5 * (vals[la.y_var] + vals[lb.y_var]),
-                ]), ci,
-            )
-
-        if ctype == "symmetric":
-            pa = self.points[self._resolve_point_id(con.get("a", con.get("p1")), f"{cpath}.a")]
-            pb = self.points[self._resolve_point_id(con.get("b", con.get("p2")), f"{cpath}.b")]
-            ax_ref = con.get("axis", con.get("line"))
-            if isinstance(ax_ref, str) and ax_ref in self.lines:
-                la, lb = self._line_pts(ax_ref, f"{cpath}.axis")
-                tv = tuple(sorted({pa.x_var, pa.y_var, pb.x_var, pb.y_var,
-                                   la.x_var, la.y_var, lb.x_var, lb.y_var}))
-                def _sym_line(vals, pa=pa, pb=pb, la=la, lb=lb):
-                    dx = vals[lb.x_var] - vals[la.x_var]
-                    dy = vals[lb.y_var] - vals[la.y_var]
-                    ln = max(math.hypot(dx, dy), 1e-12)
-                    ux, uy = dx / ln, dy / ln
-                    mx = 0.5 * (vals[pa.x_var] + vals[pb.x_var])
-                    my = 0.5 * (vals[pa.y_var] + vals[pb.y_var])
-                    # 1. Midpoint lies on symmetry line; 2. (pb - pa) perpendicular to line
-                    r1 = (mx - vals[la.x_var]) * (-uy) + (my - vals[la.y_var]) * ux
-                    r2 = (vals[pb.x_var] - vals[pa.x_var]) * ux + (vals[pb.y_var] - vals[pa.y_var]) * uy
-                    return np.array([r1, r2])
-                return _ConstraintTerm(cid, ctype, 2, tv, _sym_line, ci)
-            if isinstance(ax_ref, str) and ax_ref.strip().lower() in ("x", "y"):
-                ax_l = ax_ref.strip().lower()
-                tv = tuple(sorted({pa.x_var, pa.y_var, pb.x_var, pb.y_var}))
-                if ax_l == "y":
-                    # Mirror across Y axis (x=0): x1 + x2 = 0, y1 - y2 = 0
-                    return _ConstraintTerm(
-                        cid, ctype, 2, tv,
-                        lambda vals, pa=pa, pb=pb: np.array([vals[pa.x_var] + vals[pb.x_var],
-                                                             vals[pb.y_var] - vals[pa.y_var]]), ci,
-                    )
-                # Mirror across X axis (y=0): y1 + y2 = 0, x1 - x2 = 0
-                return _ConstraintTerm(
-                    cid, ctype, 2, tv,
-                    lambda vals, pa=pa, pb=pb: np.array([vals[pa.y_var] + vals[pb.y_var],
-                                                         vals[pb.x_var] - vals[pa.x_var]]), ci,
-                )
-            ctr = self.points[self._resolve_point_id(con.get("center", ax_ref), f"{cpath}.center")]
-            tv = tuple(sorted({pa.x_var, pa.y_var, pb.x_var, pb.y_var, ctr.x_var, ctr.y_var}))
-            return _ConstraintTerm(
-                cid, ctype, 2, tv,
-                lambda vals, pa=pa, pb=pb, ctr=ctr: np.array([
-                    0.5 * (vals[pa.x_var] + vals[pb.x_var]) - vals[ctr.x_var],
-                    0.5 * (vals[pa.y_var] + vals[pb.y_var]) - vals[ctr.y_var],
-                ]), ci,
-            )
-
-        if ctype == "collinear":
-            la1, la2 = self._line_pts(str(con.get("a", "")), f"{cpath}.a")
-            lb1, lb2 = self._line_pts(str(con.get("b", "")), f"{cpath}.b")
-            tv = tuple(sorted({la1.x_var, la1.y_var, la2.x_var, la2.y_var,
-                               lb1.x_var, lb1.y_var, lb2.x_var, lb2.y_var}))
-            def _col(vals, la1=la1, la2=la2, lb1=lb1, lb2=lb2):
-                dx = vals[la2.x_var] - vals[la1.x_var]
-                dy = vals[la2.y_var] - vals[la1.y_var]
-                ln = max(math.hypot(dx, dy), 1e-12)
-                ux, uy = dx / ln, dy / ln
-                r1 = (vals[lb1.x_var] - vals[la1.x_var]) * (-uy) + (vals[lb1.y_var] - vals[la1.y_var]) * ux
-                r2 = (vals[lb2.x_var] - vals[la1.x_var]) * (-uy) + (vals[lb2.y_var] - vals[la1.y_var]) * ux
-                return np.array([r1, r2])
-            return _ConstraintTerm(cid, ctype, 2, tv, _col, ci)
-
-        raise AttaError("bad_constraint", f"unhandled constraint type {ctype!r}", path=cpath)
+                weights = (-1., 1.) if r1 >= r2 else (1., -1.)
+            return [_Equation("length", (*_xy(ca), *_xy(cb), ra, rb), (*weights, 0.))]
+        if kind in ("point_on_line", "point_on_circle", "midpoint"):
+            pt = point(con.get("point", a))
+            if kind == "point_on_circle":
+                pc, rv, _ = circle(con.get("circle", entity or b))
+                return [_radius_row(pc, pt, rv)]
+            ab = line(con.get("line", b))
+            return [point_line(pt, ab, 0.)] if kind == "point_on_line" else midpoint(pt, *ab)
+        if kind == "symmetric":
+            pa, pb = point(a), point(b)
+            axis = con.get("axis", con.get("line"))
+            if isinstance(axis, str) and axis in self.lines:
+                ab = line(axis)
+                return [project(ab, pa, pb, ab[0], (.5, .5, -1.)),
+                        project(ab, pb, pa, pa, (1., -1., 0.), normal=False)]
+            if isinstance(axis, str) and axis.strip().lower() in ("x", "y"):
+                k = 1 if axis.strip().lower() == "x" else 0
+                return [_linear((_xy(pa)[k], _xy(pb)[k]), (1., 1.)),
+                        _linear((_xy(pa)[1-k], _xy(pb)[1-k]), (-1., 1.))]
+            return midpoint(point(con.get("center", axis)), pa, pb)
+        raise AttaError("bad_constraint", f"unknown sketch constraint type {kind!r}",
+                        path=f"{path}.type", fix="use one of: " + ", ".join(CONSTRAINT_TYPES))
 
     # -------------------------------------------------------------- solver core
 
@@ -835,156 +744,96 @@ class _SketchSystem:
             names,
         )
 
-    def _unpack(self, x: np.ndarray, base_vals: np.ndarray, free_var_indices: list[int]) -> np.ndarray:
-        vals = base_vals.copy()
-        if free_var_indices:
-            vals[free_var_indices] = x
-        return vals
+    def _solve_subset(self, active_terms, *, tol_mm=1e-4, max_nfev=400, multistart=True):
+        eq = self.equations if active_terms is self.terms else _SketchEquations(
+            active_terms, self.vars, self.l_ref)
+        base = self._get_vals_array()
+        x0, lb, ub, _, _ = self._free_spec()
+        best_vals = base
+        best_r, jac = eq.evaluate(base)
+        best_max = float(np.max(np.abs(best_r), initial=0.))
+        if not len(x0) or best_max <= tol_mm * 1e-3:
+            return base, best_r, int(bool(len(best_r)))
 
-    def _solve_subset(
-        self,
-        active_terms: list[_ConstraintTerm],
-        *,
-        tol_mm: float = 1e-4,
-        max_nfev: int = 400,
-        multistart: bool = True,
-    ) -> tuple[np.ndarray, np.ndarray, int]:
-        base_vals = self._get_vals_array()
-        x0, lb, ub, free_vi, _ = self._free_spec()
-        n_free = len(free_vi)
-        n_eq = sum(t.nrows for t in active_terms)
-
-        def _eval_res(x: np.ndarray) -> np.ndarray:
-            vals = self._unpack(x, base_vals, free_vi)
-            if not active_terms:
-                return np.zeros(0, dtype=np.float64)
-            parts = [t.eval_fn(vals) for t in active_terms]
-            return np.concatenate(parts)
-
-        if n_eq == 0:
-            return base_vals, np.zeros(0, dtype=np.float64), 0
-        if n_free == 0:
-            r0 = _eval_res(x0)
-            return base_vals, r0, 1
+        fast, extra = _damped_solve(eq, base, x0, lb, ub, best_r, jac, tol_mm, max_nfev)
+        if fast is not None:
+            return fast[0], fast[1], 1 + extra
 
         from scipy.optimize import least_squares
-        from scipy.sparse import lil_matrix
+        from scipy.sparse import eye, vstack
 
-        # Build exact sparse Jacobian pattern (m x n_free)
-        sparsity = lil_matrix((n_eq, n_free), dtype=int)
-        row = 0
-        for t in active_terms:
-            cols = [self.vars[vi].free_idx for vi in t.touched_vars if not self.vars[vi].fixed]
-            if cols:
-                for r in range(row, row + t.nrows):
-                    sparsity[r, cols] = 1
-            row += t.nrows
-        jac_sp = sparsity.tocsr() if n_free >= 6 else None
+        prior = 1e-6 * eye(len(x0), format="csr")
+        last = None
 
-        best_x = x0.copy()
-        best_r = _eval_res(best_x)
-        best_max = float(np.max(np.abs(best_r))) if len(best_r) else 0.0
-        total_nfev = 1
+        def evaluate(x):
+            nonlocal last
+            if last is None or not np.array_equal(last[0], x):
+                vals = base.copy()
+                vals[eq.free] = x
+                r, J = eq.evaluate(vals)
+                matrix = vstack((J, prior), format="csr")
+                # SciPy's two-dimensional LSMR trust region requires n >= 2.
+                last = (x.copy(), np.r_[r, 1e-6 * (x - x0)],
+                        matrix if len(x) > 1 else matrix.toarray())
+            return last
 
-        if best_max <= tol_mm * 1e-3:
-            return self._unpack(best_x, base_vals, free_vi), best_r, total_nfev
-
-        starts = [x0]
-        if multistart:
-            rng = np.random.default_rng(13107)
-            jitter_scale = max(0.25, 0.03 * self.l_ref)
-            for _ in range(3):
-                cand = np.clip(x0 + rng.normal(0.0, jitter_scale, size=n_free),
-                               np.where(np.isfinite(lb), lb + 1e-3, -1e9),
-                               np.where(np.isfinite(ub), ub - 1e-3, 1e9))
-                starts.append(cand)
-
-        for si, x_start in enumerate(starts):
-            if si > 0 and best_max <= tol_mm:
+        total_nfev = 1 + extra
+        rng = np.random.default_rng(13107)
+        for trial in range(4 if multistart else 1):
+            start = x0 if trial == 0 else x0 + rng.normal(0., max(.25, .03 * self.l_ref), len(x0))
+            result = least_squares(lambda x: evaluate(x)[1], np.clip(start, lb, ub),
+                                   jac=lambda x: evaluate(x)[2], bounds=(lb, ub), method="trf",
+                                   tr_options={"atol": 1e-13, "btol": 1e-13} if len(x0) > 1 else {},
+                                   ftol=1e-12, xtol=1e-12, gtol=1e-12,
+                                   max_nfev=max_nfev - extra if trial == 0 else max_nfev)
+            total_nfev += int(result.nfev)
+            current = float(np.max(abs(result.fun[:len(best_r)])))
+            if current < best_max:
+                best_max = current
+                best_vals = base.copy()
+                best_vals[eq.free] = result.x
+                best_r = result.fun[:len(best_r)]
+            if best_max <= tol_mm:
                 break
-            try:
-                res = least_squares(
-                    _eval_res,
-                    x_start,
-                    bounds=(lb, ub),
-                    method="trf",
-                    jac_sparsity=jac_sp,
-                    ftol=1e-12,
-                    xtol=1e-12,
-                    gtol=1e-12,
-                    max_nfev=max_nfev,
-                )
-                total_nfev += int(res.nfev)
-                cur_max = float(np.max(np.abs(res.fun))) if len(res.fun) else 0.0
-                if cur_max < best_max:
-                    best_x = res.x.copy()
-                    best_r = res.fun.copy()
-                    best_max = cur_max
-            except Exception:  # noqa: BLE001
-                continue
+        return best_vals, best_r, total_nfev
 
-        return self._unpack(best_x, base_vals, free_vi), best_r, total_nfev
-
-    def _svd_diagnostics(
-        self, solved_vals: np.ndarray, active_terms: list[_ConstraintTerm]
-    ) -> dict[str, Any]:
-        _, _, _, free_vi, free_names = self._free_spec()
-        n_free = len(free_vi)
-        n_eq = sum(t.nrows for t in active_terms)
-        if n_free == 0:
-            return {
-                "n_free_vars": 0, "n_equations": n_eq, "rank": 0,
-                "dof": 0, "redundant": n_eq, "modes": [],
-            }
-        if n_eq == 0:
-            modes = [{"index": i, "components": [{"var": name, "weight": 1.0}]}
-                     for i, name in enumerate(free_names[:8])]
-            return {
-                "n_free_vars": n_free, "n_equations": 0, "rank": 0,
-                "dof": n_free, "redundant": 0, "modes": modes,
-            }
-
-        # Central finite-difference Jacobian at solved_vals
-        eps = 1e-6
-        J = np.zeros((n_eq, n_free), dtype=np.float64)
-        for j, vi in enumerate(free_vi):
-            vp = solved_vals.copy()
-            vm = solved_vals.copy()
-            vp[vi] += eps
-            vm[vi] = max(self.vars[vi].lb, vm[vi] - eps) if np.isfinite(self.vars[vi].lb) else vm[vi] - eps
-            h = vp[vi] - vm[vi]
-            if h <= 1e-12:
-                continue
-            rp = np.concatenate([t.eval_fn(vp) for t in active_terms])
-            rm = np.concatenate([t.eval_fn(vm) for t in active_terms])
-            J[:, j] = (rp - rm) / h
-
-        _, s, Vt = np.linalg.svd(J, full_matrices=True)
-        tol_s = max(1e-7 * float(s[0]), 1e-9) if len(s) and s[0] > 0 else 1e-9
-        rank = int(np.sum(s > tol_s)) if len(s) else 0
-        dof = max(0, n_free - rank)
-        redundant = max(0, n_eq - rank)
-
+    def _svd_diagnostics(self, solved_vals, active_terms):
+        eq = self.equations if active_terms is self.terms else _SketchEquations(
+            active_terms, self.vars, self.l_ref)
+        _, J = eq.evaluate(solved_vals)
+        names = [self.vars[i].name for i in eq.free]
+        n_free = len(names)
+        # Each independent fix removed one unknown and one equation.
+        n_eq = J.shape[0] - len(self.pinned)
+        rank, _, null, _ = rank_svd(J)
         modes = []
-        for k in range(rank, min(n_free, rank + 8)):
-            vec = Vt[k]
+        for k, vec in enumerate(null[:8]):
             order = np.argsort(-np.abs(vec))
-            comps = [
-                {"var": free_names[idx], "weight": round(float(vec[idx]), 3)}
-                for idx in order[:3]
-                if abs(float(vec[idx])) >= 0.08
-            ]
+            comps = [{"var": names[idx], "weight": round(float(vec[idx]), 3)}
+                     for idx in order[:3] if abs(float(vec[idx])) >= 0.08]
             if comps:
-                modes.append({"index": k - rank, "components": comps})
+                modes.append({"index": k, "components": comps})
+        return {"n_free_vars": n_free, "n_equations": n_eq, "rank": rank,
+                "dof": n_free - rank, "redundant": n_eq - rank, "modes": modes}
 
-        return {
-            "n_free_vars": n_free,
-            "n_equations": n_eq,
-            "rank": rank,
-            "dof": dof,
-            "redundant": redundant,
-            "modes": modes,
-        }
+    def _conflicts(self, vals, tol):
+        # Restore only user-pinned columns for attribution so a fix can be
+        # implicated along with a conflicting dimension. Entity constants stay fixed.
+        r, J = self.equations.evaluate(vals, full=True)
+        cols = [i for i, v in enumerate(self.vars) if not v.fixed or i in self.pinned]
+        _, _, _, left = rank_svd(J[:, cols], left=True)
+        ends = np.cumsum([0] + [t.nrows for t in self.terms])
+        groups = ((i, ends[i], ends[i+1]) for i, t in enumerate(self.terms) if t.user_index >= 0)
+        minimal = minimal_conflict(left, r, groups, tol)
+        out = []
+        for i, error in conflict_scores(left, r, zip(ends, ends[1:]), tol):
+            term = self.terms[i]
+            if term.user_index >= 0:
+                out.append({"constraint_id": term.id, "type": term.ctype,
+                            "residual_without_mm": round(error, 6), "resolves_conflict": error <= tol,
+                            "in_minimal_conflict": i in minimal,
+                            "method": "linearized_left_nullspace"})
+        return sorted(out, key=lambda row: row["residual_without_mm"])
 
 
 # ------------------------------------------------------------------ loop extraction & ASCII
@@ -1032,15 +881,121 @@ def _sample_arc_points(
     return np.column_stack([cx + r * np.cos(angs), cy + r * np.sin(angs)])
 
 
+def _snap_endpoints(edges, tolerance=1e-3):
+    """Cluster by Euclidean proximity in mm, including transitive neighbours."""
+    from scipy.spatial import cKDTree
+
+    if not edges:
+        return []
+    points = np.array([e[key] for e in edges for key in ("p1", "p2")])
+    parent = list(range(len(points)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for a, b in cKDTree(points).query_pairs(tolerance):
+        a, b = root(a), root(b)
+        parent[max(a, b)] = min(a, b)
+    ids = [root(i) for i in range(len(points))]
+    # Use the same coordinates on both incident edges, including segment ends.
+    sums = np.zeros_like(points)
+    np.add.at(sums, ids, points)
+    counts = np.bincount(ids)
+    snapped = []
+    for i, edge in enumerate(edges):
+        a, b = ids[2*i:2*i+2]
+        if a == b and edge["kind"] == "line":
+            continue
+        edge.update(k1=a, k2=b, p1=tuple(sums[a] / counts[a]), p2=tuple(sums[b] / counts[b]))
+        snapped.append(edge)
+    return snapped
+
+
+def _face_walks(edges, open_ids):
+    """Walk the face on the left of each directed edge in the planar embedding."""
+    pairs = [(e["k1"], e["k2"]) for e in edges]
+    bridges = {}
+    for _, ids in edge_blocks(pairs):
+        if len(ids) == 1:
+            a, b = pairs[ids[0]]
+            if a != b:
+                for v in (a, b):
+                    bridges.setdefault(v, []).append(ids[0])
+                continue
+        outgoing = {}
+        for i in ids:
+            e = edges[i]
+            for rev in (False, True):
+                src, dst = (e["p2"], e["p1"]) if rev else (e["p1"], e["p2"])
+                v = pairs[i][int(rev)]
+                if e["kind"] == "arc":
+                    sign = -1 if e["cw"] != rev else 1
+                    cx, cy = e["center"]
+                    dx, dy = sign * (cy - src[1]), sign * (src[0] - cx)
+                    curvature = sign / e["radius"]
+                else:
+                    dx, dy = dst[0] - src[0], dst[1] - src[1]
+                    curvature = 0.
+                outgoing.setdefault(v, []).append((math.atan2(dy, dx) % math.tau, curvature, i, rev))
+        successor = {}
+        for fan in outgoing.values():
+            fan.sort()
+            for j, (_, _, i, rev) in enumerate(fan):
+                # Immediate clockwise predecessor of the arriving twin is
+                # the smallest turn enclosing a face in CCW order.
+                successor[i, not rev] = fan[j - 1][2:]
+        while successor:
+            start = next(iter(successor))
+            chain = []
+            edge = start
+            while True:
+                chain.append(edge)
+                edge = successor.pop(edge)
+                if edge == start:
+                    break
+            yield chain
+
+    # Bridges form a forest. Trace it from endpoints without consuming any
+    # directed edge of a closed face, even when a bridge joins two cycles.
+    visited = set()
+    for start, incident in bridges.items():
+        if len(incident) != 1:
+            continue
+        stack = [start]
+        while stack:
+            v = stack.pop()
+            for i in bridges[v]:
+                if i not in visited:
+                    visited.add(i)
+                    open_ids.append(edges[i]["id"])
+                    a, b = pairs[i]
+                    stack.append(b if a == v else a)
+
+
+def _reverse_loop(loop):
+    # Keep the analytic start point. A bare [::-1] would start partway
+    # through the last sampled arc.
+    loop["points"] = np.roll(loop["points"][::-1], 1, axis=0)
+    loop["entity_ids"].reverse()
+    segs = loop["segments"]
+    if loop["kind"] == "circle":
+        segs[0]["cw"] = True
+        return
+    segs[1:] = reversed(segs[1:])
+    for seg in segs[1:]:
+        seg["start"], seg["end"] = seg["end"], seg["start"]
+        seg["to"] = seg["end"]
+        if seg["op"] == "arc":
+            seg["cw"] = not seg["cw"]
+
+
 def _extract_loops_and_segments(
     sys_obj: _SketchSystem, vals: np.ndarray, *, samples_per_arc: int = 16
 ) -> dict[str, Any]:
     """Chain non-construction lines/arcs + circles into closed loops & analytic segments."""
-    snap = 1e-3  # 1 micron vertex snap tolerance (in mm)
-
-    def _vkey(x: float, y: float) -> tuple[int, int]:
-        return (int(round(x / snap)), int(round(y / snap)))
-
     raw_loops: list[dict[str, Any]] = []
 
     # 1. Standalone non-construction circles
@@ -1070,11 +1025,8 @@ def _extract_loops_and_segments(
             continue
         x1, y1 = sys_obj._pt_xy(vals, ln.p1)
         x2, y2 = sys_obj._pt_xy(vals, ln.p2)
-        k1, k2 = _vkey(x1, y1), _vkey(x2, y2)
-        if k1 == k2:
-            continue
         edges.append({
-            "kind": "line", "id": lid, "k1": k1, "k2": k2,
+            "kind": "line", "id": lid,
             "p1": (x1, y1), "p2": (x2, y2), "tag": ln.tag,
         })
     for aid, ar in sys_obj.arcs.items():
@@ -1084,55 +1036,15 @@ def _extract_loops_and_segments(
         x1, y1 = sys_obj._pt_xy(vals, ar.p1)
         x2, y2 = sys_obj._pt_xy(vals, ar.p2)
         r = float(vals[ar.r_var])
-        k1, k2 = _vkey(x1, y1), _vkey(x2, y2)
         edges.append({
-            "kind": "arc", "id": aid, "k1": k1, "k2": k2,
+            "kind": "arc", "id": aid,
             "p1": (x1, y1), "p2": (x2, y2), "center": (cx, cy),
             "radius": r, "cw": ar.cw, "tag": ar.tag,
         })
 
-    # Adjacency from vertex key -> list of edge indices
-    adj: dict[tuple[int, int], list[int]] = {}
-    for ei, ed in enumerate(edges):
-        adj.setdefault(ed["k1"], []).append(ei)
-        adj.setdefault(ed["k2"], []).append(ei)
-
-    used_edges: set[int] = set()
+    edges = _snap_endpoints(edges)
     open_edge_ids: list[str] = []
-
-    for start_ei, start_ed in enumerate(edges):
-        if start_ei in used_edges:
-            continue
-        # Walk closed chain starting with start_ed (k1 -> k2)
-        chain: list[tuple[int, bool]] = [(start_ei, False)]  # (edge_idx, reversed)
-        used_local = {start_ei}
-        start_key = start_ed["k1"]
-        cur_key = start_ed["k2"]
-        closed = (cur_key == start_key)
-
-        while not closed:
-            cands = [ei for ei in adj.get(cur_key, []) if ei not in used_edges and ei not in used_local]
-            if not cands:
-                break
-            nxt_ei = cands[0]
-            nxt_ed = edges[nxt_ei]
-            rev = (nxt_ed["k2"] == cur_key)
-            chain.append((nxt_ei, rev))
-            used_local.add(nxt_ei)
-            cur_key = nxt_ed["k1"] if rev else nxt_ed["k2"]
-            if cur_key == start_key:
-                closed = True
-
-        if not closed:
-            # Try walking backwards from start_key too to see if it's an open chain
-            for ei, _ in chain:
-                used_edges.add(ei)
-                open_edge_ids.append(edges[ei]["id"])
-            continue
-
-        for ei, _ in chain:
-            used_edges.add(ei)
-
+    for chain in _face_walks(edges, open_edge_ids):
         pts_chunks: list[np.ndarray] = []
         segs: list[dict[str, Any]] = []
         first_ed = edges[chain[0][0]]
@@ -1158,6 +1070,7 @@ def _extract_loops_and_segments(
                     cx, cy, ed["radius"], p_from[0], p_from[1], p_to[0], p_to[1],
                     cw_eff, samples_per_arc,
                 )
+                arc_pts[0] = p_from
                 pts_chunks.append(arc_pts)
                 seg = {
                     "op": "arc",
@@ -1169,9 +1082,12 @@ def _extract_loops_and_segments(
                     seg["tag"] = ed["tag"]
                 segs.append(seg)
 
+            seg["start"] = [round(float(x), 6) for x in p_from]
+            seg["end"] = seg["to"]
+
         poly = np.vstack(pts_chunks)
         if len(poly) >= 3:
-            area = abs(_signed_area(poly))
+            area = _signed_area(poly)  # bounded faces only, discard the exterior
             if area > 1e-6:
                 raw_loops.append({
                     "kind": "chain",
@@ -1187,26 +1103,21 @@ def _extract_loops_and_segments(
     hole_loops: list[dict[str, Any]] = []
 
     for i, lp in enumerate(raw_loops):
-        rep_pt = (float(lp["points"][0, 0]), float(lp["points"][0, 1]))
-        depth = 0
-        for j in range(i):
-            if _point_in_polygon(rep_pt, raw_loops[j]["points"]):
-                depth += 1
         pts = lp["points"]
-        if depth % 2 == 0:
-            # Ensure CCW winding for outer loops
-            if _signed_area(pts) < 0.0:
-                pts = pts[::-1]
-            lp["points"] = pts
-            lp["role"] = "outer"
-            outer_loops.append(lp)
-        else:
-            # Ensure CW winding for holes (extrude auto-handles winding)
-            if _signed_area(pts) > 0.0:
-                pts = pts[::-1]
-            lp["points"] = pts
-            lp["role"] = "hole"
-            hole_loops.append(lp)
+        # A vertex on a shared wall is ambiguous. Probe just inside a CCW
+        # face and exclude any larger face that cannot enclose its bounds.
+        lo, hi = pts.min(axis=0), pts.max(axis=0)
+        dx, dy = pts[1] - pts[0]
+        rep_pt = (pts[0] + pts[1]) * .5 + np.array([-dy, dx]) * 1e-8
+        depth = sum(1 for other in raw_loops[:i]
+                    if np.all(other["points"].min(axis=0) <= lo)
+                    and np.all(other["points"].max(axis=0) >= hi)
+                    and _point_in_polygon(rep_pt, other["points"]))
+        hole = bool(depth % 2)
+        if (_signed_area(pts) > 0.) == hole:
+            _reverse_loop(lp)
+        lp["role"] = "hole" if hole else "outer"
+        (hole_loops if hole else outer_loops).append(lp)
 
     net_area = sum(l["area_mm2"] for l in outer_loops) - sum(l["area_mm2"] for l in hole_loops)
     return {
@@ -1255,7 +1166,7 @@ def solve_sketch(
 
     Returns a complete JSON-able receipt with solved entity coordinates,
     per-constraint residuals, SVD DOF / redundancy / free-mode diagnostics,
-    leave-one-out conflict attribution (when conflicting), extracted closed
+    left-nullspace conflict attribution (when conflicting), extracted closed
     outer/hole loops, and analytic ``segments`` ready for ``extrude``/``revolve``.
     """
     t0 = time.perf_counter()
@@ -1284,23 +1195,7 @@ def solve_sketch(
     converged = bool(max_res <= tol_mm)
     dof_info = sys_obj._svd_diagnostics(solved_vals, sys_obj.terms)
 
-    # Leave-one-out conflict attribution if constraints disagree
-    conflict_analysis: list[dict[str, Any]] = []
-    if not converged:
-        user_terms = [t for t in sys_obj.terms if t.user_index >= 0]
-        if 0 < len(user_terms) <= 32:
-            for drop_t in user_terms:
-                subset = [t for t in sys_obj.terms if t is not drop_t]
-                _, sub_r, _ = sys_obj._solve_subset(subset, tol_mm=tol_mm, max_nfev=200, multistart=False)
-                sub_max = float(np.max(np.abs(sub_r))) if len(sub_r) else 0.0
-                if sub_max < max_res * 0.5 or sub_max <= tol_mm:
-                    conflict_analysis.append({
-                        "constraint_id": drop_t.id,
-                        "type": drop_t.ctype,
-                        "residual_without_mm": round(sub_max, 6),
-                        "resolves_conflict": bool(sub_max <= tol_mm),
-                    })
-            conflict_analysis.sort(key=lambda r: r["residual_without_mm"])
+    conflict_analysis = [] if converged else sys_obj._conflicts(solved_vals, tol_mm)
 
     if not converged:
         status = "conflicting"
@@ -1387,6 +1282,8 @@ def solve_sketch(
         "outer_loops_xy": [l["points"].tolist() for l in outer_loops],
         "holes_xy": [h["points"].tolist() for h in hole_loops],
         "segments": (outer_loops[0]["segments"] if outer_loops else None),
+        "outer_segments": [l["segments"] for l in outer_loops],
+        "hole_segments": [h["segments"] for h in hole_loops],
         "ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
     if include_ascii and outer_loops:
@@ -1404,7 +1301,7 @@ def eval_sketch_profile(
 ) -> tuple[np.ndarray, list[np.ndarray], dict[str, Any]]:
     """Solve ``sketch`` and return ``(outer_loop_mm, holes_mm, solved_report)``.
 
-    Raises :class:`AttaError` if constraints conflict or no closed outer loop forms.
+    Raises :class:`AttaError` if constraints conflict or any profile chain remains open.
     """
     report = solve_sketch(sketch, tol_mm=tol_mm, samples_per_arc=samples_per_arc)
     if not report["converged"]:
@@ -1431,10 +1328,10 @@ def eval_sketch_profile(
             fix="add constraints to lock remaining free degrees of freedom",
             details={"dof": report["dof"]},
         )
-    if not report["outer_loops_xy"]:
+    if not report["outer_loops_xy"] or report["open_entities"]:
         raise AttaError(
             "sketch_open",
-            "2D sketch produced no closed non-construction loop",
+            "2D sketch contains open geometry or has no closed non-construction loop",
             path=path,
             fix="ensure non-construction lines/arcs form a closed loop (or include a non-construction circle)",
             details={"open_entities": report["open_entities"]},

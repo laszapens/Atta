@@ -1,7 +1,7 @@
 {
   "name": "@atta/dsh-atta",
-  "version": "1.3.5-beta.0",
-  "description": "Atta v1.3.5-beta.0 (gauss-core) — Modular zero-Blender parametric CAD & SDF sculpting kernel: 4-tool progressive MCP (~1k tokens), native trimesh GLB/3MF/STL/OBJ + analytic STEP/DXF/SVG export, zero-Blender native_numpy previews, B-Rep/SDF bevel discipline, 77 pure geometry ops, 20-mate SE(3) assembly, 52 bundled ATTA-SEED v1 seeds, and 7 on-demand lazy Lego modules.",
+  "version": "1.3.6-beta.0",
+  "description": "Atta v1.3.6-beta.0 (gauss-core) — Modular zero-Blender parametric CAD & SDF sculpting kernel: 4-tool progressive MCP (~1k tokens), native trimesh GLB/3MF/STL/OBJ + analytic STEP/DXF/SVG export, zero-Blender native_numpy previews, B-Rep/SDF bevel discipline, 77 pure geometry ops, 20-mate SE(3) assembly, 52 bundled ATTA-SEED v1 seeds, and 7 on-demand lazy Lego modules.",
   "//why": "Repository-root install shim, NOT the plugin package. The plugin lives in plugin/ (that manifest owns lib, skills and the bundle patch). DSH's plugin manager installs a git URL and then requires the INSTALLED package to declare dsh.bundle; a repo root without package.json installs as a placeholder (@laszapens/atta@0.0.0) and is refused with 'not-a-bundle' — '这个包没有声明组合包，不能作为插件管理'. This shim names the same package and points dsh.bundle/main at plugin/, so `dsh plugin add https://github.com/laszapens/Atta.git` works on the plain repo URL. Keep name/version in sync with plugin/package.json; plugin/test/smoke.mjs asserts it.",
   "//private": "true so only plugin/ is ever published to npm (npm publish from the repo root must not push a second copy of the same name@version). Git installs still work: private only blocks publishing.",
   "private": true,

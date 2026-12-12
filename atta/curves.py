@@ -34,6 +34,9 @@ def _points(value, name="points"):
 
 
 def _compress(p, closed=False):
+    if len(p) > 1 and np.all(np.linalg.norm(np.diff(p, axis=0), axis=1) > _EPS):
+        return p[:-1] if closed and np.linalg.norm(p[0] - p[-1]) <= _EPS else p
+    # For runs of near-duplicates compare with the last *retained* sample.
     keep = [0]
     for i in range(1, len(p)):
         if np.linalg.norm(p[i] - p[keep[-1]]) > _EPS:
@@ -52,119 +55,242 @@ def polyline(points, closed=False) -> np.ndarray:
     return np.ascontiguousarray(p, dtype=np.float64)
 
 
-def catmull_rom(points, samples_per_seg=16, closed=False) -> np.ndarray:
-    """Sample a Catmull-Rom spline through the points.
+def catmull_rom(points, samples_per_seg=16, closed=False, *, arc_length=False) -> np.ndarray:
+    """Sample a uniform Catmull-Rom spline, optionally equally by arc length.
 
-    A closed curve returns ``len(points) * samples_per_seg`` samples without
-    a duplicated endpoint; an open curve returns ``(n-1)*spp + 1`` samples.
+    Closed curves omit the repeated endpoint. With the default parameter
+    spacing every control point remains a sample.
     """
     p = _compress(_points(points), closed=bool(closed))
     spp = int(samples_per_seg)
     if spp < 1:
         raise AttaError("bad_arg", "samples_per_seg must be >= 1", path="samples_per_seg",
                         fix="use samples_per_seg >= 1, e.g. 16")
-    out = []
-    if closed:
-        if len(p) < 3:
-            raise AttaError("bad_arg", "closed catmull_rom needs >= 3 distinct points",
-                            path="points", fix="provide at least three distinct points")
-        m = len(p)
-        for i in range(m):
-            p0, p1, p2, p3 = p[(i - 1) % m], p[i], p[(i + 1) % m], p[(i + 2) % m]
-            for k in range(spp):
-                t = k / float(spp)
-                t2, t3 = t * t, t * t * t
-                out.append(0.5 * ((2.0 * p1) + (-p0 + p2) * t
-                                  + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
-                                  + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3))
-        return np.asarray(out, dtype=np.float64)
-    if len(p) < 2:
-        raise AttaError("bad_arg", "catmull_rom needs >= 2 distinct points", path="points",
-                        fix="provide at least two distinct points")
-    ext = np.vstack([p[:1], p, p[-1:]])
-    for i in range(len(p) - 1):
-        p0, p1, p2, p3 = ext[i], ext[i + 1], ext[i + 2], ext[i + 3]
-        for k in range(spp):
-            t = k / float(spp)
-            t2, t3 = t * t, t * t * t
-            out.append(0.5 * ((2.0 * p1) + (-p0 + p2) * t
-                              + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
-                              + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3))
-    out.append(p[-1])
-    return np.asarray(out, dtype=np.float64)
+    if len(p) < (3 if closed else 2):
+        raise AttaError("bad_arg", "too few distinct Catmull-Rom points", path="points",
+                        fix="provide at least two points, or three for a closed curve")
+    count = (len(p) if closed else len(p) - 1) * spp + int(not closed)
+    if arc_length:
+        return resample_arclength(p, count, closed, kind="catmull_rom")
+    ext = np.vstack((p[-1:], p, p[:2])) if closed else np.vstack((p[:1], p, p[-1:]))
+    a, b, c, d = ext[:-3], ext[1:-2], ext[2:-1], ext[3:]
+    t = (np.arange(spp) / spp)[:, None]
+    linear = c - a
+    quadratic = 2*a - 5*b + 4*c - d
+    cubic = 3*(b - c) + d - a
+    out = b[:, None] + .5 * t * (linear[:, None] + t * (quadratic[:, None] + t * cubic[:, None]))
+    out = out.reshape(-1, p.shape[1])
+    return out if closed else np.vstack((out, p[-1]))
 
 
-def resample_arclength(points, n, closed=False) -> np.ndarray:
-    """Resample a polyline to ``n`` points evenly spaced by arc length."""
-    p = _compress(_points(points), closed=bool(closed))
+def _spline_path(points, kind, closed, degree, knots, weights):
+    """Return a vector-valued spline and its distinct active knot spans."""
+    from scipy.interpolate import BSpline, CubicHermiteSpline, CubicSpline
+
+    if isinstance(points, BSpline):
+        return points, np.unique(points.t[points.k:len(points.t) - points.k]), False
+    if isinstance(points, CubicHermiteSpline):
+        return points, points.x, False
+
+    p = _points(points)
+    if kind in ("bspline", "nurbs"):
+        from .nurbs import MAX_DEGREE, _integer, _knots
+
+        k = _integer(min(3, len(p) - 1) if degree is None else degree,
+                     "degree", 1, min(MAX_DEGREE, len(p) - 1))
+        w = np.ones(len(p)) if weights is None else np.asarray(weights, dtype=float)
+        if w.shape != (len(p),) or not np.isfinite(w).all() or np.any(w <= 0.):
+            raise AttaError("bad_arg", "invalid NURBS weights", path="weights",
+                            fix="provide one finite positive weight per control point")
+        if closed and knots is None and np.linalg.norm(p[0] - p[-1]) > _EPS:
+            # Uniform periodic extension. Explicit clamped loops (e.g. a
+            # rational circle) instead keep their supplied controls and knots.
+            p, w = np.vstack((p, p[:k])), np.r_[w, w[:k]]
+            knots = np.arange(len(p) + k + 1)
+        _, t, _, _ = _knots(knots, len(p), k, "knots")
+        w = w / w.max()
+        curve = BSpline(t, np.column_stack((p * w[:, None], w)), k)
+        return curve, np.unique(t[k:len(p)+1]), True
+
+    p = _compress(p, closed=closed)
+    if kind not in ("spline", "catmull_rom") or len(p) < (3 if closed else 2):
+        raise AttaError("bad_arg", "invalid spline kind or too few points", path="points",
+                        fix="use spline, catmull_rom, bspline or nurbs with distinct points")
+    q = np.vstack((p, p[0])) if closed else p
+    t = np.arange(len(q), dtype=float)
+    if kind == "catmull_rom":
+        ext = np.vstack((q[-2] if closed else q[0], q, q[1] if closed else q[-1]))
+        curve = CubicHermiteSpline(t, q, .5 * (ext[2:] - ext[:-2]))
+    else:
+        curve = CubicSpline(t, q, bc_type="periodic" if closed else "not-a-knot")
+    return curve, t, False
+
+
+def _sample_spline(curve, spans, rational, n, closed):
+    """Invert the integral of speed on each knot span to numerical precision."""
+    from scipy.integrate import quad
+    from scipy.optimize import brentq
+
+    def positions(params):
+        result = np.moveaxis(curve(params), curve.axis, 0)
+        if rational:
+            result = result[:, :-1] / result[:, -1:]
+        return result
+
+    endpoints = _points(positions(spans[[0, -1]]))
+    if closed and np.linalg.norm(endpoints[0] - endpoints[1]) > _EPS:
+        raise AttaError("bad_arg", "closed spline endpoints do not coincide", path="points",
+                        fix="use a periodic spline or repeat the first endpoint")
+    derivative = curve.derivative()
+
+    def speed(u):
+        d = derivative(u)
+        if rational:
+            h = curve(u)
+            d = (d[:-1] - h[:-1] * (d[-1] / h[-1])) / h[-1]
+        return math.sqrt(float(d @ d))
+
+    def length(a, b):
+        return quad(speed, a, b, epsabs=1e-15, epsrel=2e-12)[0]
+
+    cumulative = np.r_[0., np.cumsum([length(a, b) for a, b in zip(spans, spans[1:])])]
+    total = cumulative[-1]
+    if not np.isfinite(total) or total <= _EPS:
+        raise AttaError("bad_arg", "invalid spline length", path="points",
+                        fix="provide a finite, nonconstant spline")
+    targets = np.linspace(0., total, n, endpoint=not closed)
+    params = np.full(n, spans[0], dtype=float)
+    for i in range(1, n - int(not closed)):
+        s = targets[i]
+        j = np.searchsorted(cumulative, s, side="right") - 1
+        a, b = spans[j:j + 2]
+        # Work on a unit interval even for very short knot spans.
+        f = brentq(lambda u: cumulative[j] + length(a, a + u * (b - a)) - s,
+                   0., 1., xtol=1e-14)
+        params[i] = a + f * (b - a)
+    if not closed:
+        params[-1] = spans[-1]
+    return np.ascontiguousarray(positions(params), dtype=np.float64)
+
+
+def resample_arclength(points, n, closed=False, *, kind="polyline", degree=None,
+                       knots=None, weights=None) -> np.ndarray:
+    """Sample equally by length, excluding the duplicate endpoint on a loop.
+
+    Use raw polyline vertices, an interpolating ``spline`` or ``catmull_rom``,
+    or ``kind="nurbs"`` with control points, degree, knots and positive weights.
+    A SciPy BSpline or CubicSpline can also be supplied directly. Splines
+    use adaptive speed integration, independent of any preview tessellation.
+    """
     n = int(n)
     if n < 2:
         raise AttaError("bad_arg", "n must be >= 2", path="n", fix="use n >= 2")
+    if isinstance(points, Mapping):
+        kind = points.get("kind", "nurbs" if "control_points" in points else kind)
+        degree = points.get("degree", degree)
+        knots = points.get("knots", knots)
+        weights = points.get("weights", weights)
+        points = points.get("control_points", points.get("points"))
+    if kind == "polyline" and any(v is not None for v in (degree, knots, weights)):
+        kind = "nurbs"
+    if kind != "polyline" or callable(points):
+        curve, spans, rational = _spline_path(points, kind, closed, degree, knots, weights)
+        return _sample_spline(curve, spans, rational, n, closed)
+    p = _compress(_points(points), closed=bool(closed))
     if len(p) < 2:
         raise AttaError("bad_arg", "resample needs >= 2 distinct points", path="points",
                         fix="provide at least two distinct points")
     q = np.vstack([p, p[:1]]) if closed else p
-    seg = np.linalg.norm(np.diff(q, axis=0), axis=1)
-    cum = np.concatenate([[0.0], np.cumsum(seg)])
-    total = float(cum[-1])
-    if total <= _EPS:
-        raise AttaError("bad_arg", "polyline has zero length", path="points",
-                        fix="provide points that are not all coincident")
-    s = np.linspace(0.0, total, n, endpoint=not closed)
-    out = np.empty((n, q.shape[1]), dtype=np.float64)
-    for k in range(q.shape[1]):
-        out[:, k] = np.interp(s, cum, q[:, k])
-    return out
+    cum = np.r_[0., np.cumsum(np.linalg.norm(np.diff(q, axis=0), axis=1))]
+    s = np.linspace(0.0, cum[-1], n, endpoint=not closed)
+    return np.column_stack([np.interp(s, cum, col) for col in q.T])
 
 
-def parallel_frames(path, up=(0, 0, 1)):
-    """Rotation-minimising frames along a 3D path.
-
-    Returns ``(tangents, normals, binormals)``, each ``(n,3)`` and unit length,
-    with ``binormal = tangent x normal``.  Consecutive duplicate points are an
-    error because a tangent is undefined there.
-    """
-    p = np.asarray(path, dtype=np.float64)
-    if p.ndim != 2 or p.shape[1] != 3 or len(p) < 2:
-        raise AttaError("bad_arg", "path must be (n,3) with n>=2", path="path",
+def _path_stations(path, closed):
+    """Prepare chord geometry and normalized arc lengths including the seam."""
+    sampled = isinstance(path, Mapping) or callable(path)
+    if sampled:
+        count = path.get("samples", 64) if isinstance(path, Mapping) else 64
+        p = resample_arclength(path, count, closed=closed)
+    else:
+        p = np.asarray(path, dtype=np.float64)
+    if p.ndim != 2 or p.shape[1] != 3 or len(p) < 2 or not np.isfinite(p).all():
+        raise AttaError("bad_arg", "path must be finite (n,3) with n>=2", path="path",
                         fix="pass a 3D polyline with at least two points")
-    if not np.isfinite(p).all():
-        raise AttaError("bad_arg", "path contains NaN or Inf", path="path",
-                        fix="remove non-finite coordinates")
-    seg = np.linalg.norm(np.diff(p, axis=0), axis=1)
-    if np.any(seg <= _EPS):
+    repeated = closed and np.linalg.norm(p[0] - p[-1]) <= _EPS
+    if repeated:
+        p = p[:-1]
+    if closed and len(p) < 3:
+        raise AttaError("bad_arg", "closed path needs at least three points", path="path",
+                        fix="provide at least three distinct stations")
+    chords = np.diff(np.vstack((p, p[0])) if closed else p, axis=0)
+    lengths = np.linalg.norm(chords, axis=1)
+    if np.any(lengths <= _EPS):
         raise AttaError("bad_arg", "path has duplicate consecutive points", path="path",
                         fix="remove duplicate consecutive points before sweeping")
-    t = np.gradient(p, axis=0)
-    t /= np.maximum(np.linalg.norm(t, axis=1, keepdims=True), _EPS)
+    if sampled:
+        # Stations already divide the curve into equal arcs. Chord lengths
+        # are shorter in high-curvature spans and would bias the correction.
+        fraction = np.linspace(0., 1., len(lengths) + 1)
+    else:
+        fraction = np.r_[0., lengths.cumsum()]
+        fraction /= fraction[-1]
+    return p, chords / lengths[:, None], lengths, fraction, repeated
 
-    ref = np.asarray(up, dtype=np.float64).reshape(3)
-    n0 = ref - t[0] * float(ref @ t[0])
-    if np.linalg.norm(n0) <= 1e-9:
-        alt = np.array([1.0, 0.0, 0.0]) if abs(t[0, 0]) < 0.9 else np.array([0.0, 1.0, 0.0])
-        n0 = alt - t[0] * float(alt @ t[0])
-    n = np.empty_like(p)
-    n[0] = n0 / np.linalg.norm(n0)
-    for i in range(1, len(p)):
-        axis = np.cross(t[i - 1], t[i])
-        sn = float(np.linalg.norm(axis))
-        cs = float(np.clip(t[i - 1] @ t[i], -1.0, 1.0))
-        v = n[i - 1]
-        if sn < 1e-12:
-            n[i] = v
-        else:
-            axis /= sn
-            ang = np.arctan2(sn, cs)
-            n[i] = (v * np.cos(ang) + np.cross(axis, v) * np.sin(ang)
-                    + axis * float(axis @ v) * (1.0 - np.cos(ang)))
-        n[i] -= t[i] * float(n[i] @ t[i])
-        ln = np.linalg.norm(n[i])
-        if ln <= 1e-9:
-            raise AttaError("bad_arg", "transport frame collapsed at index %d" % i,
-                            path="path", fix="avoid a path that folds back on itself")
-        n[i] /= ln
-    b = np.cross(t, n)
-    b /= np.maximum(np.linalg.norm(b, axis=1, keepdims=True), _EPS)
+
+def _double_reflection(directions, fraction, up, closed):
+    # Angle bisectors are independent of the spacing of adjacent stations.
+    if closed:
+        t = directions + np.roll(directions, 1, axis=0)
+        t = np.vstack((t, t[0]))
+    else:
+        t = np.vstack((directions[0], directions[1:] + directions[:-1], directions[-1]))
+    norms = np.linalg.norm(t, axis=1)
+    if np.any(norms <= _EPS):
+        raise AttaError("bad_arg", "path reverses direction at a cusp", path="path",
+                        fix="round the corner or split the sweep at the reversal")
+    t /= norms[:, None]
+    hint = np.asarray(up, dtype=float)
+    if hint.shape != (3,) or not np.isfinite(hint).all():
+        raise AttaError("bad_arg", "invalid up vector", path="up", fix="pass three finite values")
+    r = hint - t[0] * (hint @ t[0])
+    if np.linalg.norm(r) <= 1e-9:
+        alt = np.eye(3)[0 if abs(t[0, 0]) < .9 else 1]
+        r = alt - t[0] * (alt @ t[0])
+    n = np.empty_like(t)
+    n[0] = r / np.linalg.norm(r)
+
+    # The chord and the difference between target and reflected tangent
+    # are the two Householder normals. Only transport of r is sequential.
+    reflected = t[:-1] - 2 * np.einsum("ij,ij->i", t[:-1], directions)[:, None] * directions
+    second = t[1:] - reflected
+    d2 = np.einsum("ij,ij->i", second, second)
+    coeff = np.divide(2., d2, out=np.zeros_like(d2), where=d2 > 1e-28)
+    for i, (v1, v2) in enumerate(zip(directions, second)):
+        r = n[i] - (2 * (v1 @ n[i])) * v1
+        r -= (coeff[i] * (v2 @ r)) * v2
+        r -= (t[i + 1] @ r) * t[i + 1]
+        n[i + 1] = r / math.sqrt(r @ r)
+
+    if closed:
+        angle = math.atan2(t[0] @ np.cross(n[-1], n[0]), n[-1] @ n[0])
+        phase = (angle * fraction)[:, None]
+        n = np.cos(phase) * n + np.sin(phase) * np.cross(t, n)
+        n[-1] = n[0]
+    return t, n, np.cross(t, n)
+
+
+def parallel_frames(path, up=(0, 0, 1), *, closed=False):
+    """Wang et al. double-reflection frames (tangent, normal, binormal).
+
+    For a periodic path transport across the last chord as well, then spread
+    the inverse holonomy by arc length. Explicit repeated endpoints receive
+    exactly the starting frame. Each returned array has one row per station.
+    """
+    _, directions, _, fraction, repeated = _path_stations(path, closed)
+    t, n, b = _double_reflection(directions, fraction, up, closed)
+    if closed and not repeated:
+        return t[:-1], n[:-1], b[:-1]
     return t, n, b
 
 

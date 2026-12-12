@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Blender-free native export engine for Atta v1.3.5 (gauss-core).
+"""Blender-free native export engine for Atta v1.3.6 (gauss-core).
 
 Design invariants
 -----------------

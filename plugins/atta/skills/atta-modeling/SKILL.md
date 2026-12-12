@@ -1,9 +1,9 @@
 ---
 name: atta-modeling
-description: Use Atta 1.3.5beta (gauss-core) through its 4 core MCP tools (atta_model, atta_inspect, atta_deliver, atta_module) and 7 lazy Lego modules for zero-Blender parametric 3D modeling, exact CAD, NURBS/SubD, SDF sculpting, multi-part assemblies, 2D DXF/SVG drawings, measured inspection, native_numpy previews, verification, and GLB/3MF/STL/OBJ/STEP delivery. Trigger when the user asks to create, edit, solve, assemble, sculpt, inspect, validate, or export a 3D model.
+description: Use Atta 1.3.6beta (gauss-core) through its 4 core MCP tools (atta_model, atta_inspect, atta_deliver, atta_module) and 7 lazy Lego modules for zero-Blender parametric 3D modeling, exact CAD, NURBS/SubD, SDF sculpting, multi-part assemblies, 2D DXF/SVG drawings, measured inspection, native_numpy previews, verification, and GLB/3MF/STL/OBJ/STEP delivery. Trigger when the user asks to create, edit, solve, assemble, sculpt, inspect, validate, or export a 3D model.
 ---
 
-# Atta 1.3.5beta (`gauss-core`) — modeling with receipts
+# Atta 1.3.6beta (`gauss-core`) — modeling with receipts
 
 This is the **ZCode routing stub**. The authoritative procedure lives in one place:
 

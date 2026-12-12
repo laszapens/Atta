@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Atta v1.3.5 ("gauss-core") pure modular core kernel.
+"""Atta v1.3.6 ("gauss-core") pure modular core kernel.
 
 Implements the four core agent verbs plus ``doctor`` with zero eager imports
 of heavy optional subsystems (``atta.engine``, ``atta.assembly``,

@@ -18,6 +18,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from .. import mesh as mesh_mod
+from .._raster import depth_winners, expanded_indices, face_and_corner_normals
 from ..errors import AttaError
 
 __all__ = ["PREVIEW_MODES", "render_preview"]
@@ -73,18 +74,34 @@ def _collect_scene(mesh: mesh_mod.Mesh | None, parts) -> dict:
     offset, total_vol_m3, all_pos = 0, 0.0, True
     for idx, (_pid, pm) in enumerate(part_list):
         v, f = np.asarray(pm.verts, dtype=np.float64), np.asarray(pm.faces, dtype=np.int64)
-        verts_all.append(v); faces_all.append(f + offset)
+        verts_all.append(v)
+        faces_all.append(f + offset if offset else f)
         part_ids.append(np.full(len(f), idx, dtype=np.int32))
         offset += len(v)
-        sv, _ = mesh_mod._signed_volume_and_centroid(pm)
+        # The footer needs volume only. Translate once per vertex, avoiding
+        # the three per-face translations and the first moment calculation.
+        rel = v - v[f[0, 0]]
+        a, b, c = np.take(rel, f.T, axis=0)
+        sv = float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum()) / 6.
         total_vol_m3 += abs(sv)
-        all_pos = all_pos and (sv > 0.0)
+        # Signed volume alone can be positive for an open or mixed shell.
+        if all_pos:
+            # Pack winding in the low bit. Sorted pairs must have the same
+            # edge key and opposite directions, exactly once per direction.
+            a, b = f.ravel(), f[:, [1, 2, 0]].ravel()
+            key = np.minimum(a, b) * len(v) + np.maximum(a, b)
+            key = (key << 1) | (a < b)
+            key.sort()
+            all_pos = bool(sv > 0 and len(key) % 2 == 0
+                           and np.all((key[::2] ^ 1) == key[1::2]))
 
-    verts, faces = np.vstack(verts_all), np.vstack(faces_all)
+    single = len(part_list) == 1
+    verts = verts_all[0] if single else np.vstack(verts_all)
+    faces = faces_all[0] if single else np.vstack(faces_all)
     lo, hi = verts.min(axis=0), verts.max(axis=0)
     size_m = hi - lo
     return {
-        "verts": verts, "faces": faces, "tri_part": np.concatenate(part_ids),
+        "verts": verts, "faces": faces, "tri_part": part_ids[0] if single else np.concatenate(part_ids),
         "n_parts": len(part_list), "bbox_min_m": lo, "bbox_max_m": hi,
         "size_mm": (size_m * 1000.0).tolist(), "center": 0.5 * (lo + hi),
         "diag": max(float(np.linalg.norm(size_m)), 1e-9),
@@ -114,42 +131,7 @@ def _interior_edge_pairs(faces: np.ndarray, nv: int, *, manifold_only: bool = Fa
 def _face_and_corner_normals(verts: np.ndarray, faces: np.ndarray,
                              crease_angle_deg: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute unit face normals, raw cross vectors, and exact crease-split corner normals."""
-    fn_raw = np.cross(verts[faces[:, 1]] - verts[faces[:, 0]], verts[faces[:, 2]] - verts[faces[:, 0]])
-    fn_len = np.linalg.norm(fn_raw, axis=1)
-    fn = np.where((fn_len > 1e-18)[:, None], fn_raw / np.where(fn_len > 1e-18, fn_len, 1.0)[:, None], (0.0, 0.0, 1.0))
-
-    nv, nf = len(verts), len(faces)
-    if crease_angle_deg <= 0.0:
-        return fn, fn_raw, np.broadcast_to(fn[:, None, :], (nf, 3, 3)).astype(np.float32).copy()
-
-    vn = np.zeros((nv, 3), dtype=np.float64)
-    for k in range(3):
-        np.add.at(vn, faces[:, k], fn_raw)
-    corners = _unit(vn)[faces].astype(np.float32)
-    if crease_angle_deg >= 180.0 or nf <= 1:
-        return fn, fn_raw, corners
-
-    cos_t = math.cos(math.radians(float(crease_angle_deg)))
-    u, v, f0, f1 = _interior_edge_pairs(faces, nv)
-    sharp = (np.einsum("ij,ij->i", fn[f0], fn[f1]) < cos_t) if len(u) else np.empty(0, dtype=bool)
-    if not sharp.any():
-        return fn, fn_raw, corners
-
-    is_crease = np.zeros(nv, dtype=bool)
-    is_crease[np.unique(np.concatenate([u[sharp], v[sharp]]))] = True
-    c_vert = faces.ravel()
-    c_idx = np.nonzero(is_crease[c_vert])[0]
-    cv, cf, cc = c_vert[c_idx], c_idx // 3, c_idx % 3
-    ord_c = np.argsort(cv, kind="mergesort")
-    cv_s, cf_s, cc_s = cv[ord_c], cf[ord_c], cc[ord_c]
-    _, starts, counts = np.unique(cv_s, return_index=True, return_counts=True)
-    for st, ct in zip(starts, counts):
-        f_sub, c_sub = cf_s[st:st + ct], cc_s[st:st + ct]
-        fn_sub = fn[f_sub]
-        acc = ((fn_sub @ fn_sub.T) >= cos_t).astype(np.float64) @ fn_raw[f_sub]
-        al = np.linalg.norm(acc, axis=1, keepdims=True)
-        corners[f_sub, c_sub] = np.where(al > 1e-18, acc / np.where(al > 1e-18, al, 1.0), fn_sub).astype(np.float32)
-    return fn, fn_raw, corners
+    return face_and_corner_normals(verts, faces, crease_angle_deg)
 
 
 def _vertex_mean_curvature(verts: np.ndarray, faces: np.ndarray,
@@ -194,7 +176,8 @@ def _rasterize_view(
     px, py = (u - uc) * scale + 0.5 * width, 0.5 * height - (v - vc) * scale
 
     f0, f1, f2 = faces[:, 0], faces[:, 1], faces[:, 2]
-    x0, y0, z0, x1, y1, z1, x2, y2, z2 = px[f0], py[f0], z[f0], px[f1], py[f1], z[f1], px[f2], py[f2], z[f2]
+    x0, x1, x2 = px[f0], px[f1], px[f2]
+    y0, y1, y2 = py[f0], py[f1], py[f2]
     e01x, e01y, e02x, e02y = x1 - x0, y1 - y0, x2 - x0, y2 - y0
     area2 = e01x * e02y - e01y * e02x
     keep = (area2 < -1e-6) if cull_backfaces else (np.abs(area2) > 1e-6)
@@ -209,143 +192,195 @@ def _rasterize_view(
     if len(tri_ids) == 0:
         return {"zbuf": zbuf, "tribuf": tribuf, "b0": b0buf, "b1": b1buf, "scale": scale}
 
-    x0, y0, z0 = x0[tri_ids], y0[tri_ids], z0[tri_ids]
-    x1, y1, z1 = x1[tri_ids], y1[tri_ids], z1[tri_ids]
-    x2, y2, z2 = x2[tri_ids], y2[tri_ids], z2[tri_ids]
+    x0, y0 = x0[tri_ids], y0[tri_ids]
+    x1, y1 = x1[tri_ids], y1[tri_ids]
+    x2, y2 = x2[tri_ids], y2[tri_ids]
+    z0, z1, z2 = z[faces[tri_ids].T]
+    z1 -= z0
+    z2 -= z0
     e01x, e01y, e02x, e02y, inv_a = e01x[tri_ids], e01y[tri_ids], e02x[tri_ids], e02y[tri_ids], 1.0 / area2[tri_ids]
 
-    minx = np.clip(np.floor(np.minimum(np.minimum(x0, x1), x2)).astype(np.int32), 0, width)
-    maxx = np.clip(np.ceil(np.maximum(np.maximum(x0, x1), x2)).astype(np.int32), 0, width)
-    miny = np.clip(np.floor(np.minimum(np.minimum(y0, y1), y2)).astype(np.int32), 0, height)
-    maxy = np.clip(np.ceil(np.maximum(np.maximum(y0, y1), y2)).astype(np.int32), 0, height)
+    xmin, xmax = np.minimum(np.minimum(x0, x1), x2), np.maximum(np.maximum(x0, x1), x2)
+    ymin, ymax = np.minimum(np.minimum(y0, y1), y2), np.maximum(np.maximum(y0, y1), y2)
+    minx = np.clip(np.floor(xmin).astype(np.intp), 0, width)
+    maxx = np.clip(np.ceil(xmax).astype(np.intp), 0, width)
+    miny = np.clip(np.floor(ymin).astype(np.intp), 0, height)
+    maxy = np.clip(np.ceil(ymax).astype(np.intp), 0, height)
     bw, bh = maxx - minx, maxy - miny
     npix = bw * bh
     valid = (bw > 0) & (bh > 0)
-    small_idx, large_idx = np.nonzero(valid & (npix <= 64))[0], np.nonzero(valid & (npix > 64))[0]
+    large_idx = np.flatnonzero(valid & (npix > 64))
 
-    # Tier 1: batched vectorized scatter for small triangles (<= 64 px bbox).
-    if len(small_idx):
-        zf, tf, b0f, b1f = zbuf.ravel(), tribuf.ravel(), b0buf.ravel(), b1buf.ravel()
-        for start in range(0, len(small_idx), 8192):
-            sel = small_idx[start:start + 8192]
-            counts = npix[sel]
-            total = int(counts.sum())
-            if not total:
-                continue
-            rep = np.repeat(sel, counts)
-            off = np.arange(total, dtype=np.int32) - np.repeat(np.cumsum(counts, dtype=np.int32) - counts, counts)
-            iy, ix = miny[rep] + (off // bw[rep]), minx[rep] + (off % bw[rep])
-            dx, dy, ia = (ix + 0.5) - x0[rep], (iy + 0.5) - y0[rep], inv_a[rep]
-            w1, w2 = (dx * e02y[rep] - dy * e02x[rep]) * ia, (e01x[rep] * dy - e01y[rep] * dx) * ia
-            w0 = 1.0 - w1 - w2
-            inside = (w0 >= -1e-5) & (w1 >= -1e-5) & (w2 >= -1e-5)
-            if not inside.any():
-                continue
-            rep = rep[inside]
-            fidx = (iy[inside] * width + ix[inside]).astype(np.int64)
-            w0i, w1i = w0[inside].astype(np.float32), w1[inside].astype(np.float32)
-            zi = (w0i * z0[rep] + w1i * z1[rep] + w2[inside].astype(np.float32) * z2[rep]).astype(np.float32)
-            closer = zi > zf[fidx]
-            if not closer.any():
-                continue
-            fidx, zi, rep, w0i, w1i = fidx[closer], zi[closer], rep[closer], w0i[closer], w1i[closer]
-            ord_z = np.lexsort((zi, fidx))
-            fidx = fidx[ord_z]
-            last = np.r_[fidx[:-1] != fidx[1:], True]
-            win, wf = ord_z[last], fidx[last]
-            zf[wf], tf[wf], b0f[wf], b1f[wf] = zi[win], tri_ids[rep[win]], w0i[win], w1i[win]
+    keys = np.zeros(width * height, dtype=np.uint64)
+    eps = 1e-5
+    depth_out, tri_out = zbuf.ravel(), tribuf.ravel()
+    bary0, bary1 = b0buf.ravel(), b1buf.ravel()
 
-    # Tier 2: direct slice rasterization for large triangles (> 64 px bbox).
-    for i in large_idx:
-        ix0, ix1, iy0, iy1 = int(minx[i]), int(maxx[i]), int(miny[i]), int(maxy[i])
-        xs = np.arange(ix0, ix1, dtype=np.float64)[None, :] + 0.5 - x0[i]
-        ys = np.arange(iy0, iy1, dtype=np.float64)[:, None] + 0.5 - y0[i]
-        w1, w2 = (xs * e02y[i] - ys * e02x[i]) * inv_a[i], (e01x[i] * ys - e01y[i] * xs) * inv_a[i]
+    def scatter(rep, ix, iy):
+        dx, dy = ix + 0.5 - x0[rep], iy + 0.5 - y0[rep]
+        w1 = (dx * e02y[rep] - dy * e02x[rep]) * inv_a[rep]
+        w2 = (e01x[rep] * dy - e01y[rep] * dx) * inv_a[rep]
         w0 = 1.0 - w1 - w2
-        inside = (w0 >= -1e-5) & (w1 >= -1e-5) & (w2 >= -1e-5)
-        if not inside.any():
-            continue
-        z_tri = (w0 * z0[i] + w1 * z1[i] + w2 * z2[i]).astype(np.float32)
-        z_sl = zbuf[iy0:iy1, ix0:ix1]
-        upd = inside & (z_tri > z_sl)
-        if upd.any():
-            z_sl[upd] = z_tri[upd]
-            tribuf[iy0:iy1, ix0:ix1][upd] = tri_ids[i]
-            b0buf[iy0:iy1, ix0:ix1][upd] = w0[upd].astype(np.float32)
-            b1buf[iy0:iy1, ix0:ix1][upd] = w1[upd].astype(np.float32)
+        inside = np.flatnonzero((w0 >= -eps) & (w1 >= -eps) & (w2 >= -eps))
+        if not len(inside):
+            return
+        p = iy[inside] * width + ix[inside]
+        t = rep[inside]
+        depth = (z0[t] + w1[inside] * z1[t] + w2[inside] * z2[t]).astype(np.float32)
+        win = depth_winners(keys, p, depth)
+        dst = p[win]
+        src = inside[win]
+        depth_out[dst] = depth[win]
+        tri_out[dst] = tri_ids[t[win]]
+        bary0[dst] = w0[src]
+        bary1[dst] = w1[src]
+
+    # Tier 1 needs only pixel centres within the box. Keep the original
+    # tier and traversal order for ties. Two negative barycentric weights
+    # can extend a bound by at most twice eps times the axis span.
+    ex, ey = 2 * eps * (xmax - xmin), 2 * eps * (ymax - ymin)
+    sx = np.maximum(minx, np.ceil(xmin - .5 - ex).astype(np.intp))
+    sy = np.maximum(miny, np.ceil(ymin - .5 - ey).astype(np.intp))
+    sw = np.minimum(maxx, np.floor(xmax + .5 + ex).astype(np.intp)) - sx
+    sh = np.minimum(maxy, np.floor(ymax + .5 + ey).astype(np.intp)) - sy
+    small_idx = np.flatnonzero((npix <= 64) & (sw > 0) & (sh > 0))
+    for idx, off in expanded_indices(sw[small_idx] * sh[small_idx], 65536):
+        rep = small_idx[idx]
+        row, col = np.divmod(off, sw[rep])
+        scatter(rep, sx[rep] + col, sy[rep] + row)
+
+    # Tier 2 clips each scanline against the three barycentric half-spaces
+    # before expanding it into pixels, including either winding of open shells.
+    for idx, off in expanded_indices(bh[large_idx], 65536):
+        t = large_idx[idx]
+        row = miny[t] + off
+        dy = row + 0.5 - y0[t]
+        slope1, slope2 = e02y[t] * inv_a[t], -e01y[t] * inv_a[t]
+        c1, c2 = -dy * e02x[t] * inv_a[t], dy * e01x[t] * inv_a[t]
+        left, right = minx[t].astype(float), maxx[t].astype(float) - 1
+        for slope, intercept in ((slope1, c1), (slope2, c2), (-slope1 - slope2, 1 - c1 - c2)):
+            bound = x0[t] - 0.5 + np.divide(-eps - intercept, slope,
+                                            out=np.zeros_like(slope), where=slope != 0)
+            np.maximum(left, bound, out=left, where=slope > 0)
+            np.minimum(right, bound, out=right, where=slope < 0)
+            right[(slope == 0) & (intercept < -eps)] = -1
+        x_start = np.ceil(np.clip(left - 1e-9, 0, width)).astype(int)
+        count = np.maximum(0, np.floor(right + 1e-9).clip(-1, width - 1).astype(int) + 1 - x_start)
+        for line, dx in expanded_indices(count, 65536):
+            scatter(t[line], x_start[line] + dx, row[line])
 
     return {"zbuf": zbuf, "tribuf": tribuf, "b0": b0buf, "b1": b1buf, "scale": scale}
 
 
 def _studio_gradient(height: int, width: int) -> np.ndarray:
+    """Quantize one background column before expanding it to the image."""
     t = np.linspace(0.0, 1.0, height, dtype=np.float32)[:, None, None]
     grad = np.array([0.96, 0.97, 0.985], dtype=np.float32) * (1.0 - t) + np.array([0.89, 0.91, 0.935], dtype=np.float32) * t
-    return np.broadcast_to(grad, (height, width, 3)).copy()
+    return np.repeat((grad * 255.).astype(np.uint8), width, axis=1)
 
 
 def _interpolate_cam_normals(rast: dict, corner_normals: np.ndarray,
                              right: np.ndarray, up: np.ndarray, vdir: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     hit = rast["tribuf"] >= 0
     ncam = np.zeros((*hit.shape, 3), dtype=np.float32)
-    if not hit.any():
-        return hit, ncam
-    w0, w1 = rast["b0"][hit][:, None], rast["b1"][hit][:, None]
-    cn = corner_normals[rast["tribuf"][hit]]
-    nc = (w0 * cn[:, 0] + w1 * cn[:, 1] + (1.0 - w0 - w1) * cn[:, 2]) @ np.stack([right, up, vdir], axis=1).astype(np.float32)
-    nlen = np.linalg.norm(nc, axis=1, keepdims=True)
-    nc = np.where(nlen > 1e-8, nc / np.where(nlen > 1e-8, nlen, 1.0), np.array([0.0, 0.0, 1.0], dtype=np.float32))
-    nc[nc[:, 2] < 0.0] *= -1.0
-    ncam[hit] = nc
+    pixels = np.flatnonzero(hit)
+    basis = np.stack([right, up, vdir], axis=1).astype(np.float32)
+    for start in range(0, len(pixels), 32768):
+        p = pixels[start:start + 32768]
+        tri = rast["tribuf"].ravel()[p]
+        w0, w1 = rast["b0"].ravel()[p], rast["b1"].ravel()[p]
+        w2 = 1. - w0 - w1
+        # Bound the gather to a block of hits. Interpolate each component
+        # in the original order before rotating into camera coordinates.
+        cn = np.take(corner_normals, tri, axis=0)
+        normal = np.empty((len(p), 3), dtype=cn.dtype)
+        for k in range(3):
+            normal[:, k] = w0 * cn[:, 0, k] + w1 * cn[:, 1, k] + w2 * cn[:, 2, k]
+        nc = normal @ basis
+        x, y, z = nc.T
+        length = np.sqrt(x*x + y*y + z*z)
+        bad = ~(length > 1e-8)
+        length[bad] = 1.
+        length[z < 0.] *= -1.
+        nc /= length[:, None]
+        nc[bad] = (0., 0., 1.)
+        ncam.reshape(-1, 3)[p] = nc
     return hit, ncam
 
 
 def _edge_darken_mask(hit: np.ndarray, zbuf: np.ndarray, ncam: np.ndarray) -> np.ndarray:
-    """Screen-space silhouette, depth-jump, and crease contour mask (warning-free)."""
-    h, w = hit.shape
-    edge = np.zeros((h, w), dtype=np.float32)
-    if not hit.any():
-        return edge
-    z_clean = np.where(hit, zbuf, 0.0).astype(np.float32)
+    """Screen-space silhouette, depth-jump, and crease contour mask."""
+    result = np.zeros(hit.shape, dtype=np.float32)
+    rows = np.flatnonzero(hit.any(axis=1))
+    if not len(rows):
+        return result
+    cols = np.flatnonzero(hit.any(axis=0))
+    roi = np.s_[rows[0]:rows[-1]+1, cols[0]:cols[-1]+1]
+    edge, hit, zbuf, ncam = result[roi], hit[roi], zbuf[roi], ncam[roi]
     zv = zbuf[hit]
     dz_thresh = 0.045 * max(float(zv.max() - zv.min()), 1e-6)
-    for dy, dx in ((0, 1), (1, 0), (0, -1), (-1, 0)):
-        h_nb, z_nb, n_nb = np.zeros_like(hit), np.zeros_like(z_clean), np.zeros_like(ncam)
-        sy0, sy1, sx0, sx1 = max(0, -dy), h - max(0, dy), max(0, -dx), w - max(0, dx)
-        ty0, ty1, tx0, tx1 = max(0, dy), h - max(0, -dy), max(0, dx), w - max(0, -dx)
-        h_nb[ty0:ty1, tx0:tx1] = hit[sy0:sy1, sx0:sx1]
-        z_nb[ty0:ty1, tx0:tx1] = z_clean[sy0:sy1, sx0:sx1]
-        n_nb[ty0:ty1, tx0:tx1] = ncam[sy0:sy1, sx0:sx1]
-        both = hit & h_nb
-        edge = np.maximum(edge, np.where(hit & (~h_nb), 0.58, 0.0).astype(np.float32))
-        edge = np.maximum(edge, np.where(both & ((z_clean - z_nb) > dz_thresh), 0.42, 0.0).astype(np.float32))
-        edge = np.maximum(edge, np.where(both & (np.einsum("ijk,ijk->ij", ncam, n_nb) < 0.72), 0.24, 0.0).astype(np.float32))
-    return edge
+    edge[[0, -1], :] = 0.58 * hit[[0, -1], :]
+    edge[:, [0, -1]] = 0.58 * hit[:, [0, -1]]
+    # Reuse scalar scratch for both axes. Only subtract finite hit depths.
+    scratch = np.empty_like(zbuf)
+    for a, b in ((np.s_[:, :-1], np.s_[:, 1:]), (np.s_[:-1, :], np.s_[1:, :])):
+        both = hit[a] & hit[b]
+        tmp = scratch[a]
+        np.einsum("ijk,ijk->ij", ncam[a], ncam[b], out=tmp)
+        crease = both & (tmp < 0.72)
+        np.subtract(zbuf[a], zbuf[b], out=tmp, where=both)
+        for src, dst, nearer in ((a, b, tmp > dz_thresh), (b, a, tmp < -dz_thresh)):
+            np.maximum(edge[src], 0.24, out=edge[src], where=crease)
+            np.maximum(edge[src], 0.42, out=edge[src], where=nearer & both)
+            edge[src][hit[src] & ~hit[dst]] = 0.58
+    return result
+
+
+def _composite(img, rgb, pixels, edge, ink):
+    """Blend contours only at edge hits, then scatter quantized foreground."""
+    weight = edge.ravel()[pixels]
+    contour = np.flatnonzero(weight)
+    alpha = weight[contour, None]
+    rgb[contour] = rgb[contour] * (1. - alpha) + np.asarray(ink, dtype=np.float32) * alpha
+    rgb *= 255.
+    img.reshape(-1, 3)[pixels] = rgb
+    return img
 
 
 def _shade_matcap(rast: dict, hit: np.ndarray, ncam: np.ndarray,
                   tri_part: np.ndarray, n_parts: int) -> np.ndarray:
     img = _studio_gradient(*hit.shape)
-    if not hit.any():
-        return (img * 255.0).astype(np.uint8)
-    n = ncam[hit]
+    pixels = np.flatnonzero(hit)
+    if not len(pixels):
+        return img
+    n = np.take(ncam.reshape(-1, 3), pixels, axis=0)
     l_key = _unit(np.array([-0.46, 0.62, 0.635], dtype=np.float32))
     l_fill = _unit(np.array([0.66, 0.22, 0.718], dtype=np.float32))
     h_key = _unit(l_key + np.array([0.0, 0.0, 1.0], dtype=np.float32))
     ndotl_k = n @ l_key
     diff_k = 0.58 * np.maximum(ndotl_k, 0.0) + 0.42 * (0.5 * ndotl_k + 0.5)
-    ndotl_f = np.maximum(n @ l_fill, 0.0)
-    spec = (np.maximum(n @ h_key, 0.0) ** 36.0) * 0.26
+    diff_k *= .76
+    fill = np.maximum(n @ l_fill, 0.0) * .22
+    spec = (np.maximum(n @ h_key, 0.0) ** 36.0) * 0.26 * .95
     rim = ((1.0 - np.clip(n[:, 2], 0.0, 1.0)) ** 2.6) * 0.22
-    hemi = (0.5 + 0.5 * n[:, 1])[:, None]
-    albedo = _ASSEMBLY_PALETTE[tri_part[rast["tribuf"][hit]] % len(_ASSEMBLY_PALETTE)] if n_parts > 1 else _SINGLE_CLAY_RGB[None, :]
-    amb = np.array([0.74, 0.72, 0.70], dtype=np.float32) * (1.0 - hemi) + np.array([0.96, 0.98, 1.00], dtype=np.float32) * hemi
-    light = (0.24 * amb + 0.76 * diff_k[:, None] * np.array([1.02, 0.99, 0.95], dtype=np.float32)
-             + 0.22 * ndotl_f[:, None] * np.array([0.84, 0.91, 1.00], dtype=np.float32))
-    rgb = albedo * light + spec[:, None] * 0.95 + rim[:, None] * np.array([0.88, 0.93, 1.0], dtype=np.float32)
-    img[hit] = np.clip(rgb, 0.0, 1.0) ** (1.0 / 2.2)
-    edge = _edge_darken_mask(hit, rast["zbuf"], ncam)[:, :, None]
-    img = img * (1.0 - edge) + np.array([0.13, 0.15, 0.19], dtype=np.float32) * edge
-    return (np.clip(img, 0.0, 1.0) * 255.0).astype(np.uint8)
+    hemi = 0.5 + 0.5 * n[:, 1]
+    if n_parts > 1:
+        part = tri_part[rast["tribuf"].ravel()[pixels]]
+        albedo = _ASSEMBLY_PALETTE[part % len(_ASSEMBLY_PALETTE)]
+    else:
+        albedo = _SINGLE_CLAY_RGB[None, :]
+    # Work one channel at a time to avoid multiple full RGB temporaries.
+    rgb = np.empty_like(n)
+    for k, (low, high, key, bounce, rim_color) in enumerate((
+            (.74, .96, 1.02, .84, .88), (.72, .98, .99, .91, .93), (.70, 1., .95, 1., 1.))):
+        light = .24 * (low * (1. - hemi) + high * hemi)
+        light += diff_k * key
+        light += fill * bounce
+        rgb[:, k] = albedo[:, k] * light + spec + rim * rim_color
+    np.clip(rgb, 0., 1., out=rgb)
+    np.power(rgb, 1. / 2.2, out=rgb)
+    edge = _edge_darken_mask(hit, rast["zbuf"], ncam)
+    return _composite(img, rgb, pixels, edge, (.13, .15, .19))
 
 
 def _shade_zebra(hit: np.ndarray, ncam: np.ndarray, zebra_freq: float) -> np.ndarray:
@@ -367,16 +402,17 @@ def _shade_curvature(rast: dict, hit: np.ndarray, ncam: np.ndarray,
                      faces: np.ndarray, v_curv: np.ndarray) -> np.ndarray:
     img = _studio_gradient(*hit.shape)
     if not hit.any():
-        return (img * 255.0).astype(np.uint8)
+        return img
     w0, w1 = rast["b0"][hit], rast["b1"][hit]
     fc = faces[rast["tribuf"][hit]]
     cval = np.clip(w0 * v_curv[fc[:, 0]] + w1 * v_curv[fc[:, 1]] + (1.0 - w0 - w1) * v_curv[fc[:, 2]], -1.0, 1.0)
     base = np.stack([np.interp(cval, _CURV_T, _CURV_RGB[:, k]) for k in range(3)], axis=1).astype(np.float32)
     l_dir = _unit(np.array([-0.40, 0.55, 0.73], dtype=np.float32))
-    img[hit] = np.clip(base * (0.68 + 0.32 * np.maximum(ncam[hit] @ l_dir, 0.0))[:, None], 0.0, 1.0)
-    edge = (_edge_darken_mask(hit, rast["zbuf"], ncam) * 0.65)[:, :, None]
-    img = img * (1.0 - edge) + np.array([0.14, 0.16, 0.20], dtype=np.float32) * edge
-    return (np.clip(img, 0.0, 1.0) * 255.0).astype(np.uint8)
+    base *= (0.68 + 0.32 * np.maximum(ncam[hit] @ l_dir, 0.0))[:, None]
+    np.clip(base, 0., 1., out=base)
+    edge = _edge_darken_mask(hit, rast["zbuf"], ncam)
+    edge *= .65
+    return _composite(img, base, np.flatnonzero(hit), edge, (.14, .16, .20))
 
 
 def _shade_normal(hit: np.ndarray, ncam: np.ndarray) -> np.ndarray:

@@ -339,7 +339,7 @@ def test_tool_schemas_expose_patch_preflight_drawings_and_version_tags():
     assert "3mf" in fmt_desc
     assert "glb" in fmt_desc
 
-    assert VERSION == "1.3.5beta"
+    assert VERSION == "1.3.6beta"
     assert [t["name"] for t in tools.CORE_TOOLS] == [
         "atta_model", "atta_inspect", "atta_deliver", "atta_module",
     ]

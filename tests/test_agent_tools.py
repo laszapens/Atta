@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Contract tests for the Atta v1.3.5beta (gauss-core) 4-tool progressive agent surface."""
+"""Contract tests for the Atta v1.3.6beta (gauss-core) 4-tool progressive agent surface."""
 
 from __future__ import annotations
 

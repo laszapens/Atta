@@ -25,7 +25,7 @@ This module is the repair bench:
 ``laplacian_smooth``
     Taubin smoothing (lambda/mu) — smooths without shrinking.
 ``quadric_decimate``
-    Native tolerance-bounded simplification toward a target face count.
+    Native tolerance-bounded simplification or opt-in quadric edge contraction.
 
 All functions take and return :class:`~atta.mesh.Mesh` in metres, and none of
 them depend on Blender.
@@ -37,6 +37,8 @@ import math
 
 import numpy as np
 
+from ._polygons import earclip
+from ._remesh import EdgeMesh, qem_simplify, relax_tangential
 from .errors import AttaError
 from .mesh import Mesh
 
@@ -54,61 +56,76 @@ def _face_edges(faces):
     return np.vstack([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
 
 
-def _edge_map(faces):
-    """Map each undirected edge to the half-edges that use it."""
-    he = _face_edges(faces)
-    key = np.sort(he, axis=1)
-    order = np.lexsort((key[:, 1], key[:, 0]))
-    key_sorted = key[order]
-    # Group boundaries
-    if len(key_sorted) == 0:
-        return key_sorted, order, np.zeros(0, dtype=np.int64)
-    change = np.any(np.diff(key_sorted, axis=0) != 0, axis=1)
-    group = np.concatenate([[0], np.cumsum(change)])
-    return key_sorted, order, group
+def _union_find(n, a, b):
+    """Batched union by minimum ID with path compression."""
+    parent = np.arange(n)
+    while len(a):
+        lo, hi = np.minimum(a, b), np.maximum(a, b)
+        np.minimum.at(parent, hi, lo)
+        while np.any(parent != parent[parent]):
+            parent = parent[parent]
+        a, b = parent[lo], parent[hi]
+        different = a != b
+        a, b = a[different], b[different]
+    return parent
+
+
+def _halfedges(faces):
+    """Return corner indices grouped by undirected edge."""
+    a = faces.ravel()
+    b = faces[:, [1, 2, 0]].ravel()
+    key = np.minimum(a, b) * (int(a.max()) + 1) + np.maximum(a, b)
+    order = np.argsort(key, kind="stable")
+    starts = np.flatnonzero(np.diff(key[order], prepend=-1))
+    return order, starts, np.diff(np.r_[starts, len(order)])
+
+
+def _next(corner):
+    return corner + 1 - 3 * (corner % 3 == 2)
+
+
+def _fan_roots(faces, left, right):
+    # Link the two corners at each endpoint of every paired edge.
+    v = faces.ravel()
+    same = v[left] == v[right]
+    return _union_find(len(v), np.r_[left, _next(left)],
+                       np.r_[np.where(same, right, _next(right)),
+                             np.where(same, _next(right), right)])
 
 
 def boundary_loops(mesh: Mesh):
-    """Ordered boundary loops as lists of vertex indices.
-
-    A boundary edge is used by exactly one face.  Chaining them gives the
-    holes; each loop is returned in traversal order so it can be capped.
-    """
-    faces = np.asarray(mesh.faces, dtype=np.int64)
-    if len(faces) == 0:
+    """Trace closed boundary halfedges, keeping distinct fans at a pinch."""
+    f = mesh.faces
+    if not len(f):
         return []
-    he = _face_edges(faces)
-    key = np.sort(he, axis=1)
-    uniq, counts = np.unique(key, axis=0, return_counts=True)
-    if not np.any(counts == 1):
+    order, starts, counts = _halfedges(f)
+    rim = order[starts[counts == 1]]
+    if not len(rim):
         return []
-    boundary = uniq[counts == 1]
-    # Build directed adjacency from the actual half-edges on boundary edges.
-    bset = {tuple(e) for e in boundary}
-    nxt = {}
-    for a, b in he:
-        a, b = int(a), int(b)
-        if (min(a, b), max(a, b)) in bset:
-            if a not in nxt:
-                nxt[a] = b
-            elif nxt[a] != b:
-                # Non-manifold boundary: keep the first, ignore the rest.
-                pass
+    pairs = starts[counts == 2]
+    fan = _fan_roots(f, order[pairs], order[pairs + 1])
+    # Each oriented manifold fan has one incoming and one outgoing rim edge.
+    following = dict(zip(fan[rim].tolist(), fan[_next(rim)].tolist()))
     loops = []
-    seen = set()
-    for start in list(nxt.keys()):
-        if start in seen:
+    for node in tuple(following):
+        if node not in following:
             continue
-        loop = []
-        cur = start
-        while cur not in seen and cur in nxt:
-            seen.add(cur)
-            loop.append(cur)
-            cur = nxt[cur]
-            if cur == start:
-                break
-        if len(loop) >= 3:
-            loops.append(loop)
+        path, index = [], {}
+        while node in following:
+            vertex = int(f.flat[node])
+            index[vertex] = len(path)
+            path.append(vertex)
+            node = following.pop(node)
+            # A loop may touch itself even when each fan is a disk.
+            end = int(f.flat[node])
+            if end in index:
+                pos = index[end]
+                cycle = path[pos:]
+                if len(cycle) >= 3:
+                    loops.append(cycle)
+                for v in cycle:
+                    del index[v]
+                del path[pos:]
     return loops
 
 
@@ -137,48 +154,23 @@ def mesh_report(mesh: Mesh) -> dict:
 def weld(mesh: Mesh, tol: float = 1e-9) -> Mesh:
     """Merge vertices closer than ``tol``; drop degenerate and duplicate faces.
 
-    Uses a quantised grid key so it is O(n) rather than O(n²).
+    Connected chains of in-tolerance pairs share their first vertex.
     """
-    verts = np.asarray(mesh.verts, dtype=np.float64)
-    faces = np.asarray(mesh.faces, dtype=np.int64)
-    if len(verts) == 0 or len(faces) == 0:
-        return mesh.copy()
-    tol = max(float(tol), 1e-15)
-    q = np.floor(verts / tol).astype(np.int64)
-    # Include neighbours in the 3x3x3 cell block so a pair straddling a cell
-    # boundary still merges.
-    best = {}
-    remap = np.full(len(verts), -1, dtype=np.int64)
-    out_verts = []
-    for i in range(len(verts)):
-        cell = (int(q[i, 0]), int(q[i, 1]), int(q[i, 2]))
-        found = -1
-        for dx in (-1, 0, 1):
-            for dy in (-1, 0, 1):
-                for dz in (-1, 0, 1):
-                    hit = best.get((cell[0] + dx, cell[1] + dy, cell[2] + dz))
-                    if hit is None:
-                        continue
-                    if float(np.linalg.norm(verts[i] - out_verts[hit])) <= tol:
-                        found = hit
-                        break
-                if found >= 0:
-                    break
-            if found >= 0:
-                break
-        if found < 0:
-            found = len(out_verts)
-            out_verts.append(verts[i])
-            best[cell] = found
-        remap[i] = found
+    from scipy.spatial import cKDTree
 
-    new_verts = np.asarray(out_verts, dtype=np.float64)
+    verts, faces = mesh.verts, mesh.faces
+    if not len(verts):
+        return mesh.copy()
+    tol = float(tol)
+    if not math.isfinite(tol) or tol < 0:
+        raise AttaError("bad_arg", "weld tolerance must be finite and nonnegative", path="tol")
+    pairs = cKDTree(verts).query_pairs(tol, output_type="ndarray")
+    roots = _union_find(len(verts), *pairs.T)
+    used, remap = np.unique(roots, return_inverse=True)
+    new_verts = verts[used]
     new_faces = remap[faces]
-    # Drop degenerate faces (repeated index).
-    keep = ((new_faces[:, 0] != new_faces[:, 1])
-            & (new_faces[:, 1] != new_faces[:, 2])
-            & (new_faces[:, 0] != new_faces[:, 2]))
-    new_faces = new_faces[keep]
+    a, b, c = new_verts[new_faces.T]
+    new_faces = new_faces[np.any(np.cross(b - a, c - a) != 0, axis=1)]
     # Drop duplicate faces (same vertex set).
     if len(new_faces):
         key = np.sort(new_faces, axis=1)
@@ -195,6 +187,8 @@ def fill_holes(mesh: Mesh, *, max_edges=0, mode="centroid") -> Mesh:
     ``mode="fan"`` triangulates from the loop's first vertex; ``"centroid"``
     adds a centre vertex and fans from it (better for non-convex holes);
     ``"planar"`` projects to the loop's best-fit plane and ear-clips.
+    ``"liepa"`` uses a cubic dynamic program on the 3D boundary, minimizing
+    the worst dihedral angle with total triangle area as the tie breaker.
 
     ``max_edges`` skips loops longer than that (0 = no limit), so a repair can
     close pinholes without inventing a giant lid over a genuinely open shape.
@@ -202,6 +196,12 @@ def fill_holes(mesh: Mesh, *, max_edges=0, mode="centroid") -> Mesh:
     loops = boundary_loops(mesh)
     if not loops:
         return mesh.copy()
+    if mode == "liepa":
+        order, starts, _ = _halfedges(mesh.faces)
+        edges = order[starts]
+        source = mesh.faces.ravel()
+        existing = {tuple(sorted((int(a), int(b)))): int(fi)
+                    for a, b, fi in zip(source[edges], source[_next(edges)], edges // 3)}
     verts = [np.asarray(mesh.verts, dtype=np.float64)]
     faces = [np.asarray(mesh.faces, dtype=np.int64)]
     offset = len(verts[0])
@@ -211,17 +211,16 @@ def fill_holes(mesh: Mesh, *, max_edges=0, mode="centroid") -> Mesh:
         if max_edges and len(loop) > int(max_edges):
             continue
         pts = verts[0][np.asarray(loop, dtype=np.int64)]
-        mode_local = mode
+        if mode == "liepa":
+            extra_faces.extend(_liepa_cap(mesh, loop[::-1], existing))
+            continue
         if mode == "planar":
             tri = _earclip_3d(pts)
             if tri is not None:
-                for (a, b, c) in tri:
-                    extra_faces.append((loop[a], loop[b], loop[c]))
-                continue
-            # Ear clipping failed (self-intersecting or degenerate loop);
-            # fall back to a centroid fan, which always produces triangles.
-            mode_local = "centroid"
-        if mode_local == "fan":
+                extra_faces.extend((loop[a], loop[b], loop[c]) for a, b, c in tri)
+            # An ambiguous cap is safer left open for inspection.
+            continue
+        if mode == "fan":
             for i in range(1, len(loop) - 1):
                 extra_faces.append((loop[0], loop[i], loop[i + 1]))
         else:
@@ -240,60 +239,85 @@ def fill_holes(mesh: Mesh, *, max_edges=0, mode="centroid") -> Mesh:
     return orient_consistently(out)
 
 
+def _liepa_cap(mesh, loop, existing):
+    """Liepa triangulation with the exposed triangle stored for each span."""
+    k = len(loop)
+    p = mesh.verts[loop]
+    rim = [existing[tuple(sorted((loop[i - 1], loop[i])))] for i in range(k)]
+    a, b, c = mesh.verts[mesh.faces[rim].T]
+    exterior = np.cross(b - a, c - a)
+    exterior /= np.maximum(np.linalg.norm(exterior, axis=1, keepdims=True), 1e-30)
+    if k == 3 and len(set(rim)) == 1:
+        return []
+
+    # A chord already on the mesh would introduce a non-manifold edge.
+    allowed = np.ones((k, k), dtype=bool)
+    for i in range(k):
+        for j in range(i + 2, k):
+            allowed[i, j] = tuple(sorted((loop[i], loop[j]))) not in existing
+    allowed[0, -1] = True
+    area = np.full((k, k), np.inf)
+    quality = np.full((k, k), -np.inf)
+    normal = np.zeros((k, k, 3))
+    split = np.full((k, k), -1, dtype=int)
+    i = np.arange(k - 1)
+    area[i, i + 1] = 0
+    quality[i, i + 1] = 1
+    normal[i, i + 1] = exterior[1:]
+    # For a planar concave rim reject ears outside the polygon.
+    q = p - p.mean(axis=0)
+    axis = np.cross(q, np.roll(q, -1, axis=0)).sum(axis=0)
+    axis /= max(np.linalg.norm(axis), 1e-30)
+    planar = np.max(np.abs(q @ axis)) < 1e-10 * np.linalg.norm(q, axis=1).max()
+
+    for span in range(2, k):
+        i = np.arange(k - span)[:, None]
+        j = i + span
+        mid = i + np.arange(1, span)
+        raw = np.cross(p[mid] - p[i], p[j] - p[i])
+        size = np.linalg.norm(raw, axis=2)
+        n = raw / np.maximum(size[:, :, None], 1e-30)
+        cost = area[i, mid] + area[mid, j] + 0.5 * size
+        valid = (size > 0) & np.isfinite(cost) & allowed[i, j]
+        if planar:
+            valid &= n @ axis > 0
+        # Maximizing the minimum cosine minimizes the largest dihedral.
+        score = np.minimum(quality[i, mid], quality[mid, j])
+        score = np.minimum(score, (n * normal[i, mid]).sum(axis=2))
+        score = np.minimum(score, (n * normal[mid, j]).sum(axis=2))
+        if span == k - 1:
+            score = np.minimum(score, n @ exterior[0])
+        score[~valid] = -np.inf
+        tied = valid & (score >= score.max(axis=1, keepdims=True) - 1e-12)
+        best = np.argmin(np.where(tied, cost, np.inf), axis=1)
+        rows = np.flatnonzero(valid.any(axis=1))
+        select = (rows, best[rows])
+        pos = (rows, rows + span)
+        area[pos], quality[pos] = cost[select], score[select]
+        normal[pos], split[pos] = n[select], mid[select]
+    if split[0, -1] < 0:
+        return []
+    triangles, stack = [], [(0, k - 1)]
+    while stack:
+        i, j = stack.pop()
+        if j - i > 1:
+            m = split[i, j]
+            triangles.append((loop[i], loop[m], loop[j]))
+            stack.extend(((i, m), (m, j)))
+    return triangles
+
+
 def _earclip_3d(pts):
     """Ear-clip a planar-ish 3D polygon; returns index triples or None."""
     n = len(pts)
     if n < 3:
         return None
-    c = pts.mean(axis=0)
-    q = pts - c
+    q = pts - pts.mean(axis=0)
     _, _, vt = np.linalg.svd(q, full_matrices=False)
-    p2 = q @ vt[:2].T
-    # Ensure CCW
-    area = 0.5 * float(np.sum(p2[:, 0] * np.roll(p2[:, 1], -1)
-                              - p2[:, 1] * np.roll(p2[:, 0], -1)))
-    order = list(range(n))
-    if area < 0:
-        order.reverse()
-        p2 = p2[order]
-    idx = list(range(len(order)))
-    out = []
-    guard = 0
-    while len(idx) > 3 and guard < 4 * n * n:
-        guard += 1
-        clipped = False
-        for k in range(len(idx)):
-            i0, i1, i2 = idx[k - 1], idx[k], idx[(k + 1) % len(idx)]
-            a, b, c2 = p2[i0], p2[i1], p2[i2]
-            cross = (b[0] - a[0]) * (c2[1] - a[1]) - (b[1] - a[1]) * (c2[0] - a[0])
-            if cross <= 1e-18:
-                continue
-            ok = True
-            for m in idx:
-                if m in (i0, i1, i2):
-                    continue
-                if _pt_in_tri(p2[m], a, b, c2):
-                    ok = False
-                    break
-            if ok:
-                out.append((order[i0], order[i1], order[i2]))
-                idx.pop(k)
-                clipped = True
-                break
-        if not clipped:
-            return None
-    if len(idx) == 3:
-        out.append((order[idx[0]], order[idx[1]], order[idx[2]]))
-    return out
-
-
-def _pt_in_tri(p, a, b, c):
-    d1 = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
-    d2 = (c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0])
-    d3 = (a[0] - c[0]) * (p[1] - c[1]) - (a[1] - c[1]) * (p[0] - c[0])
-    has_neg = (d1 < 0) or (d2 < 0) or (d3 < 0)
-    has_pos = (d1 > 0) or (d2 > 0) or (d3 > 0)
-    return not (has_neg and has_pos)
+    try:
+        return earclip(q @ vt[:2].T)
+    except AttaError:
+        return None
 
 
 # ---------------------------------------------------------------- winding
@@ -312,46 +336,63 @@ def orient_consistently(mesh: Mesh) -> Mesh:
     verts = np.asarray(mesh.verts, dtype=np.float64)
     n_f = len(faces)
 
-    # Directed half-edge -> list of (face, corner)
-    directed = {}
-    for fi in range(n_f):
-        for k in range(3):
-            a = int(faces[fi, k])
-            b = int(faces[fi, (k + 1) % 3])
-            directed.setdefault((a, b), []).append(fi)
+    order, starts, counts = _halfedges(faces)
+    pair = starts[counts == 2]
+    a, b = order[pair], order[pair + 1]
+    same = faces.ravel()[a] == faces.ravel()[b]
+    neighbors = [[] for _ in range(n_f)]
+    for i, j, reverse in zip((a // 3).tolist(), (b // 3).tolist(), same.tolist()):
+        neighbors[i].append((j, reverse))
+        neighbors[j].append((i, reverse))
 
+    shells = []
     visited = np.zeros(n_f, dtype=bool)
     flip = np.zeros(n_f, dtype=bool)
     for seed in range(n_f):
         if visited[seed]:
             continue
         visited[seed] = True
-        stack = [seed]
+        group, stack = [], [seed]
+        closed = True
         while stack:
             fi = stack.pop()
-            for k in range(3):
-                a = int(faces[fi, k])
-                b = int(faces[fi, (k + 1) % 3])
-                # A neighbour using (b, a) already agrees with this face;
-                # a neighbour using (a, b) is wound the other way.
-                for nb in directed.get((b, a), []):
-                    if nb == fi or visited[nb]:
-                        continue
+            group.append(fi)
+            closed &= len(neighbors[fi]) == 3
+            for nb, reverse in neighbors[fi]:
+                if not visited[nb]:
                     visited[nb] = True
-                    flip[nb] = flip[fi]
+                    flip[nb] = flip[fi] ^ reverse
                     stack.append(nb)
-                for nb in directed.get((a, b), []):
-                    if nb == fi or visited[nb]:
-                        continue
-                    visited[nb] = True
-                    flip[nb] = not flip[fi]
-                    stack.append(nb)
-    faces[flip] = faces[flip][:, ::-1]
-    out = Mesh(verts, faces, dict(mesh.meta))
-    signed, _ = _signed_volume(out)
-    if signed < 0.0:
-        out = Mesh(verts, faces[:, ::-1].copy(), dict(mesh.meta))
-    return out
+        if closed:
+            ids = np.asarray(group)
+            points = verts[faces[ids].ravel()]
+            shells.append((ids, points.min(axis=0), points.max(axis=0)))
+    faces[flip] = faces[flip, ::-1]
+
+    # Even nesting depth bounds material, odd depth bounds a cavity.
+    # A vertex of the tested component is a reliable sample even for a
+    # concave shell whose centroid is outside it.
+    for ids, lo, hi in shells:
+        sample = verts[faces[ids[0], 0]]
+        inside = False
+        for other, outer_lo, outer_hi in shells:
+            if other is ids or np.any(lo < outer_lo) or np.any(hi > outer_hi):
+                continue
+            inside ^= _contains_point(verts[faces[other]], sample)
+        signed, _ = _signed_volume(Mesh(verts, faces[ids]))
+        if (signed < 0) != inside:
+            faces[ids] = faces[ids, ::-1]
+    return Mesh(verts.copy(), faces, dict(mesh.meta))
+
+
+def _contains_point(triangles, point):
+    """Classify against a closed shell by its signed solid angle."""
+    rays = triangles - point
+    rays /= np.maximum(np.linalg.norm(rays, axis=2, keepdims=True), 1e-300)
+    a, b, c = rays.transpose(1, 0, 2)
+    num = np.einsum("ij,ij->i", a, np.cross(b, c))
+    den = 1 + (a * b + b * c + c * a).sum(axis=1)
+    return bool(abs(np.arctan2(num, den).sum()) > np.pi)
 
 
 def _signed_volume(mesh):
@@ -368,51 +409,55 @@ def _signed_volume(mesh):
 # ---------------------------------------------------------------- cleanup
 
 def remove_non_manifold(mesh: Mesh) -> Mesh:
-    """Split non-manifold edges so the surface becomes manifold.
+    """Give each connected fan at a vertex its own vertex index.
 
-    A non-manifold edge is used by three or more faces.  We keep the two faces
-    that form the most consistent pair and duplicate the edge for the rest,
-    which separates the sheets without moving any geometry.
+    Across an overloaded edge prefer continuations already connected around
+    its endpoints, then opposite sides of the smoothest sheet. All faces in
+    the resulting fan share the duplicate, including those away from the edge.
     """
-    verts = np.asarray(mesh.verts, dtype=np.float64)
-    faces = np.asarray(mesh.faces, dtype=np.int64)
-    if len(faces) == 0:
+    v, f = mesh.verts, mesh.faces
+    if not len(f):
         return mesh.copy()
-    he = _face_edges(faces)
-    key = np.sort(he, axis=1)
-    uniq, counts = np.unique(key, axis=0, return_counts=True)
-    bad = uniq[counts > 2]
-    if len(bad) == 0:
-        return mesh.copy()
-
-    # For each bad edge, duplicate one endpoint for every face beyond the
-    # second, so each extra sheet gets its own vertex.
-    new_verts = [verts]
+    order, starts, counts = _halfedges(f)
+    pair = starts[counts == 2]
+    left, right = order[pair], order[pair + 1]
+    fan = _fan_roots(f, left, right)
     extra = []
-    faces = faces.copy()
-    bad_set = {tuple(e) for e in bad}
-    seen = {}
-    for fi in range(len(faces)):
-        for k in range(3):
-            a = int(faces[fi, k])
-            b = int(faces[fi, (k + 1) % 3])
-            e = (min(a, b), max(a, b))
-            if e not in bad_set:
-                continue
-            n = seen.get(e, 0)
-            seen[e] = n + 1
-            if n >= 2:
-                # Give this face its own copy of both endpoints.
-                ia = len(verts) + len(extra)
-                extra.append(verts[a])
-                ib = len(verts) + len(extra)
-                extra.append(verts[b])
-                faces[fi, k] = ia
-                faces[fi, (k + 1) % 3] = ib
-    if not extra:
+    for start, count in zip(starts[counts > 2], counts[counts > 2]):
+        corners = order[start:start + count]
+        a, b = sorted((f.flat[corners[0]], f.flat[_next(corners[0])]))
+        at_a = np.where(f.ravel()[corners] == a, corners, _next(corners))
+        at_b = np.where(at_a == corners, _next(corners), corners)
+        spokes = v[f.ravel()[_next(_next(corners))]] - v[a]
+        axis = v[b] - v[a]
+        axis = axis / max(np.linalg.norm(axis), 1e-30)
+        spokes -= (spokes @ axis)[:, None] * axis
+        spokes /= np.maximum(np.linalg.norm(spokes, axis=1, keepdims=True), 1e-30)
+        i, j = np.triu_indices(count, 1)
+        joined = ((fan[at_a[i]] == fan[at_a[j]]).astype(int)
+                  + (fan[at_b[i]] == fan[at_b[j]]))
+        cosine = np.einsum("ij,ij->i", spokes[i], spokes[j])
+        used = set()
+        for k in np.lexsort((cosine, -joined)):
+            if i[k] not in used and j[k] not in used:
+                extra.append((corners[i[k]], corners[j[k]]))
+                used.update((i[k], j[k]))
+    if extra:
+        l, r = np.asarray(extra).T
+        fan = _fan_roots(f, np.r_[left, l], np.r_[right, r])
+
+    # Preserve original IDs for the first fan and all untouched vertices.
+    roots = np.flatnonzero(fan == np.arange(len(fan)))
+    vertices = f.ravel()[roots]
+    _, first = np.unique(vertices, return_index=True)
+    duplicate = np.ones(len(roots), dtype=bool)
+    duplicate[first] = False
+    if not duplicate.any():
         return mesh.copy()
-    all_verts = np.vstack([verts, np.asarray(extra)])
-    return Mesh(all_verts, faces, dict(mesh.meta))
+    mapping = f.ravel().copy()
+    mapping[roots[duplicate]] = len(v) + np.arange(duplicate.sum())
+    return Mesh(np.vstack((v, v[vertices[duplicate]])), mapping[fan].reshape(-1, 3),
+                dict(mesh.meta))
 
 
 def remove_small_components(mesh: Mesh, *, min_faces=8, min_volume_mm3=0.0):
@@ -461,10 +506,11 @@ def remesh_isotropic(mesh: Mesh, target_edge=None, *, iterations=1,
                      split_factor=1.5, collapse_factor=0.5) -> Mesh:
     """Split long edges and collapse short ones toward ``target_edge``.
 
-    This is a simple isotropic remesher: it does not move vertices, so it
-    preserves the shape exactly while making triangle sizes uniform (which is
-    what downstream smoothing and decimation need).
+    Each Botsch-Kobbelt pass also equalizes valence by local edge flips
+    and relaxes smooth interior vertices tangentially on the input surface.
     """
+    if not len(mesh.faces):
+        return mesh.copy()
     out = mesh.copy()
     if target_edge is None:
         edges = _unique_edges(out)
@@ -479,7 +525,10 @@ def remesh_isotropic(mesh: Mesh, target_edge=None, *, iterations=1,
                         path="target_edge", fix="pass a length in metres")
     for _ in range(max(1, int(iterations))):
         out = _split_long(out, target * split_factor)
-        out = _collapse_short(out, target * collapse_factor)
+        out = _collapse_short(out, target * collapse_factor, target * split_factor)
+        edit = EdgeMesh(out)
+        edit.equalize_valence()
+        out = relax_tangential(edit.export(), mesh)
     return out
 
 
@@ -535,37 +584,13 @@ def _split_long(mesh: Mesh, limit: float) -> Mesh:
     return Mesh(all_verts, np.asarray(new_faces, dtype=np.int64), dict(mesh.meta))
 
 
-def _collapse_short(mesh: Mesh, limit: float) -> Mesh:
-    """Collapse short edges by merging the pair at its midpoint."""
-    v = np.asarray(mesh.verts, dtype=np.float64).copy()
-    faces = np.asarray(mesh.faces, dtype=np.int64).copy()
-    edges = _unique_edges(mesh)
-    if len(edges) == 0:
+def _collapse_short(mesh: Mesh, limit: float, max_length=None) -> Mesh:
+    """Apply safe one-ring edits, compacting vertex indices only once."""
+    if not len(mesh.faces) or limit <= 0:
         return mesh
-    lengths = np.linalg.norm(v[edges[:, 0]] - v[edges[:, 1]], axis=1)
-    short = edges[lengths < limit]
-    if len(short) == 0:
-        return mesh
-    remap = np.arange(len(v))
-    for a, b in short:
-        a, b = int(a), int(b)
-        ra, rb = remap[a], remap[b]
-        if ra == rb:
-            continue
-        keep, drop = min(ra, rb), max(ra, rb)
-        v[keep] = (v[keep] + v[drop]) * 0.5
-        remap[remap == drop] = keep
-    faces = remap[faces]
-    keep = ((faces[:, 0] != faces[:, 1]) & (faces[:, 1] != faces[:, 2])
-            & (faces[:, 0] != faces[:, 2]))
-    faces = faces[keep]
-    if len(faces):
-        key = np.sort(faces, axis=1)
-        _, idx = np.unique(key, axis=0, return_index=True)
-        faces = faces[np.sort(idx)]
-    # Compact unused vertices.
-    used, inv = np.unique(faces.ravel(), return_inverse=True)
-    return Mesh(v[used], inv.reshape(-1, 3), dict(mesh.meta))
+    edit = EdgeMesh(mesh)
+    edit.collapse_short(limit, max_length)
+    return edit.export()
 
 
 def laplacian_smooth(mesh: Mesh, *, iterations=10, lam=0.5, mu=-0.53,
@@ -607,20 +632,23 @@ def laplacian_smooth(mesh: Mesh, *, iterations=10, lam=0.5, mu=-0.53,
 
 
 def quadric_decimate(mesh: Mesh, target_faces: int, *, max_error=None,
-                     max_iterations=12) -> Mesh:
-    """Simplify a solid toward a face target within a surface error budget.
+                     max_iterations=12, method="manifold_tolerance") -> Mesh:
+    """Simplify toward a face target, with lengths in metres.
 
-    The historical name is retained for callers; the implementation uses
-    Manifold's native tolerance simplifier, not quadric error metrics. Lengths
-    are metres. The default budget is 0.2% of the bounding-box diagonal; use an
-    explicit ``max_error`` for thin walls or dimensional interfaces.
+    The default Manifold backend uses 0.2% of the bounding-box diagonal
+    unless an explicit surface tolerance is supplied. ``method="qem"``
+    enables Garland-Heckbert contractions on open or closed meshes. QEM
+    is uncapped by default. An explicit budget bounds cumulative vertex
+    motion conservatively, independently of the plane metric used for ranking.
 
     The target is best effort: topology and error take priority over face
-    count. Unsupported/open inputs and rejected results are returned unchanged
+    count. Unsupported inputs and rejected results are returned unchanged
     with a reason in ``meta['decimation']``. No positional weld is performed.
     """
+    if method not in ("manifold_tolerance", "qem"):
+        raise AttaError("bad_arg", "expected manifold_tolerance or qem", path="method")
     try:
-        target = max(4, int(target_faces))
+        target = max(1 if method == "qem" else 4, int(target_faces))
         iterations = int(max_iterations)
         error = (float(mesh.bbox()["diag"]) * 0.002 if max_error is None
                  else float(max_error))
@@ -637,11 +665,16 @@ def quadric_decimate(mesh: Mesh, target_faces: int, *, max_error=None,
                         path="repair.decimate", fix="remove non-finite coordinates")
 
     report = {
-        "method": "manifold_tolerance", "units": "m",
+        "method": method, "units": "m",
         "input_faces": len(mesh.faces), "target_faces": target,
-        "max_error": error, "tolerance": 0.0, "evaluations": 0,
+        "max_error": error, "tolerance": 0.0, "evaluations": 0, "surface_error_bound": 0.0,
         "error_bound_kind": "backend_surface_tolerance",
     }
+
+    if method == "qem":
+        report.update(max_error=None if max_error is None else error,
+                      error_bound_kind="cumulative_vertex_motion",
+                      contractions=0)
 
     def finish(result, reason, tolerance=0.0):
         result = result.copy()
@@ -654,9 +687,25 @@ def quadric_decimate(mesh: Mesh, target_faces: int, *, max_error=None,
 
     if len(mesh.faces) <= target:
         return finish(mesh, "already_within_target")
-    if error == 0:
+    if error == 0 and (method != "qem" or max_error is not None):
         return finish(mesh, "zero_error_budget")
     before = mesh.topology()
+    if method == "qem":
+        if before["non_manifold_edges"] or before["degenerate_faces"]:
+            return finish(mesh, "input_not_manifold")
+        roundoff = float(np.max(np.abs(np.spacing(mesh.verts)))) * 2.0
+        budget = None if max_error is None else error - roundoff
+        result, reason, contractions, bound = qem_simplify(mesh, target, budget)
+        after = result.topology()
+        if (after["non_manifold_edges"] or after["degenerate_faces"]
+                or (before["closed"] and (not after["closed"]
+                    or after["genus"] != before["genus"]
+                    or after["n_components"] != before["n_components"]))):
+            return finish(mesh, "topology_guard")
+        report.update(contractions=contractions,
+                      surface_error_bound=bound + roundoff if contractions else 0.)
+        return finish(result, reason)
+
     if not before["closed"] or before["degenerate_faces"]:
         return finish(mesh, "input_not_closed_manifold")
 
@@ -687,7 +736,7 @@ def quadric_decimate(mesh: Mesh, target_faces: int, *, max_error=None,
             scale = float(np.max(np.abs(verts))) if verts.size else 1.0
             import_error = max(1e-12 * max(scale, 1.0), float(np.finfo(np.float64).eps) * 8.0)
         roundoff = float(np.max(np.abs(np.spacing(mesh.verts)))) * 2.0
-        available = error - import_error - roundoff
+        available = float(np.nextafter(error - import_error - roundoff, 0.0))
         if available <= import_error:
             return finish(mesh, "below_backend_precision")
         signature = sorted(part.genus() for part in solid.decompose())
@@ -704,9 +753,9 @@ def quadric_decimate(mesh: Mesh, target_faces: int, *, max_error=None,
         if best is None:
             return finish(mesh, "topology_guard")
         if best[1] <= target:
-            low, high = import_error, available
-            for _ in range(iterations - 1):
-                mid = (low + high) * 0.5
+            low, high = max(import_error, np.finfo(float).tiny), available
+            for _ in range(min(iterations, 12) - 1):
+                mid = math.exp(0.5 * (math.log(low) + math.log(high)))
                 trial = candidate(mid)
                 if trial is not None and trial[1] <= target:
                     best, high = trial, mid

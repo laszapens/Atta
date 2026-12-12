@@ -136,7 +136,7 @@ def raycast_grid(mesh: M.Mesh, axis="z", res=(32, 32), bounds=None,
         t = np.full(nx * ny, np.inf)
     else:
         a, e1, e2 = _tri_edges(v, f)
-        t = _ray_reduce(origins, dirs, a, e1, e2, mode="min", t_min=margin * 0.5)
+        t = _ray_reduce(origins, dirs, a, e1, e2, mode="min", t_min=margin * 0.5, mesh=mesh)
     hit = np.isfinite(t)
     depth = np.where(hit, np.maximum(t - margin, 0.0) * 1000.0, -1.0)
     depth = depth.reshape(ny, nx)
@@ -652,7 +652,7 @@ def _inside_many(points_m, mesh: M.Mesh, n_dirs=5):
         origins = p + d * 1e-7
         dirs = np.tile(d, (len(p), 1))
         cnt = _ray_reduce(origins, dirs, a, e1, e2, mode="count",
-                          t_min=1e-9)
+                          t_min=1e-9, mesh=mesh)
         votes += (cnt % 2 == 1).astype(np.int64)
         used += 1
     return votes >= (used // 2 + 1)

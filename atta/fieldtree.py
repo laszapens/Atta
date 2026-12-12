@@ -13,7 +13,9 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from . import sdf, sdfkit
+from . import sdf, sdfkit, _interval as iv
+from ._interval import (iv_const as const, iv_add as add, iv_sub as sub, iv_neg as neg,
+                        iv_mul as mul, iv_abs, iv_min, iv_max, iv_hypot2, iv_hypot3)
 from .errors import AttaError
 
 MAX_NODES = 128
@@ -88,6 +90,7 @@ class Field:
     nodes: int
     cost: int
     depth: int
+    interval: object | None = None
 
     def __call__(self, points):
         try:
@@ -109,15 +112,25 @@ def compile_tree(tree, *, scale=1.0, path="tree"):
     scale = number(scale, "scale", positive=True)
     seen_nodes = 0
     max_depth = 0
+    extreme_scale = False
+
+    def track_scale(values):
+        # Interior samples can underflow even when both AABB endpoints are
+        # representable (e.g. fractional coordinates squared by value noise).
+        # Leave exponent headroom for products and cancellation near zero.
+        nonlocal extreme_scale
+        for value in values:
+            if value and not 1e-60 <= abs(value) <= 1e60:
+                extreme_scale = True
 
     def visit(node, where, depth):
         try:
             with np.errstate(over="raise", invalid="raise", divide="raise", under="raise"):
-                evaluate, cost = compile_node(node, where, depth)
+                evaluate, cost, interval = compile_node(node, where, depth)
         except (FloatingPointError, OverflowError, ZeroDivisionError) as exc:
             raise AttaError("bad_arg", "field parameters are not representable",
                             path=where, fix="use representable lengths in a local coordinate frame") from exc
-        return _checked(evaluate, where), cost
+        return _checked(evaluate, where), cost, interval
 
     def compile_node(node, where, depth):
         nonlocal seen_nodes, max_depth
@@ -157,7 +170,9 @@ def compile_tree(tree, *, scale=1.0, path="tree"):
             _bad("unknown field arguments: " + ", ".join(sorted(extra)), where)
 
         def num(key, default=None, **kwargs):
-            return number(node.get(key, default), where + "." + key, **kwargs)
+            value = number(node.get(key, default), where + "." + key, **kwargs)
+            track_scale((value,))
+            return value
 
         def length(key, default=None, **kwargs):
             source = num(key, default, **kwargs)
@@ -168,6 +183,7 @@ def compile_tree(tree, *, scale=1.0, path="tree"):
             if source != 0 and value == 0:
                 _bad("length underflows to zero after unit scaling", where + "." + key,
                      "build the feature in local units or increase the scaling factor")
+            track_scale((value,))
             return value
 
         def vec(key, default=None, *, scaled=True, positive=False):
@@ -179,6 +195,7 @@ def compile_tree(tree, *, scale=1.0, path="tree"):
             if positive and np.any(value <= 0):
                 _bad("vector underflows to zero after unit scaling", where + "." + key,
                      "build the feature in local units or lower the scaling factor")
+            track_scale(value)
             return value
 
         def axis():
@@ -201,14 +218,25 @@ def compile_tree(tree, *, scale=1.0, path="tree"):
             fn = methods[op]
             def combined(p):
                 result = compiled[0][0](p)
-                for child, _ in compiled[1:]:
+                for child, _, _ in compiled[1:]:
                     other = child(p)
                     result = fn(result, other, k) if k else fn(result, other)
                 return result
-            return combined, 1 + sum(c[1] for c in compiled)
+            def combined_iv(box):
+                result = compiled[0][2](box)
+                for _, _, other in compiled[1:]:
+                    b = other(box)
+                    if op.endswith("union"):
+                        result = iv.iv_smooth_min(result, b, k)
+                    else:
+                        if op.endswith("difference"):
+                            b = neg(b)
+                        result = neg(iv.iv_smooth_min(neg(result), neg(b), k))
+                return result
+            return combined, 1 + sum(c[1] for c in compiled), combined_iv
 
         if "child" in keys:
-            child, cost = visit(node.get("child"), where + ".child", depth + 1)
+            child, cost, child_iv = visit(node.get("child"), where + ".child", depth + 1)
             if op == "transform":
                 shift = vec("translate", [0, 0, 0])
                 rotation = _rotation(vec("rotate_deg", [0, 0, 0], scaled=False))
@@ -224,13 +252,24 @@ def compile_tree(tree, *, scale=1.0, path="tree"):
                                              q[:, 1] * rotation[1, k] +
                                              q[:, 2] * rotation[2, k] for k in range(3)])
                     return factor * child(local / factor)
-                return transformed, cost + 1
+                def transformed_iv(box):
+                    # Each linear form attains its extrema at two of the eight
+                    # corners. Signed interval products select them per axis.
+                    q = [sub(a, const(t)) for a, t in zip(box, shift)]
+                    local = []
+                    for col in rotation.T:
+                        x, y, z = (mul(a, const(t)) for a, t in zip(q, col))
+                        local.append(iv._out(*(v / factor for v in add(add(x, y), z))))
+                    return mul(const(factor), child_iv(local))
+                return transformed, cost + 1, transformed_iv
             if op == "shell":
                 thickness = length("thickness", positive=True)
-                return lambda p: np.abs(child(p)) - thickness / 2, cost + 1
+                return (lambda p: np.abs(child(p)) - thickness / 2, cost + 1,
+                        lambda box: sub(iv_abs(child_iv(box)), const(thickness / 2)))
             if op == "offset":
                 distance = length("distance")
-                return lambda p: child(p) - distance, cost + 1
+                return (lambda p: child(p) - distance, cost + 1,
+                        lambda box: sub(child_iv(box), const(distance)))
             if op == "twist":
                 angle_deg = num("angle_deg")
                 rate = math.radians(angle_deg) / length("length", positive=True)
@@ -246,7 +285,14 @@ def compile_tree(tree, *, scale=1.0, path="tree"):
                     q[:, i] = c * p[:, i] - s * p[:, j]
                     q[:, j] = s * p[:, i] + c * p[:, j]
                     return child(q)
-                return twisted, cost + 1
+                def twisted_iv(box):
+                    angle = mul(const(-rate), box[ax])
+                    c, s = iv.iv_cos(angle), iv.iv_sin(angle)
+                    q = list(box)
+                    q[i] = sub(mul(c, box[i]), mul(s, box[j]))
+                    q[j] = add(mul(s, box[i]), mul(c, box[j]))
+                    return child_iv(q)
+                return twisted, cost + 1, twisted_iv
             amplitude = length("amplitude", nonnegative=True)
             wavelength = length("wavelength", positive=True)
             seed = integer(node.get("seed", 0), where + ".seed", 0, 2**31 - 1)
@@ -260,7 +306,13 @@ def compile_tree(tree, *, scale=1.0, path="tree"):
                          "move the field into a local coordinate frame")
                 return child(p) + amplitude * sdfkit.fbm(
                     q[:, 0], q[:, 1], q[:, 2], octaves=octaves, seed=seed)
-            return noisy, cost + 8 * octaves
+            def noisy_iv(box):
+                # A warp can put the largest lattice coordinate inside the grid.
+                if any(np.any(iv_abs(a)[1] / wavelength * 2**octaves > 2**30) for a in box):
+                    raise FloatingPointError
+                lo, hi = child_iv(box)
+                return iv.widen(lo, hi + amplitude, max(1., amplitude))
+            return noisy, cost + 8 * octaves, noisy_iv
 
         if op in ("gyroid", "schwarz_p", "diamond", "neovius"):
             period = length("period", positive=True)
@@ -284,7 +336,21 @@ def compile_tree(tree, *, scale=1.0, path="tree"):
                         return sdfkit.tpms_sheet_distance(
                             op, p[:, 0], p[:, 1], p[:, 2], period, thickness,
                             phase=phase_cells, newton_steps=3)
-                return periodic_metric, 6
+                def metric_iv(box):
+                    # d0 <= max|F| / (0.05*k). Newton displacement is
+                    # capped at 0.4 + 3*0.5 radians even without convergence.
+                    k = 2 * math.pi / period
+                    q = [add(mul(a, const(k)), const(2 * math.pi * t))
+                         for a, t in zip(box, phase_cells)]
+                    low, high = iv.periodic_level(op, q)
+                    partial = {"gyroid": 2, "diamond": 4, "schwarz_p": 1, "neovius": 7}[op]
+                    dmin = low / math.sqrt(3 * partial**2 + .05**2) / k
+                    half = thickness / 2
+                    solve = dmin <= 1.6 * (half + max(half, .15 * period)) * (1 + 1e-12)
+                    lower = np.where(solve, 0., dmin)
+                    upper = np.maximum(high / .05, np.where(solve, 1.9, 0.)) / k
+                    return iv.widen(lower - half, upper - half, max(period, 1.))
+                return periodic_metric, 6, metric_iv
 
             band = num("band", .25, positive=True)
 
@@ -302,14 +368,27 @@ def compile_tree(tree, *, scale=1.0, path="tree"):
                     value = 3.0 * (cx + cy + cz) + 4.0 * cx * cy * cz
                 # band is a dimensionless level-set interval, NOT wall thickness.
                 return (np.abs(value) - band) * period / (2 * math.pi)
-            return periodic, 3
+            def periodic_iv(box):
+                q = [add(mul(a, const(2 * math.pi / period)), const(t))
+                     for a, t in zip(box, phase)]
+                level = sub(iv.periodic_level(op, q), const(band))
+                scaled = mul(level, const(period))
+                return iv._out(*(v / (2 * math.pi) for v in scaled))
+            return periodic, 3, periodic_iv
+        def relative(box, origin):
+            return [sub(v, const(t)) for v, t in zip(box, origin)]
+
+        def ball_iv(box):
+            return sub(iv_hypot3(*relative(box, center)), const(radius))
+
         if op == "capsule":
             a, b = vec("a"), vec("b")
             radius = length("radius", positive=True)
             edge = b - a
             edge_len = float(_norm(edge))
             if edge_len == 0:
-                return lambda p: _norm(p - a) - radius, 1
+                center = a
+                return lambda p: _norm(p - a) - radius, 1, ball_iv
             direction = edge / edge_len
             def capsule(p):
                 local = p - a
@@ -317,34 +396,100 @@ def compile_tree(tree, *, scale=1.0, path="tree"):
                               + local[:, 2] * direction[2])
                 t = np.clip(projection, 0, edge_len)
                 return _norm(local - t[:, None] * direction) - radius
-            return capsule, 1
+            def capsule_iv(box):
+                local = relative(box, a)
+                x, y, z = (mul(v, const(d)) for v, d in zip(local, direction))
+                t = iv_min(iv_max(add(add(x, y), z), const(0)), const(edge_len))
+                delta = [sub(v, mul(t, const(d))) for v, d in zip(local, direction)]
+                return sub(iv_hypot3(*delta), const(radius))
+            return capsule, 1, capsule_iv
         center = vec("center", [0, 0, 0])
         if op == "sphere":
             radius = length("radius", positive=True)
-            return lambda p: _norm(p - center) - radius, 1
+            return lambda p: _norm(p - center) - radius, 1, ball_iv
         if op == "box":
             size = vec("size", positive=True)
             rounding = length("round", 0, nonnegative=True)
             if rounding > min(size) / 2:
                 _bad("round must be <= half the shortest box side", where + ".round")
-            return lambda p: sdfkit.box(*p.T, size=size, center=center, round_r=rounding), 1
+            def box_iv(box):
+                axes = [add(sub(iv_abs(v), const(s / 2)), const(rounding))
+                        for v, s in zip(relative(box, center), size)]
+                return iv.rounded_box(axes, rounding)
+            return lambda p: sdfkit.box(*p.T, size=size, center=center, round_r=rounding), 1, box_iv
         ax = axis()
+        def cylindrical(box):
+            axes = relative(box, center)
+            axial = axes.pop("xyz".index(ax))
+            return iv_hypot2(*axes), axial
         if op == "cylinder":
             radius, height = length("radius", positive=True), length("height", positive=True)
+            def cylinder_iv(box):
+                r, w = cylindrical(box)
+                return iv.rounded_box([sub(r, const(radius)), sub(iv_abs(w), const(height / 2))])
             return lambda p: sdfkit.cylinder(*p.T, radius=radius, height=height,
-                                             center=center, axis=ax), 1
+                                             center=center, axis=ax), 1, cylinder_iv
         major, minor = length("major_radius", positive=True), length("minor_radius", positive=True)
         if minor >= major:
             _bad("torus needs minor_radius < major_radius", where)
-        return lambda p: sdfkit.torus(*p.T, major=major, minor=minor, center=center, axis=ax), 1
+        def torus_iv(box):
+            r, w = cylindrical(box)
+            return sub(iv_hypot2(sub(r, const(major)), w), const(minor))
+        return lambda p: sdfkit.torus(*p.T, major=major, minor=minor, center=center, axis=ax), 1, torus_iv
 
-    fn, cost = visit(tree, path, 1)
-    return Field(fn, seen_nodes, cost, max_depth)
+    fn, cost, bounds_fn = visit(tree, path, 1)
+
+    def interval(bx_lo, bx_hi):
+        lo, hi = np.asarray(bx_lo, float), np.asarray(bx_hi, float)
+        try:
+            with np.errstate(all="raise"):
+                if extreme_scale or not (np.isfinite(lo).all() and np.isfinite(hi).all()):
+                    raise FloatingPointError
+                magnitude = np.maximum(abs(lo), abs(hi))
+                if np.any((magnitude > 1e60) | ((magnitude > 0) & (magnitude < 1e-60))):
+                    raise FloatingPointError
+                result = bounds_fn(list(zip(lo.T, hi.T)))
+                if np.isfinite(result).all():
+                    return tuple(np.broadcast_to(v, (len(lo),)) for v in result)
+        except ArithmeticError:
+            pass
+        # Keep the checked point evaluator responsible for errors and paths.
+        return np.full(len(lo), -np.inf), np.full(len(lo), np.inf)
+
+    return Field(fn, seen_nodes, cost, max_depth, interval)
+
+
+def _active_vertices(interval, phi, origin, spacing):
+    """Split uncertain 16-cell blocks once. Children share endpoint vertices."""
+    end = np.array(phi.shape) - 1
+    starts = np.indices((end + 15) // 16).reshape(3, -1).T * 16
+    active = np.zeros(phi.shape, bool)
+    phi.fill(1.)
+    for size in (16, 8):
+        stops = np.minimum(starts + size, end)
+        lo, hi = interval(np.nextafter(origin + starts * spacing, -np.inf),
+                          np.nextafter(origin + stops * spacing, np.inf))
+        boundary = ((starts == 0) | (stops == end)).any(axis=1)
+        keep = (lo <= 0) & ((hi >= 0) | boundary)
+        # Only strictly negative interior blocks need a different fill.
+        for a, b in zip(starts[~keep & (hi < 0)], stops[~keep & (hi < 0)]):
+            phi[tuple(map(slice, a, b + 1))] = -1.
+        if size == 16:
+            offsets = np.indices((2, 2, 2)).reshape(3, -1).T * 8
+            starts = (starts[keep, None] + offsets).reshape(-1, 3)
+            starts = starts[(starts < end).all(axis=1)]
+            if not len(starts):
+                break
+        else:
+            for a, b in zip(starts[keep], stops[keep]):
+                active[tuple(map(slice, a, b + 1))] = True
+    active[::end[0], ::end[1], ::end[2]] = True
+    return np.flatnonzero(active)
 
 
 def mesh_field(field, bounds, spacing, *, max_samples=1_200_000,
                max_evaluations=100_000_000, max_triangles=1_000_000,
-               chunk_points=32768, budget_policy="error", min_feature=None):
+               chunk_points=32768, budget_policy="error", min_feature=None, prune: bool = True):
     """Sample one compiled field then extract once, with allocation/work caps.
 
     Bounds are the requested sampling domain, not a clipping solid. The field
@@ -410,14 +555,18 @@ def mesh_field(field, bounds, spacing, *, max_samples=1_200_000,
     phi = np.empty(shape, dtype=np.float64)
     flat = phi.ravel()
     ny, nz = shape[1:]
-    for start in range(0, samples, chunk_points):
-        ids = np.arange(start, min(samples, start + chunk_points), dtype=np.int64)
+    used = bool(prune and field.interval is not None and samples >= 4096)
+    active = _active_vertices(field.interval, phi, origin, spacing) if used else None
+    evaluated = len(active) if used else samples
+    for start in range(0, evaluated, chunk_points):
+        ids = (active[start:start + chunk_points] if used else
+               np.arange(start, min(samples, start + chunk_points), dtype=np.int64))
         coords = np.column_stack([ids // (ny * nz), (ids // nz) % ny, ids % nz])
         values = np.asarray(field(origin + coords * spacing), dtype=float)
         if values.shape != (len(ids),) or not np.isfinite(values).all():
             raise AttaError("field_invalid", "field returned non-finite or incorrectly shaped values",
                             path="tree", fix="reduce the parameter range or simplify the tree")
-        flat[start:start + len(ids)] = values
+        flat[ids] = values
     boundary_min = min(float(a.min()) for a in (phi[0], phi[-1], phi[:, 0],
                        phi[:, -1], phi[:, :, 0], phi[:, :, -1]))
     if boundary_min <= 0:
@@ -428,6 +577,8 @@ def mesh_field(field, bounds, spacing, *, max_samples=1_200_000,
         raise AttaError("field_invalid", "extracted field is not a finite closed manifold",
                         path="tree", fix="increase sampling precision or use a local coordinate frame")
     sampling = {"samples": samples, "shape": list(shape), "chunk_points": chunk_points,
+                "evaluated_samples": evaluated, "interval_pruning": used,
+                "pruned_fraction": round(1. - evaluated / samples, 4),
                 "max_samples": max_samples, "estimated_evaluations": samples * field.cost,
                 "max_evaluations": max_evaluations, "requested_spacing_mm": requested_spacing * 1000,
                 "spacing_mm": spacing * 1000, "coarsened": spacing > requested_spacing,

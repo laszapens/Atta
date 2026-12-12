@@ -1,11 +1,11 @@
-# Roadmap — from foundation to `gauss-core` (`v1.3.5beta`)
+# Roadmap — from foundation to `gauss-core` (`v1.3.6beta`)
 
 Atta evolved from the v1.2 public foundation into a zero-Blender, modular
 parametric CAD, SE(3) assembly, local seed hub, and sparse SDF sculpting kernel.
 The phases below record what is done and what is explicitly next, so a reader can
 tell shipped capability from aspiration.
 
-## Current baseline (`v1.3.5beta` — `gauss-core`)
+## Current baseline (`v1.3.6beta` — `gauss-core`)
 
 | Dimension | State | Evidence |
 |---|---|---|
@@ -152,6 +152,11 @@ the render round-trip from the shape-iteration loop. `verify` remains the gate.
     added `capabilities.tools.listChanged = True` + live `notifications/tools/list_changed`,
     enforced the No-Mesh-Bevel Iron Law, and shipped `llms.txt`, `SKILL.md`, and 8
     on-demand module skills (`atta/skills/`). See [RELEASE-1.3.5beta.md](RELEASE-1.3.5beta.md).
+
+## Phase 6 — `v1.3.6beta` deep kernel algorithmic overhaul (`gauss-core`, done)
+
+11. **Exact BVH, Lie Kinematics, Dual Contouring, Interval/OpenVDB SDF & Merkle DAG (`WP1–WP10`).**
+    Replaced nested loops and finite-difference bottlenecks across 8 new internal kernel modules (`bvh`, `_mate_math`, `_constraint_graph`, `_polygons`, `_intrinsic`, `_raster`, `_remesh`, `_interval`) with exact pure-NumPy SAH BVH + Barill winding, analytical sparse CSR SE(3) & 2D sketch solvers, Schaefer–Ju–Warren Manifold Dual Contouring + Schur-KKT TPMS + HalfspaceIntersection, conservative interval-arithmetic octree pruning + Russo–Smereka Eikonal & morphological SDF ops, Vector Heat DEM + lock-free `uint64` z-buffer, Garland–Heckbert QEM/Liepa repair, BVH industrial DFM + `structural` section audit, bounded Merkle DAG cache, and $O(F)$ B-Rep history/selectors. See [RELEASE-1.3.6beta.md](RELEASE-1.3.6beta.md).
 
 ## Next — scale, polish & ecosystem
 

@@ -7,16 +7,15 @@
 Atta is a zero-Blender, LLM-native parametric CAD & SDF sculpting kernel. You write a
 part as a declarative JSON Spec v3, Atta builds the geometry in plain Python (`numpy` / `scipy` / `manifold3d` / `trimesh`), measures it, verifies it with a 3-state receipt, renders diagnostic PNGs natively, and exports `.glb` / `.3mf` / `.stl` / `.obj` / `.step` / `.dxf` / `.svg_drawing` — all **without Blender**.
 
-**Current release: atta-1.3.5beta (`gauss-core`)** (`1.3.5b0` on the Python side,
-`1.3.5-beta.0` for the plugin packages). **4 core MCP tools** (`atta_model`, `atta_inspect`, `atta_deliver`, `atta_module`, ~1,000 schema tokens) + **7 on-demand lazy Lego modules** (`assembly`, `solver`, `sculpt`, `perception`, `seeds`, `design`, `blender_studio`), 0 built-in core recipes (blank-slate kernel), **52 bundled local `ATTA-SEED v1` seeds**, 77 pure geometry ops, 20 assembly mates, 21 2D sketch constraints, 53 materials. **Blender is strictly optional** (isolated in the lazy `blender_studio` module).
+**Current release: atta-1.3.6beta (`gauss-core`)** (`1.3.6b0` on the Python side,
+`1.3.6-beta.0` for the plugin packages). **4 core MCP tools** (`atta_model`, `atta_inspect`, `atta_deliver`, `atta_module`, ~1,000 schema tokens) + **7 on-demand lazy Lego modules** (`assembly`, `solver`, `sculpt`, `perception`, `seeds`, `design`, `blender_studio`), 0 built-in core recipes (blank-slate kernel), **52 bundled local `ATTA-SEED v1` seeds**, 77 pure geometry ops, 20 assembly mates, 21 2D sketch constraints, 53 materials, 10 DFM/design rules. **Blender is strictly optional** (isolated in the lazy `blender_studio` module).
 
-New in **1.3.5beta (`gauss-core`)**:
-- **Zero-Blender Native Export & Previews**: Built-in `trimesh` `.glb`/`.stl`/`.obj` + pure-Python `.3mf` export (plus analytic `.step` via optional `build123d` and `.dxf`/`.svg_drawing`), and a fast `native_numpy` software rasterizer (`quad` 4-view sheet, Class-A `zebra`, `curvature`, `normal`, `depth`, `matcap` PNGs in tens of ms).
-- **4-Tool Progressive MCP + 7 Lazy Lego Modules**: Default `--profile core` exposes 4 tools (<4,200 JSON chars) with zero eager heavy imports and live MCP `notifications/tools/list_changed` when enabling modules or switching profiles (`core` | `mechanical` | `sculpt` | `studio` | `full`).
-- **No-Mesh-Bevel Iron Law**: Generic triangle-mesh beveling (`finish.bevel_mm`) is explicitly skipped in core; hard-surface parts use exact B-Rep `fillet`/`chamfer`, organic parts use continuous SDF blends (`sdf_blend`, `smooth_union`, `sculpt_field`).
-- **Modular Core & Agent Discoverability**: Replaced the legacy `engine.py` monolith with `atta/core/` + `atta/modules/` + a thin backwards-compatibility `engine.py` facade (<300 lines), plus [`llms.txt`](llms.txt), [`SKILL.md`](SKILL.md), and 8 lazy per-module skills in [`atta/skills/`](atta/skills/).
+New in **1.3.6beta (`gauss-core`)**:
+- **Deep Kernel Algorithmic Overhaul (WP1–WP10)**: Pure-NumPy 8-bin SAH `MeshBVH` + 2nd-order Barill Fast Winding, analytical sparse CSR Lie SE(3) kinematics (**371×** FK) & 21-constraint Gauss-Newton 2D sketches (**29×**), Schaefer–Ju–Warren 256-case Manifold Dual Contouring + `HalfspaceIntersection` (**401×**) + Schur-KKT TPMS (**17×**), CSR sparse SubD + separable homogeneous NURBS + Piegl–Tiller Gordon (**9e-16 m**), Vector Heat Method DEM & `uint64` lock-free zero-SciPy preview z-buffer, Garland–Heckbert QEM/Liepa repair, and analytical-gradient RBF + vectorized NSGA-II Pareto (**10.6×**).
+- **`libfive`/`Fidget` Interval Octree & `OpenVDB` SDF Ops (`atta/_interval.py`, `atta/fieldtree.py`, `atta/sculpt.py`)**: Conservative interval-arithmetic octree pruning (**8.57×**, `93.99%–99.24%` samples pruned, byte-identical meshes) + narrow-band Russo–Smereka Eikonal reinitialization and morphological `morph_offset`/`open`/`close`/curvature smoothing.
+- **BVH Industrial DFM & Merkle Feature-DAG / B-Rep Selectors (`atta/design.py`, `atta/features.py`, `atta/brep.py`)**: Bidirectional BVH mold undercut & 3/6-axis CNC accessibility + floating-island detection + new 10th `structural` cross-section inertia/bottleneck rule, bounded thread-safe Merkle DAG cache (**5.85×–6.10×** parameter sweeps), and $O(F)$ OCCT history with `concave`/`convex`/`not_on_face`/`length_min`/`length_max`/`exclude` selectors.
 
-See [RELEASE-1.3.5beta.md](docs/RELEASE-1.3.5beta.md), [HANDOFF_ATTA_1.3.5BETA.md](HANDOFF_ATTA_1.3.5BETA.md), and [V1.3.5_ARCHITECTURE.md](docs/V1.3.5_ARCHITECTURE.md).
+See [RELEASE-1.3.6beta.md](docs/RELEASE-1.3.6beta.md), [RELEASE-1.3.5beta.md](docs/RELEASE-1.3.5beta.md), [HANDOFF_ATTA_1.3.5BETA.md](HANDOFF_ATTA_1.3.5BETA.md), and [V1.3.5_ARCHITECTURE.md](docs/V1.3.5_ARCHITECTURE.md).
 
 ## How it works
 
@@ -221,7 +220,7 @@ python3 -m atta.agent.install zcode-plugin
 ```
 
 Then in ZCode: **Plugin Marketplace → Add → Add Plugin Marketplace**, paste this
-repo's `plugins/` directory, then **Personal → dev-atta-local → Atta 1.3.5beta → Install**.
+repo's `plugins/` directory, then **Personal → dev-atta-local → Atta 1.3.6beta → Install**.
 
 ### HTTP bridge
 
@@ -256,7 +255,7 @@ Atta looks for Blender on `PATH` (or `ATTA_BLENDER=/path/to/blender`) **only** w
 | Symptom | Cause and fix |
 |---|---|
 | `blender_unavailable` / `blender_studio_unavailable` | Only raised when explicitly requesting `.blend`, `studio_render=true`, or `backend="blender"` QuadriFlow. All modeling, `native_numpy` previews, and `.glb`/`.3mf`/`.stl`/`.obj`/`.step`/`.dxf`/`.svg_drawing` exports work without Blender. |
-| `bevel_policy.action == "skipped_in_core"` | Generic `finish.bevel_mm` mesh beveling is disabled in v1.3.5beta. Use B-Rep `op: "fillet"`/`"chamfer"` for hard-surface parts or `sdf_blend`/`sculpt_field` for organic parts. |
+| `bevel_policy.action == "skipped_in_core"` | Generic `finish.bevel_mm` mesh beveling is disabled in v1.3.5beta+. Use B-Rep `op: "fillet"`/`"chamfer"` for hard-surface parts or `sdf_blend`/`sculpt_field` for organic parts. |
 | `no_models` | No model in the workspace yet, or `ATTA_HOME` points elsewhere. Run `atta_model` first, or pass a `model_id`. |
 | `unknown_recipe` | Expected in Atta 1.3.x's blank-slate kernel (`0` built-in recipes). Build directly with `kind: "graph"`/`"assembly"`, or sprout any of the 52 bundled seeds via `atta_module(action="call", module="seeds", op="sprout", args={"seed":"product.mug"})`. |
 | `deliver` returns `status: "blocked"` | `verify` didn't pass. Fix the first item in `verify.issues` (it has a `fix`) and rebuild. `degraded` needs `allow_degraded=true`. |
@@ -266,9 +265,9 @@ Atta looks for Blender on `PATH` (or `ATTA_BLENDER=/path/to/blender`) **only** w
 ## Documentation & Release History
 
 - **Agent entrypoints**: [`llms.txt`](llms.txt) · [`SKILL.md`](SKILL.md) · [`atta/skills/`](atta/skills/)
-- **Current release (`v1.3.5beta`)**: [`RELEASE-1.3.5beta.md`](docs/RELEASE-1.3.5beta.md) · [`HANDOFF_ATTA_1.3.5BETA.md`](HANDOFF_ATTA_1.3.5BETA.md) · [`V1.3.5_ARCHITECTURE.md`](docs/V1.3.5_ARCHITECTURE.md) · [`INSTALL_ANTIGRAVITY.md`](INSTALL_ANTIGRAVITY.md)
+- **Current release (`v1.3.6beta`)**: [`RELEASE-1.3.6beta.md`](docs/RELEASE-1.3.6beta.md) · [`INSTALL_ANTIGRAVITY.md`](INSTALL_ANTIGRAVITY.md) · [`V1.3.5_ARCHITECTURE.md`](docs/V1.3.5_ARCHITECTURE.md)
 - **Architecture & specs**: [`ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`LLM_NATIVE.md`](docs/LLM_NATIVE.md) · [`INTERFACES.md`](docs/INTERFACES.md) · [`PYTHON_SDK.md`](docs/PYTHON_SDK.md) · [`SEEDS.md`](docs/SEEDS.md) · [`QUALITY.md`](docs/QUALITY.md) · [`ROADMAP.md`](docs/ROADMAP.md) · [`SHAPE_COVERAGE.md`](docs/SHAPE_COVERAGE.md)
-- **Historical releases**: [`RELEASE-1.3.2beta.md`](docs/RELEASE-1.3.2beta.md) ([Handoff](HANDOFF_ATTA_1.3.2BETA.md)) · [`RELEASE-1.3.1beta.md`](docs/RELEASE-1.3.1beta.md) ([Handoff](HANDOFF_ATTA_1.3.1BETA.md)) · [`RELEASE-1.2.3beta.md`](docs/RELEASE-1.2.3beta.md) · [`RELEASE-1.2.2beta.md`](docs/RELEASE-1.2.2beta.md)
+- **Historical releases**: [`RELEASE-1.3.5beta.md`](docs/RELEASE-1.3.5beta.md) ([Handoff](HANDOFF_ATTA_1.3.5BETA.md)) · [`RELEASE-1.3.2beta.md`](docs/RELEASE-1.3.2beta.md) ([Handoff](HANDOFF_ATTA_1.3.2BETA.md)) · [`RELEASE-1.3.1beta.md`](docs/RELEASE-1.3.1beta.md) ([Handoff](HANDOFF_ATTA_1.3.1BETA.md)) · [`RELEASE-1.2.3beta.md`](docs/RELEASE-1.2.3beta.md) · [`RELEASE-1.2.2beta.md`](docs/RELEASE-1.2.2beta.md)
 
 ## Repository layout
 

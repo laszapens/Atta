@@ -45,6 +45,9 @@ def design(
     min_draft_deg: float = 1.0,
     tool_radius_mm: float = 3.0,
     readability_threshold: float = 0.90,
+    slenderness_limit: float = 15.0,
+    pull_axis=(0.0, 0.0, 1.0),
+    axes_mode: str = "3axis",
 ) -> dict[str, Any]:
     """Run DFM and form-readability rules on a built workspace model."""
     from atta import design as designmod
@@ -62,6 +65,9 @@ def design(
         min_draft_deg=float(min_draft_deg),
         tool_radius_mm=float(tool_radius_mm),
         readability_threshold=float(readability_threshold),
+        slenderness_limit=float(slenderness_limit),
+        pull_axis=pull_axis,
+        axes_mode=axes_mode,
     )
     report["op"] = "audit"
     report["model_id"] = rec.get("model_id")
@@ -275,4 +281,7 @@ def dispatch(op: str | None, args: dict[str, Any]) -> dict[str, Any]:
         min_draft_deg=float(args.get("min_draft_deg", 1.0)),
         tool_radius_mm=float(args.get("tool_radius_mm", 3.0)),
         readability_threshold=float(args.get("readability_threshold", 0.90)),
+        slenderness_limit=float(args.get("slenderness_limit", 15.0)),
+        pull_axis=args.get("pull_axis", (0.0, 0.0, 1.0)),
+        axes_mode=args.get("axes_mode", "3axis"),
     )

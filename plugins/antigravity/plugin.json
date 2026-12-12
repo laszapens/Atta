@@ -1,15 +1,15 @@
 {
   "name": "atta",
-  "displayName": "Atta 1.3.5beta (gauss-core)",
-  "version": "1.3.5-beta.0",
-  "description": "Atta 1.3.5beta (gauss-core) — Blender-free parametric CAD kernel for AI agents: 4-tool progressive MCP (~1k tokens), native trimesh GLB/3MF/STL/OBJ + analytic STEP/DXF/SVG export, zero-Blender 4-view/zebra/curvature preview, B-Rep/SDF bevel discipline, and 7 on-demand lazy Lego modules.",
+  "displayName": "Atta 1.3.6beta (gauss-core)",
+  "version": "1.3.6-beta.0",
+  "description": "Atta 1.3.6beta (gauss-core) — Blender-free parametric CAD kernel for AI agents: 4-tool progressive MCP (~1k tokens), native trimesh GLB/3MF/STL/OBJ + analytic STEP/DXF/SVG export, zero-Blender 4-view/zebra/curvature preview, B-Rep/SDF bevel discipline, and 7 on-demand lazy Lego modules.",
   "author": {
     "name": "Atta"
   },
   "logo": "assets/logo.svg",
   "repository": "https://github.com/laszapens/Atta",
   "suggestedPrompts": [
-    "Run atta_module(action='doctor') to verify Atta 1.3.5beta gauss-core is active",
+    "Run atta_module(action='doctor') to verify Atta 1.3.6beta gauss-core is active",
     "Build a B-Rep filleted industrial bracket, inspect with 4-view/zebra/curvature previews, and export GLB/3MF/STL/STEP",
     "Enable the assembly module via atta_module(action='enable', module='assembly') to inspect its skill and run an SE(3) assembly check"
   ]

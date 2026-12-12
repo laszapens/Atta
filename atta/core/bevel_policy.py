@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""No-Mesh-Bevel Iron Law for Atta v1.3.5 (gauss-core).
+"""No-Mesh-Bevel Iron Law for Atta v1.3.6 (gauss-core).
 
 Atta core never runs a generic triangle-mesh bevel algorithm: post-hoc mesh
 beveling on arbitrary triangulations causes non-manifold pinches, self-

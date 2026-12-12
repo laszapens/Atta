@@ -1,6 +1,6 @@
 # Architecture
 
-> Zero-Blender modular core (`v1.3.5beta` `gauss-core`). LLM-native. Blank-slate geometry kernel + hard receipts. See [V1.3.5_ARCHITECTURE.md](V1.3.5_ARCHITECTURE.md) for the v1.3.5 module & MCP breakdown.
+> Zero-Blender modular core (`v1.3.6beta` `gauss-core`). LLM-native. Blank-slate geometry kernel + hard receipts. See [V1.3.5_ARCHITECTURE.md](V1.3.5_ARCHITECTURE.md) for the v1.3.5+ module & MCP breakdown.
 
 ## 1. The product decision
 

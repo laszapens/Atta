@@ -85,7 +85,7 @@ def test_full_handshake_tools_list_and_doctor():
     init = responses[1]["result"]
     assert init["protocolVersion"] == "2025-06-18"
     assert init["serverInfo"]["name"] == "atta"
-    assert init["serverInfo"]["version"] == "1.3.5beta"
+    assert init["serverInfo"]["version"] == "1.3.6beta"
     assert "tools" in init["capabilities"]
     assert init["capabilities"]["tools"]["listChanged"] is True
 
@@ -110,7 +110,7 @@ def test_full_handshake_tools_list_and_doctor():
     assert call["isError"] is (not envelope["ok"])
     assert "Traceback" not in call["content"][0]["text"]
     assert envelope["ok"] is True
-    assert envelope["data"]["version"] == "1.3.5beta"
+    assert envelope["data"]["version"] == "1.3.6beta"
 
     # stderr is for humans; it must not leak into the protocol stream.
     assert "[atta.mcp]" in proc.stderr

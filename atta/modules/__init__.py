@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Lazy Lego modules for Atta v1.3.5 ("gauss-core").
+"""Lazy Lego modules for Atta v1.3.6 ("gauss-core").
 
 Modules are never imported eagerly at startup.  Each module exposes
 ``dispatch(op: str | None, args: dict) -> dict`` and imports its underlying

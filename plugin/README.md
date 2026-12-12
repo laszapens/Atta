@@ -1,6 +1,6 @@
 # @atta/dsh-atta
 
-Atta 1.3.5beta (`gauss-core`) 的 DSH 插件（零 Blender 模块化内核）。插件本身不包含几何内核，只是把 Atta 的工具接口
+Atta 1.3.6beta (`gauss-core`) 的 DSH 插件（零 Blender 模块化内核）。插件本身不包含几何内核，只是把 Atta 的工具接口
 包装成 DSH 工具（`atta_*`），所有几何计算都交给 Atta 引擎：
 
 - recipe / Spec v3 / feature graph -> numpy/manifold3d geometry -> 原生导出（GLB/3MF/STL/OBJ/STEP/DXF/SVG）或可选 `blender_studio`
