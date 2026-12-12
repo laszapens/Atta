@@ -49,6 +49,11 @@ __all__ = [
     "SparseBrickSDF",
     "FreezeMask",
     "mesh_to_sparse_sdf",
+    "reinitialize_sdf",
+    "morph_offset",
+    "morph_open",
+    "morph_close",
+    "mean_curvature_smooth",
     "apply_sculpt_op",
     "apply_sculpt_ops",
     "dual_contour_extract",
@@ -1000,6 +1005,228 @@ def _bricks_in_bbox(grid: SparseBrickSDF, lo: np.ndarray, hi: np.ndarray,
     return out
 
 
+def _batches(keys):
+    for start in range(0, len(keys), 256):
+        yield np.asarray(keys[start:start + 256], dtype=np.int64)
+
+
+def _mobility(grid, batch, mask):
+    if mask is None or mask.empty:
+        return 1.
+    ijk = batch[:, None, :] * BRICK_SIZE + _LOCAL
+    pts = grid.origin + ijk.reshape(-1, 3) * grid.voxel_size
+    return (1 - mask.evaluate(pts)).reshape((-1,) + (BRICK_SIZE,) * 3)
+
+
+def _stencil(halo):
+    center = halo[:, 1:-1, 1:-1, 1:-1]
+    neighbors = []
+    for axis in range(1, 4):
+        view = halo.swapaxes(1, axis)
+        neighbors.append(tuple(view[:, side, 1:-1, 1:-1].swapaxes(1, axis)
+                               for side in (slice(None, -2), slice(2, None))))
+    return center, neighbors
+
+
+def _grad_error(center, neighbors, h):
+    # Measure the same six-neighbor interface layer before and after the solve.
+    near = center == 0
+    norm2 = 0.
+    for left, right in neighbors:
+        near |= (left * center <= 0) | (right * center <= 0)
+        norm2 += ((right - left) * .5)**2
+    norm = np.sqrt(norm2)
+    return near, norm, float(np.abs(norm[near] / h - 1).sum()), int(near.sum())
+
+
+def _iterate_band(grid, keys, iterations, mask, step):
+    """Jacobi updates across all batches, retaining the original brick arrays."""
+    pending = np.empty((len(keys),) + (BRICK_SIZE,) * 3, np.float32)
+    batches = [(batch, _mobility(grid, batch, mask)) for batch in _batches(keys)]
+    for _ in range(iterations):
+        start = 0
+        for batch, weight in batches:
+            halo = grid._halo(batch).astype(float)
+            center, neighbors = _stencil(halo)
+            rows = slice(start, start + len(batch))
+            target = step(rows, center, neighbors, halo)
+            target = np.clip(target, -grid.band_dist, grid.band_dist)
+            pending[rows] = weight * target + (1 - weight) * center
+            start += len(batch)
+        for key, values in zip(keys, pending):
+            grid.bricks[key][...] = values
+
+
+def _finite_scalar(value, name):
+    if isinstance(value, (bool, np.bool_, str)) or not np.isscalar(value):
+        raise AttaError("bad_arg", "expected a finite number", path=name)
+    try:
+        value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        value = math.nan
+    if not math.isfinite(value):
+        raise AttaError("bad_arg", "expected a finite number", path=name)
+    return value
+
+
+def _check_steps(iterations, value, name, cap):
+    if isinstance(iterations, bool) or not isinstance(iterations, (int, np.integer)) or iterations < 0:
+        raise AttaError("bad_arg", "expected nonnegative integer iterations", path="iterations")
+    value = _finite_scalar(value, name)
+    if value <= 0:
+        raise AttaError("bad_arg", "expected a finite positive time step", path=name)
+    return min(value, cap)
+
+
+def reinitialize_sdf(grid: SparseBrickSDF, *, iterations: int = 6, cfl: float = 0.45,
+                     freeze_mask: FreezeMask | None = None) -> dict:
+    """Re-distance the allocated band with fixed subcell interface data."""
+    cfl = _check_steps(iterations, cfl, "cfl", .5)
+    keys = list(grid.bricks)
+    h = grid.voxel_size
+    phi0 = np.asarray([grid.bricks[key] for key in keys], dtype=np.float32)
+    fixed = np.full_like(phi0, np.nan)
+    before = after = 0.
+    count = count_after = start = 0
+    for batch in _batches(keys):
+        center, neighbors = _stencil(grid._halo(batch).astype(float))
+        near, norm, error, n = _grad_error(center, neighbors, h)
+        before += error
+        count += n
+        # Russo-Smereka subcell fix. Bound the central norm from below
+        # by each axial jump so an edge crossing stays within one voxel.
+        for left, right in neighbors:
+            norm = np.maximum(norm, np.maximum(abs(center - left), abs(right - center)))
+        fixed[start:start + len(batch)][near] = h * center[near] / np.maximum(norm[near], h * 1e-12)
+        start += len(batch)
+
+    def upwind(rows, center, neighbors, halo):
+        initial = phi0[rows].astype(float)
+        sign = initial / np.hypot(initial, h)
+        direction = np.sign(initial)
+        norm2 = 0.
+        for left, right in neighbors:
+            backward = direction * (center - left)
+            forward = direction * (center - right)
+            norm2 += np.maximum(0., np.maximum(backward, forward))**2
+        # dtau = cfl*h cancels the denominator in the Godunov norm.
+        updated = center + cfl * sign * (h - np.sqrt(norm2))
+        distance = fixed[rows]
+        return np.where(np.isnan(distance), updated, distance)
+
+    _iterate_band(grid, keys, iterations, freeze_mask, upwind)
+    for batch in _batches(keys):
+        _, _, error, n = _grad_error(*_stencil(grid._halo(batch).astype(float)), h)
+        after += error
+        count_after += n
+    return {"op": "reinitialize", "bricks": len(keys), "iterations": iterations,
+            "mean_grad_error_before": before / max(count, 1),
+            "mean_grad_error_after": after / max(count_after, 1)}
+
+
+def _expand_band(grid, distance):
+    """Reserve neighboring tiles along moving faces, edges and corners."""
+    needed = set()
+    limit = min(grid.band_dist - .5 * grid.voxel_size, abs(distance) + grid.voxel_size)
+    sides = (slice(0, 1), slice(None), slice(-1, None))
+    for batch in _batches(list(grid.bricks)):
+        data = np.asarray([grid.bricks[tuple(k)] for k in batch])
+        for off in _NEIGHBORS:
+            if not off.any():
+                continue
+            edge = data[(slice(None),) + tuple(sides[i + 1] for i in off)]
+            close = (np.abs(edge) <= limit).any(axis=(1, 2, 3))
+            needed.update(tuple(k) for k in batch[close] + off if tuple(k) not in grid.bricks)
+    if len(grid.bricks) + len(needed) > grid.max_bricks:
+        raise AttaError("sculpt_budget", "offset exceeds sparse brick budget", path="max_bricks",
+                        fix="increase voxel_size or max_bricks")
+    for key in sorted(needed):
+        grid.ensure_brick(key)
+    return len(needed)
+
+
+def morph_offset(grid: SparseBrickSDF, distance: float, *, reinitialize: bool = True,
+                 freeze_mask: FreezeMask | None = None) -> dict:
+    """Offset in metres. Positive distances expand the negative region."""
+    distance = _finite_scalar(distance, "distance")
+    ratio = abs(distance) / grid.band_dist
+    if not math.isfinite(ratio / .4):
+        raise AttaError("bad_arg", "offset is not representable in voxels", path="distance")
+    steps = math.ceil(ratio / .4) if ratio > .5 else int(distance != 0)
+    expanded = removed = 0
+    for index in range(steps):
+        if not grid.bricks:
+            break
+        delta = distance / steps
+        expanded += _expand_band(grid, delta)
+        for batch in _batches(list(grid.bricks)):
+            values = np.asarray([grid.bricks[tuple(k)] for k in batch], dtype=float)
+            weight = _mobility(grid, batch, freeze_mask)
+            shifted = np.clip(values - delta, -grid.band_dist, grid.band_dist)
+            for key, tile in zip(batch, weight * shifted + (1 - weight) * values):
+                grid.bricks[tuple(key)][...] = tile
+        # Intermediate re-distancing keeps large offsets away from the clip.
+        if reinitialize or index + 1 < steps:
+            reinitialize_sdf(grid, iterations=max(8, 3 * grid.band_voxels), freeze_mask=freeze_mask)
+        # Only exact background tiles can be discarded. Frozen samples can
+        # legitimately exceed the band or have mixed signs within a tile.
+        band = np.float32(grid.band_dist)
+        for key in list(grid.bricks):
+            tile = grid.bricks[key]
+            if abs(tile.flat[0]) == band and np.all(tile == tile.flat[0]):
+                grid.brick_signs[key] = -1 if tile.flat[0] < 0 else 1
+                del grid.bricks[key]
+                for tags in grid.tag_fields.values():
+                    tags.pop(key, None)
+                removed += 1
+    return {"op": "morph_offset", "distance": distance, "substeps": steps,
+            "bricks": len(grid.bricks), "expanded": expanded, "pruned": removed}
+
+
+def _morph_pair(grid, radius, mask, op, direction):
+    radius = _finite_scalar(radius, "radius")
+    if radius < 0:
+        raise AttaError("bad_arg", "expected finite nonnegative radius", path="radius")
+    reports = [morph_offset(grid, sign * radius, freeze_mask=mask) for sign in (direction, -direction)]
+    return {"op": op, "radius": radius, "bricks": len(grid.bricks), "offsets": reports}
+
+
+def morph_open(grid: SparseBrickSDF, radius: float, *, freeze_mask: FreezeMask | None = None) -> dict:
+    """Erode then dilate to remove narrow protrusions."""
+    return _morph_pair(grid, radius, freeze_mask, "morph_open", -1)
+
+
+def morph_close(grid: SparseBrickSDF, radius: float, *, freeze_mask: FreezeMask | None = None) -> dict:
+    """Dilate then erode to fill narrow gaps."""
+    return _morph_pair(grid, radius, freeze_mask, "morph_close", 1)
+
+
+def mean_curvature_smooth(grid: SparseBrickSDF, *, iterations: int = 4, dt: float = .12,
+                          freeze_mask: FreezeMask | None = None) -> dict:
+    """Mean curvature flow with time measured in squared voxel widths."""
+    dt = _check_steps(iterations, dt, "dt", .2)
+    keys = list(grid.bricks)
+
+    def flow(rows, center, neighbors, halo):
+        # |grad| div(grad/|grad|) = trace(H) - n.T H n in voxel units.
+        grad = [(b - a) * .5 for a, b in neighbors]
+        norm = np.sqrt(sum(g*g for g in grad))
+        normal = [g / np.maximum(norm, grid.voxel_size * 1e-10) for g in grad]
+        change = sum((1 - n*n) * (a + b - 2*center)
+                     for n, (a, b) in zip(normal, neighbors))
+        for i, j in ((0, 1), (1, 2), (0, 2)):
+            view = np.moveaxis(halo, (i+1, j+1), (1, 2))
+            mixed = (view[:, 2:, 2:, 1:-1] + view[:, :-2, :-2, 1:-1]
+                     - view[:, 2:, :-2, 1:-1] - view[:, :-2, 2:, 1:-1]) * .25
+            change -= 2 * normal[i] * normal[j] * np.moveaxis(mixed, (1, 2), (i+1, j+1))
+        return center + dt * np.clip(change, -grid.voxel_size, grid.voxel_size)
+
+    _iterate_band(grid, keys, iterations, freeze_mask, flow)
+    if iterations:
+        reinitialize_sdf(grid, iterations=2, freeze_mask=freeze_mask)
+    return {"op": "curvature_smooth", "iterations": iterations, "dt": dt, "bricks": len(keys)}
+
+
 def apply_sculpt_op(
     grid: SparseBrickSDF,
     op_spec: dict[str, Any],
@@ -1015,6 +1242,19 @@ def apply_sculpt_op(
     fm = freeze_mask if (freeze_mask is not None and not freeze_mask.empty) else None
     raw_tag = op_spec.get("tag") or op_spec.get("label") or op_spec.get("weight_name")
     tag = str(raw_tag).strip() if raw_tag else None
+
+    if op == "reinitialize":
+        return reinitialize_sdf(grid, iterations=op_spec.get("iterations", 6),
+                                cfl=op_spec.get("cfl", .45), freeze_mask=fm)
+    if op == "curvature_smooth":
+        return mean_curvature_smooth(grid, iterations=op_spec.get("iterations", 4),
+                                     dt=op_spec.get("dt", .12), freeze_mask=fm)
+    if op == "morph_offset":
+        return morph_offset(grid, op_spec.get("distance"),
+                            reinitialize=op_spec.get("reinitialize", True), freeze_mask=fm)
+    if op in ("morph_open", "morph_close"):
+        method = morph_open if op == "morph_open" else morph_close
+        return method(grid, op_spec.get("radius"), freeze_mask=fm)
 
     # ---- 1. Smooth / Hard CSG (union / subtract / intersect) ----
     if op in ("smooth_union", "smooth_subtract", "smooth_intersect",
@@ -1423,7 +1663,8 @@ def apply_sculpt_op(
         "bad_arg", f"unknown sculpt op {op!r}", path="op",
         fix="use smooth_union, smooth_subtract, smooth_intersect, curve_carve, "
             "curve_ridge, clay_blob, inflate, dent, pinch_crease, local_smooth, "
-            "procedural_micro, or relief_2d",
+            "procedural_micro, relief_2d, reinitialize, morph_offset, morph_open, "
+            "morph_close, or curvature_smooth",
     )
 
 
