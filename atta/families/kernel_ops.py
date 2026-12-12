@@ -65,12 +65,12 @@ def _subdivide_prepare(args, scale, path):
 # ---------------------------------------------------------------- sweep
 
 def _sweep_op(*, section_xy, path_, closed=False, twist_deg=0.0,
-              roll_deg=0.0, caps=True, scales=None, up_hint=(0.0, 0.0, 1.0)):
+              roll_deg=0.0, caps=True, scales=None, up_hint=(0.0, 0.0, 1.0), miter_limit=4.):
     from .. import sweepkit
     out = sweepkit.sweep_profile(
         section_xy, path_, closed=bool(closed), twist_deg=float(twist_deg),
         roll_deg=float(roll_deg), caps=bool(caps), scales=scales,
-        up_hint=up_hint)
+        up_hint=up_hint, miter_limit=miter_limit)
     out.meta.update({"op": "sweep2", "twist_deg": float(twist_deg)})
     return out
 
@@ -106,6 +106,7 @@ def _sweep_prepare(args, scale, path):
         "closed": bool(args.get("closed", False)),
         "twist_deg": float(args.get("twist_deg", 0.0)),
         "roll_deg": float(args.get("roll_deg", 0.0)),
+        "miter_limit": float(args.get("miter_limit", 4.)),
         "caps": bool(args.get("caps", True)),
         "scales": scales,
         "up_hint": tuple(float(v) for v in (args.get("up_hint") or (0, 0, 1))),
@@ -113,11 +114,11 @@ def _sweep_prepare(args, scale, path):
 
 
 def _pipe_op(*, path_, radius, inner_radius=None, closed=False, segments=24,
-             caps=True):
+             caps=True, miter_limit=4.):
     from .. import sweepkit
     out = sweepkit.pipe(path_, radius, inner_radius=inner_radius,
                         closed=bool(closed), segments=int(segments),
-                        caps=bool(caps))
+                        caps=bool(caps), miter_limit=miter_limit)
     out.meta.update({"op": "pipe", "radius": float(radius)})
     return out
 
@@ -143,6 +144,7 @@ def _pipe_prepare(args, scale, path):
         raise AttaError("bad_arg", "segments must be >= 3",
                         path=path + ".args.segments", fix="use segments: 24")
     return {"path_": pts * scale, "radius": r * scale,
+            "miter_limit": float(args.get("miter_limit", 4.)),
             "inner_radius": (inner * scale if inner else None),
             "closed": bool(args.get("closed", False)), "segments": seg,
             "caps": bool(args.get("caps", True))}
@@ -567,12 +569,12 @@ def register():
         "sweep2",
         {"required": ("section_xy", "path"), "arity": 0,
          "optional": ("closed", "twist_deg", "roll_deg", "caps", "scales",
-                      "up_hint"),
+                      "up_hint", "miter_limit"),
          "doc": "Sweep a 2D profile along a 3D path with rotation-minimising "
                 "frames (no twist, no flip). section_xy mm, path mm.",
          "args": {"section_xy": "mat2", "path": "mat3", "closed": "bool",
                   "twist_deg": "number", "roll_deg": "number", "caps": "bool",
-                  "scales": "anything", "up_hint": "vec3_free"}},
+                  "scales": "anything", "up_hint": "vec3_free", "miter_limit": "number"}},
         _sweep_op,
     )
     _sweep_op.prepare = _sweep_prepare
@@ -580,11 +582,11 @@ def register():
     register_op(
         "pipe",
         {"required": ("path", "radius"), "arity": 0,
-         "optional": ("inner_radius", "closed", "segments", "caps"),
+         "optional": ("inner_radius", "closed", "segments", "caps", "miter_limit"),
          "doc": "Circular tube along a path; inner_radius makes it hollow. mm.",
          "args": {"path": "mat3", "radius": "length",
                   "inner_radius": "length", "closed": "bool",
-                  "segments": ("int", 3), "caps": "bool"}},
+                  "segments": ("int", 3), "caps": "bool", "miter_limit": "number"}},
         _pipe_op,
     )
     _pipe_op.prepare = _pipe_prepare

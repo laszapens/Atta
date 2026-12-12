@@ -87,7 +87,7 @@ def _silhouette_mask(mesh, axes, pixels):
     Unlike vertex splatting, polygon union does not depend on face subdivision.
     A supersampled mask supplies area coverage for the coarser grid.
     """
-    from PIL import Image, ImageDraw
+    from ._raster import expanded_indices
 
     v = np.asarray(mesh.verts, dtype=np.float64)
     if not len(v) or not len(mesh.faces):
@@ -99,11 +99,28 @@ def _silhouette_mask(mesh, axes, pixels):
     if span <= 0 or not np.isfinite(p).all():
         return None, None
     xy = (p - (lo + hi) * 0.5) / span * (pixels - 2) + (pixels - 1) * 0.5
-    image = Image.new("1", (pixels, pixels))
-    draw = ImageDraw.Draw(image)
-    for tri in np.asarray(mesh.faces, dtype=np.int64):
-        draw.polygon([tuple(point) for point in xy[tri]], fill=1)
-    return np.asarray(image, dtype=bool), extent / span
+    # Sort each triangle by y. At each covered row one intersection is on
+    # the longest vertical span, the other on one of the two shorter spans.
+    # Accumulate inclusive intervals so shared edges do not cancel.
+    faces = mesh.faces
+    ids = np.take_along_axis(faces, np.argsort(xy[faces, 1], axis=1), axis=1)
+    (ax, ay), (bx, by), (cx, cy) = (xy[col].T for col in ids.T)
+    start = np.ceil(ay).astype(int)
+    counts = np.maximum(0, np.floor(cy).astype(int) + 1 - start)
+    counts[cy == ay] = 0
+    spans = np.zeros((pixels, pixels + 1), dtype=np.int32)
+    for i, offset in expanded_indices(counts, 131072):
+        row = start[i] + offset
+        x1 = ax[i] + (cx[i] - ax[i]) * ((row - ay[i]) / (cy[i] - ay[i]))
+        lower = (row < by[i]) | (by[i] == cy[i])
+        x = np.where(lower, ax[i], cx[i])
+        y = np.where(lower, ay[i], cy[i])
+        x2 = x + (bx[i] - x) * ((row - y) / (by[i] - y))
+        left = np.ceil(np.minimum(x1, x2) - 1e-10).astype(int)
+        right = np.floor(np.maximum(x1, x2) + 1e-10).astype(int) + 1
+        np.add.at(spans, (row, left), 1)
+        np.add.at(spans, (row, right), -1)
+    return np.cumsum(spans[:, :-1], axis=1, dtype=np.int32) > 0, extent / span
 
 
 def silhouette_readability(mesh, *, res=64, small=32, threshold=0.90):
@@ -485,49 +502,37 @@ def machinability(mesh, *, tool_radius_mm=3.0):
 
 # ---------------------------------------------------------------- stability
 
-def _convex_hull_2d(pts: np.ndarray) -> np.ndarray:
-    """Return CCW 2D convex hull vertices (M, 2) via Andrew's monotone chain."""
-    p = np.asarray(pts, dtype=np.float64)
-    if len(p) == 0:
-        return np.zeros((0, 2), dtype=np.float64)
-    order = np.lexsort((p[:, 1], p[:, 0]))
-    p = p[order]
-    keep = np.ones(len(p), dtype=bool)
-    keep[1:] = np.any(np.diff(p, axis=0) != 0.0, axis=1)
-    p = p[keep]
-    if len(p) <= 2:
-        return p
+def _support_margin(points, com):
+    """Return signed distance, hull area and vertex count in the XY plane."""
+    from scipy.spatial import ConvexHull, QhullError
 
-    def cross(o, a, b):
-        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    # Work near the origin even for parts far from the assembly origin.
+    xy = points - points[0]
+    pt = com - points[0]
+    try:
+        hull = ConvexHull(xy)
+    except QhullError:
+        # A point or a line still has a meaningful distance to the support.
+        axis = np.ptp(xy, axis=0).argmax()
+        ends = xy[:, axis]
+        ring = xy[[ends.argmin(), ends.argmax()]]
+        if np.array_equal(ring[0], ring[1]):
+            return -float(np.linalg.norm(pt - ring[0])), 0., 1
+        area = 0.
+    else:
+        ring = xy[hull.vertices]  # CCW in two dimensions
+        area = float(hull.volume)
 
-    lower = []
-    for pt in p:
-        while len(lower) >= 2 and cross(lower[-2], lower[-1], pt) <= 0.0:
-            lower.pop()
-        lower.append(pt)
-    upper = []
-    for pt in reversed(p):
-        while len(upper) >= 2 and cross(upper[-2], upper[-1], pt) <= 0.0:
-            upper.pop()
-        upper.append(pt)
-    return np.array(lower[:-1] + upper[:-1], dtype=np.float64)
-
-
-def _polygon_area_2d(poly: np.ndarray) -> float:
-    if len(poly) < 3:
-        return 0.0
-    x, y = poly[:, 0], poly[:, 1]
-    return 0.5 * float(abs(np.dot(x, np.roll(y, -1)) - np.dot(np.roll(x, -1), y)))
-
-
-def _point_to_segment_dist_2d(pt: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
-    ab = b - a
-    denom = float(np.dot(ab, ab))
-    if denom <= 1e-30:
-        return float(np.linalg.norm(pt - a))
-    t = float(np.clip(np.dot(pt - a, ab) / denom, 0.0, 1.0))
-    return float(np.linalg.norm(pt - (a + t * ab)))
+    edge = np.roll(ring, -1, axis=0) - ring
+    delta = pt - ring
+    side = edge[:, 0] * delta[:, 1] - edge[:, 1] * delta[:, 0]
+    # Outside a corner the closest point can be an endpoint of two edges.
+    # Distances to the infinite supporting lines would underestimate it.
+    t = np.einsum("ij,ij->i", delta, edge) / np.einsum("ij,ij->i", edge, edge)
+    nearest = delta - np.clip(t, 0., 1.)[:, None] * edge
+    distance = math.sqrt(np.einsum("ij,ij->i", nearest, nearest).min())
+    inside = area > 1e-6 and np.all(side >= 0.)
+    return distance if inside else -distance, area, len(ring)
 
 
 def stability(mesh, *, margin_mm: float = 1.0):
@@ -547,56 +552,24 @@ def stability(mesh, *, margin_mm: float = 1.0):
         return _check("stability", None, {}, "empty mesh",
                       detail={"method": "com_xy_vs_z_min_convex_hull",
                               "margin_mm": margin})
-    if abs(float(M.volume(mesh))) <= 1e-18:
+    volume, com = M._signed_volume_and_centroid(mesh)
+    if abs(volume) <= 1e-18:
         return _check("stability", None, {}, "zero-volume mesh; center of mass undefined",
                       detail={"method": "com_xy_vs_z_min_convex_hull",
                               "margin_mm": margin})
 
-    verts_mm = v * 1000.0
-    com_mm = np.asarray(M.centroid(mesh), dtype=np.float64) * 1000.0
+    com_mm = com * 1000.
     com_xy = com_mm[:2]
-
-    z_min = float(verts_mm[:, 2].min())
-    z_span = float(verts_mm[:, 2].max()) - z_min
-    tol = min(0.5, max(1e-4, z_span * 2e-3))
-    bottom_xy = verts_mm[verts_mm[:, 2] <= z_min + tol, :2]
-
-    hull = _convex_hull_2d(bottom_xy)
-    hull_area = _polygon_area_2d(hull)
-    degenerate = len(hull) < 3 or hull_area <= 1e-6
-
-    if len(hull) == 0:
-        clearance = float("-inf")
-    elif len(hull) == 1:
-        clearance = -float(np.linalg.norm(com_xy - hull[0]))
-    elif degenerate:
-        m = len(hull)
-        clearance = -min(
-            _point_to_segment_dist_2d(com_xy, hull[i], hull[(i + 1) % m])
-            for i in range(m)
-        )
-    else:
-        inward_dists = []
-        edge_dists = []
-        m = len(hull)
-        for i in range(m):
-            a = hull[i]
-            b = hull[(i + 1) % m]
-            edge = b - a
-            elen = float(np.linalg.norm(edge))
-            if elen <= 1e-12:
-                continue
-            # Outward normal for CCW polygon.
-            out_n = np.array([edge[1], -edge[0]], dtype=np.float64) / elen
-            inward_dists.append(-float(np.dot(com_xy - a, out_n)))
-            edge_dists.append(_point_to_segment_dist_2d(com_xy, a, b))
-        if not inward_dists:
-            degenerate = True
-            clearance = -float(np.linalg.norm(com_xy - hull[0]))
-        elif min(inward_dists) >= 0.0:
-            clearance = min(inward_dists)
-        else:
-            clearance = -min(edge_dists)
+    z = v[:, 2] * 1000.
+    # Only face-referenced ground contacts support the body. Use a rounding
+    # tolerance in mm so elevated overhangs never widen a tall part's base.
+    used = np.zeros(len(v), dtype=bool)
+    used[f] = True
+    z_min = float(z[used].min())
+    tol = max(1e-6, 32 * np.finfo(float).eps * abs(z_min))
+    bottom_xy = v[used & (z <= z_min + tol), :2] * 1000.
+    clearance, hull_area, vertices = _support_margin(bottom_xy, com_xy)
+    degenerate = vertices < 3 or hull_area <= 1e-6
 
     ok = False if degenerate else bool(clearance >= margin)
     if degenerate:
@@ -621,7 +594,7 @@ def stability(mesh, *, margin_mm: float = 1.0):
             "clearance_to_hull_mm": round(float(clearance), 4),
             "margin_mm": margin,
             "support_points": int(len(bottom_xy)),
-            "hull_vertices": int(len(hull)),
+            "hull_vertices": vertices,
             "z_min_mm": round(z_min, 4),
         },
         advice,

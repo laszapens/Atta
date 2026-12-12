@@ -142,6 +142,8 @@ def build_and_commit(
         "model_id": record["model_id"],
         "name": record["name"],
         "kind": "assembly",
+        "model": {key: record[key] for key in ("model_id", "name", "kind", "spec_hash",
+                                                "mesh_hash", "material", "quality")},
         "facts": record["facts"],
         "assembly": record["assembly"],
         "placements": record["placements"],

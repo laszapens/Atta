@@ -38,18 +38,22 @@ def depth_winners(buffer, pixels, z):
 
 def face_and_corner_normals(verts, faces, crease_angle_deg):
     """Area-weighted normals, split by pairwise incident-face angles."""
-    a, b, c = verts[faces.T]
+    a, b, c = np.take(verts, faces.T, axis=0)
     raw = np.cross(b - a, c - a)
-    length = np.linalg.norm(raw, axis=1, keepdims=True)
-    fn = np.where(length > 1e-18, raw / np.maximum(length, 1e-18), (0., 0., 1.))
-    if crease_angle_deg <= 0:
+    x, y, z = raw.T
+    length = np.sqrt(x*x + y*y + z*z)
+    fn = raw / np.maximum(length, 1e-18)[:, None]
+    fn[~(length > 1e-18)] = (0., 0., 1.)
+    if crease_angle_deg <= 0 or not len(faces):
         return fn, raw, np.repeat(fn[:, None, :], 3, axis=1).astype(np.float32)
 
-    vn = np.zeros((len(verts), 3))
-    for column in faces.T:
-        np.add.at(vn, column, raw)
+    # Keep the accumulation order of the three face columns. Bincount
+    # scatters each coordinate in one pass without multidimensional add.at.
+    ids = faces.T.ravel()
+    vn = np.column_stack([np.bincount(ids, weights=np.tile(coord, 3), minlength=len(verts))
+                          for coord in raw.T])
     vn /= np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-18)
-    corners = vn[faces]
+    corners = np.take(vn, faces, axis=0)
     if crease_angle_deg < 180:
         angle = math.radians(crease_angle_deg)
         # A cone with half the crease angle bounds all pairwise angles.

@@ -44,6 +44,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from . import mesh as M
 from . import perception_micro as pmicro
+from ._raster import expanded_indices
 from .errors import AttaError
 
 __all__ = [
@@ -437,18 +438,112 @@ def _profile_curve(d: np.ndarray, half_width: float, profile: str) -> np.ndarray
     return 0.5 * (1.0 + np.cos(math.pi * t))
 
 
-def _dist_point_to_segment_grid(uu: np.ndarray, vv: np.ndarray,
-                                a: Sequence[float], b: Sequence[float]) -> np.ndarray:
-    ax, ay = float(a[0]), float(a[1])
-    bx, by = float(b[0]), float(b[1])
-    dx, dy = bx - ax, by - ay
-    len2 = dx * dx + dy * dy
-    if len2 <= 1e-18:
-        return np.hypot(uu - ax, vv - ay)
-    t = np.clip(((uu - ax) * dx + (vv - ay) * dy) / len2, 0.0, 1.0)
-    px = ax + t * dx
-    py = ay + t * dy
-    return np.hypot(uu - px, vv - py)
+def _stroke_path(st, op, idx):
+    """Compile a line, polyline or sampled arc to consecutive segment ends."""
+    if op == "line":
+        if st.get("a") is None or st.get("b") is None:
+            raise AttaError("bad_stroke", "line stroke requires 'a' and 'b'",
+                            path=f"strokes[{idx}]", fix="provide a=[u0,v0], b=[u1,v1]")
+        pts = np.asarray([st["a"], st["b"]], dtype=float)
+    elif op == "arc":
+        center = np.asarray(st.get("center", [0., 0.]), dtype=float)
+        a0, a1 = float(st.get("start_deg", 0.)), float(st.get("end_deg", 180.))
+        steps = max(8, math.ceil(abs(a1 - a0) / 4.))
+        angle = np.deg2rad(np.linspace(a0, a1, steps + 1))
+        pts = center + float(st.get("radius_mm", 5.)) * np.column_stack((np.cos(angle), np.sin(angle)))
+    else:
+        pts = np.asarray(st.get("points"), dtype=float)
+        if pts.ndim == 2 and len(pts) >= 2 and st.get("closed"):
+            pts = np.vstack((pts, pts[0]))
+    if pts.ndim != 2 or pts.shape[1] != 2 or len(pts) < 2 or not np.isfinite(pts).all():
+        raise AttaError("bad_stroke", f"{op} requires at least two finite [u, v] points",
+                        path=f"strokes[{idx}]", fix="pass points=[[u0,v0],[u1,v1],...]")
+    return pts
+
+
+def _capsule_distances(paths, widths, u, v):
+    """Nearest centreline distance within each path's compact support.
+
+    Pack the clipped stroke rectangles into one buffer. Expand only scanlines
+    within a segment's radius, then only columns within its swept x interval
+    on that scanline. Bound scratch memory independently of the segment count.
+    """
+    a = np.concatenate([p[:-1] for p in paths])
+    b = np.concatenate([p[1:] for p in paths])
+    owner = np.repeat(np.arange(len(paths)), [len(p) - 1 for p in paths])
+    hw = np.asarray(widths)[owner]
+    left = np.searchsorted(u, np.minimum(a[:, 0], b[:, 0]) - hw)
+    right = np.searchsorted(u, np.maximum(a[:, 0], b[:, 0]) + hw, side="right")
+    top = np.searchsorted(-v, -np.maximum(a[:, 1], b[:, 1]) - hw)
+    bottom = np.searchsorted(-v, -np.minimum(a[:, 1], b[:, 1]) + hw, side="right")
+    first = np.r_[0, np.cumsum([len(p) - 1 for p in paths])[:-1]]
+    x0, y0 = np.minimum.reduceat(left, first), np.minimum.reduceat(top, first)
+    w = np.maximum.reduceat(right, first) - x0
+    h = np.maximum.reduceat(bottom, first) - y0
+    ends = np.cumsum(w * h)
+    starts = ends - w * h
+    distances = np.full(ends[-1], np.inf)
+    ax, ay = a.T
+    dx, dy = (b - a).T
+    length2 = dx * dx + dy * dy
+    inv_dy = np.divide(1., dy, out=np.zeros_like(dy), where=dy != 0.)
+    for seg, off in expanded_indices(bottom - top, 32768):
+        row = top[seg] + off
+        # Parameter range where the segment is within hw vertically.
+        mid = (v[row] - ay[seg]) * inv_dy[seg]
+        span = hw[seg] * np.abs(inv_dy[seg])
+        x = ax[seg] + dx[seg] * np.clip(mid - span, 0., 1.)
+        z = ax[seg] + dx[seg] * np.clip(mid + span, 0., 1.)
+        lo = np.searchsorted(u, np.minimum(x, z) - hw[seg])
+        hi = np.searchsorted(u, np.maximum(x, z) + hw[seg], side="right")
+        flat = dy[seg] == 0.
+        lo[flat], hi[flat] = left[seg[flat]], right[seg[flat]]
+        lo = np.maximum(lo, left[seg])
+        hi = np.minimum(hi, right[seg])
+        for line, col in expanded_indices(np.maximum(hi - lo, 0), 131072):
+            j, iy, ix = seg[line], row[line], lo[line] + col
+            x, y = u[ix], v[iy]
+            dot = (x - ax[j]) * dx[j] + (y - ay[j]) * dy[j]
+            t = np.divide(dot, length2[j], out=np.zeros_like(dot), where=length2[j] > 1e-18)
+            np.clip(t, 0., 1., out=t)
+            dist = np.hypot(x - (ax[j] + t * dx[j]), y - (ay[j] + t * dy[j]))
+            k = owner[j]
+            target = starts[k] + (iy - y0[k]) * w[k] + ix - x0[k]
+            np.minimum.at(distances, target, dist)
+    for i, start in enumerate(starts):
+        roi = np.s_[y0[i]:y0[i]+h[i], x0[i]:x0[i]+w[i]]
+        yield roi, distances[start:ends[i]].reshape(h[i], w[i])
+
+
+def _paint_paths(canvas, batch, u, v):
+    paths, widths, styles = zip(*batch)
+    for (roi, distance), half, (depth, profile, blend) in zip(
+            _capsule_distances(paths, widths, u, v), widths, styles):
+        delta = depth * _profile_curve(distance, half, profile)
+        # Sequential compositing is significant, including the zero outside
+        # a min/max layer, which can clear an earlier stroke of opposite sign.
+        patch = _blend_layer(canvas[roi], delta, blend)
+        if blend == "min":
+            np.minimum(canvas, 0., out=canvas)
+        elif blend == "max":
+            np.maximum(canvas, 0., out=canvas)
+        canvas[roi] = patch
+
+
+def _polygon_inside(points, u, v):
+    """Even-odd scanline fill with one toggle per ray/edge crossing."""
+    a, b = points, np.roll(points, -1, axis=0)
+    top = np.searchsorted(-v, -np.maximum(a[:, 1], b[:, 1]), side="right")
+    end = np.searchsorted(-v, -np.minimum(a[:, 1], b[:, 1]), side="right")
+    toggles = np.zeros((len(v), len(u) + 1), dtype=np.uint8)
+    for seg, off in expanded_indices(end - top, 131072):
+        row = top[seg] + off
+        x, y = a[seg].T
+        cross = (b[seg, 0] - x) * (v[row] - y) / (b[seg, 1] - y) + x
+        np.bitwise_xor.at(toggles, (row, np.searchsorted(u, cross)), 1)
+    rev = toggles[:, ::-1]
+    np.bitwise_xor.accumulate(rev, axis=1, out=rev)
+    return toggles[:, 1:].view(bool)
 
 
 def _value_noise_2d(uu: np.ndarray, vv: np.ndarray, freq: float,
@@ -544,65 +639,31 @@ def rasterize_2d_strokes(
 
     u_lin = np.linspace(-r_mm, r_mm, res_i, dtype=np.float64)
     v_lin = np.linspace(r_mm, -r_mm, res_i, dtype=np.float64)
-    uu, vv = np.meshgrid(u_lin, v_lin)
+    uu, vv = np.broadcast_arrays(u_lin[None, :], v_lin[:, None])
     px_mm = (2.0 * r_mm) / max(1, res_i - 1)
-
     canvas = np.zeros((res_i, res_i), dtype=np.float64)
-
+    batch = []
+    batch_limit = max(1, 1048576 // canvas.size)
     for idx, st in enumerate(strokes or ()):
         if not isinstance(st, dict):
             raise AttaError("bad_stroke", f"stroke[{idx}] must be a dict",
                             path=f"strokes[{idx}]", fix="pass {'op': 'line', ...}")
         op = str(st.get("op", "")).strip().lower()
         depth = float(st.get("depth", -1.0))
-        blend = str(st.get("blend", "add"))
+        blend = str(st.get("blend", "add")).strip().lower()
+        if op in ("line", "polyline", "arc"):
+            pts = _stroke_path(st, op, idx)
+            half = max(.5 * float(st.get("width_mm", 2.)), 1e-6)
+            batch.append((pts, half, (depth, str(st.get("profile", "round")), blend)))
+            if len(batch) >= batch_limit:
+                _paint_paths(canvas, batch, u_lin, v_lin)
+                batch.clear()
+            continue
 
-        if op == "line":
-            a = st.get("a")
-            b = st.get("b")
-            if a is None or b is None:
-                raise AttaError("bad_stroke", "line stroke requires 'a' and 'b'",
-                                path=f"strokes[{idx}]", fix="provide a=[u0,v0], b=[u1,v1]")
-            width = float(st.get("width_mm", 2.0))
-            profile = str(st.get("profile", "round"))
-            d = _dist_point_to_segment_grid(uu, vv, a, b)
-            delta = depth * _profile_curve(d, 0.5 * width, profile)
-            canvas = _blend_layer(canvas, delta, blend)
-
-        elif op == "polyline":
-            pts = st.get("points")
-            if not pts or len(pts) < 2:
-                raise AttaError("bad_stroke", "polyline requires at least 2 points",
-                                path=f"strokes[{idx}]", fix="pass points=[[u0,v0],[u1,v1],...]")
-            width = float(st.get("width_mm", 2.0))
-            profile = str(st.get("profile", "round"))
-            closed = bool(st.get("closed", False))
-            d_min = np.full((res_i, res_i), np.inf, dtype=np.float64)
-            n_seg = len(pts) if closed else len(pts) - 1
-            for k in range(n_seg):
-                p_a = pts[k]
-                p_b = pts[(k + 1) % len(pts)]
-                d_min = np.minimum(d_min, _dist_point_to_segment_grid(uu, vv, p_a, p_b))
-            delta = depth * _profile_curve(d_min, 0.5 * width, profile)
-            canvas = _blend_layer(canvas, delta, blend)
-
-        elif op == "arc":
-            c = st.get("center", [0.0, 0.0])
-            rad = float(st.get("radius_mm", 5.0))
-            a0 = float(st.get("start_deg", 0.0))
-            a1 = float(st.get("end_deg", 180.0))
-            width = float(st.get("width_mm", 2.0))
-            profile = str(st.get("profile", "round"))
-            n_steps = max(8, int(math.ceil(abs(a1 - a0) / 4.0)))
-            angs = np.radians(np.linspace(a0, a1, n_steps + 1))
-            pts = [[float(c[0]) + rad * math.cos(th), float(c[1]) + rad * math.sin(th)] for th in angs]
-            d_min = np.full((res_i, res_i), np.inf, dtype=np.float64)
-            for k in range(len(pts) - 1):
-                d_min = np.minimum(d_min, _dist_point_to_segment_grid(uu, vv, pts[k], pts[k + 1]))
-            delta = depth * _profile_curve(d_min, 0.5 * width, profile)
-            canvas = _blend_layer(canvas, delta, blend)
-
-        elif op == "circle":
+        if batch:
+            _paint_paths(canvas, batch, u_lin, v_lin)
+            batch.clear()
+        if op == "circle":
             c = st.get("center", [0.0, 0.0])
             rad = float(st.get("radius_mm", 5.0))
             ring_w = st.get("ring_width_mm")
@@ -648,23 +709,13 @@ def rasterize_2d_strokes(
                 raise AttaError("bad_stroke", "polygon requires >= 3 [u, v] points",
                                 path=f"strokes[{idx}]", fix="pass points=[[u0,v0], ...]")
             softness = max(0.0, min(1.0, float(st.get("softness", 0.2))))
-            # Vectorized even-odd point-in-polygon + exact edge distance
-            inside = np.zeros((res_i, res_i), dtype=bool)
-            d_edge = np.full((res_i, res_i), np.inf, dtype=np.float64)
-            n_p = len(pts)
-            for k in range(n_p):
-                p1 = pts[k]
-                p2 = pts[(k + 1) % n_p]
-                d_edge = np.minimum(d_edge, _dist_point_to_segment_grid(uu, vv, p1, p2))
-                y1, y2 = float(p1[1]), float(p2[1])
-                cond = (y1 > vv) != (y2 > vv)
-                if cond.any():
-                    xint = (float(p2[0]) - float(p1[0])) * (vv - y1) / ((y2 - y1) or 1e-15) + float(p1[0])
-                    inside ^= cond & (uu < xint)
-            sd = np.where(inside, -d_edge, d_edge)
-            span = max(float(np.linalg.norm(pts.max(axis=0) - pts.min(axis=0))) * 0.25, px_mm)
+            span = max(float(np.linalg.norm(np.ptp(pts, axis=0))) * 0.25, px_mm)
             band = max(softness * span, px_mm)
-            t = np.clip(-sd / band, 0.0, 1.0)
+            inside = _polygon_inside(pts, u_lin, v_lin)
+            path = np.vstack((pts, pts[0]))
+            roi, distance = next(_capsule_distances([path], [band], u_lin, v_lin))
+            t = np.zeros_like(canvas)
+            t[roi] = np.where(inside[roi], np.minimum(distance / band, 1.), 0.)
             prof = t * t * (3.0 - 2.0 * t)
             delta = depth * prof
             canvas = _blend_layer(canvas, delta, blend)
@@ -717,8 +768,10 @@ def rasterize_2d_strokes(
                 fix="use a supported 2D canvas stroke op",
             )
 
+    if batch:
+        _paint_paths(canvas, batch, u_lin, v_lin)
     if clamp:
-        canvas = np.clip(canvas, -1.0, 1.0)
+        np.clip(canvas, -1., 1., out=canvas)
     return canvas.astype(np.float32)
 
 
@@ -820,8 +873,7 @@ def _subdivide_roi_red_green(
     T-junctions by making edge splits a pure function of undirected edge keys.
     Returns ``(refined_mesh, n_verts_added)``.
     """
-    verts = np.asarray(mesh.verts, dtype=np.float64).copy()
-    faces = np.asarray(mesh.faces, dtype=np.int64).copy()
+    verts, faces = mesh.verts, mesh.faces
     orig_nv = len(verts)
     c = np.asarray(center_m, dtype=np.float64).reshape(3)
     r_sub = float(roi_radius_m)
@@ -832,71 +884,55 @@ def _subdivide_roi_red_green(
         nv = len(verts)
         if nv >= max_verts:
             break
-        nf = len(faces)
-
-        # Find triangles intersecting the ROI sphere using exact point-to-triangle distance
-        # (fast AABB pre-filter first so exterior triangles are skipped in O(1))
-        a = verts[faces[:, 0]]
-        b = verts[faces[:, 1]]
-        d = verts[faces[:, 2]]
-        tmin = np.minimum(np.minimum(a, b), d)
-        tmax = np.maximum(np.maximum(a, b), d)
-        cand = np.all(tmax >= (c - r_sub), axis=1) & np.all(tmin <= (c + r_sub), axis=1)
-        cand_ids = np.nonzero(cand)[0]
-        if len(cand_ids) == 0:
+        # Reject faces whose three vertices are outside the same box plane.
+        # A six-bit code per vertex avoids gathering all triangle coordinates.
+        x, y, z = verts.T
+        lo, hi = c - r_sub, c + r_sub
+        code = ((x < lo[0]).astype(np.uint8) | ((x > hi[0]).astype(np.uint8) << 1)
+                | ((y < lo[1]).astype(np.uint8) << 2) | ((y > hi[1]).astype(np.uint8) << 3)
+                | ((z < lo[2]).astype(np.uint8) << 4) | ((z > hi[2]).astype(np.uint8) << 5))
+        i, j, k = faces.T
+        candidates = faces[(code[i] & code[j] & code[k]) == 0]
+        if not len(candidates):
             break
-
-        _, d2_tri, _ = pmicro._closest_point_on_triangles_vec(
-            np.broadcast_to(c, (len(cand_ids), 3)),
-            a[cand_ids], b[cand_ids], d[cand_ids],
-        )
-        roi_f_ids = cand_ids[d2_tri <= r_sub2]
-        if len(roi_f_ids) == 0:
+        a, b, d = verts[candidates.T]
+        ab, bd, da = b - a, d - b, a - d
+        long = np.column_stack((np.einsum("ij,ij->i", ab, ab),
+                                np.einsum("ij,ij->i", bd, bd),
+                                np.einsum("ij,ij->i", da, da))) > max_e2
+        active = np.flatnonzero(long.any(axis=1))
+        if not len(active):
             break
-
-        # Collect undirected edges of ROI-touching faces that exceed max_edge_m
-        rf = faces[roi_f_ids]
-        roi_e = np.concatenate([rf[:, [0, 1]], rf[:, [1, 2]], rf[:, [2, 0]]], axis=0)
-        lo_r = np.minimum(roi_e[:, 0], roi_e[:, 1])
-        hi_r = np.maximum(roi_e[:, 0], roi_e[:, 1])
-        elen2 = np.sum((verts[hi_r] - verts[lo_r]) ** 2, axis=1)
-        long_m = elen2 > max_e2
-        if not long_m.any():
+        # Only long-edge candidates need the exact sphere/triangle test.
+        _, dist2, _ = pmicro._closest_point_on_triangles_vec(
+            np.broadcast_to(c, (len(active), 3)), a[active], b[active], d[active])
+        active = active[dist2 <= r_sub2]
+        if not len(active):
             break
-
-        base = max(1, nv)
-        split_keys = np.unique(lo_r[long_m] * base + hi_r[long_m])
-        if len(split_keys) == 0:
-            break
+        row, col = np.nonzero(long[active])
+        ids = active[row]
+        u, v = candidates[ids, col], candidates[ids, (col + 1) % 3]
+        split_keys = np.unique(np.minimum(u, v) * nv + np.maximum(u, v))
         if nv + len(split_keys) > max_verts:
             break
 
-        u_s = split_keys // base
-        v_s = split_keys % base
-        mid_verts = 0.5 * (verts[u_s] + verts[v_s])
-        mid_ids = np.arange(nv, nv + len(split_keys), dtype=np.int64)
-        verts = np.vstack([verts, mid_verts])
-
-        # Lookup midpoint ID for every face's 3 edges via sorted searchsorted (pure NumPy!)
-        e0_k = np.minimum(faces[:, 0], faces[:, 1]) * base + np.maximum(faces[:, 0], faces[:, 1])
-        e1_k = np.minimum(faces[:, 1], faces[:, 2]) * base + np.maximum(faces[:, 1], faces[:, 2])
-        e2_k = np.minimum(faces[:, 2], faces[:, 0]) * base + np.maximum(faces[:, 2], faces[:, 0])
-
-        def _lookup_mid(ek: np.ndarray) -> np.ndarray:
-            pos = np.searchsorted(split_keys, ek)
-            pos_c = np.minimum(pos, len(split_keys) - 1)
-            hit = (pos < len(split_keys)) & (split_keys[pos_c] == ek)
-            return np.where(hit, mid_ids[pos_c], -1)
-
-        m0 = _lookup_mid(e0_k)  # edge (f0, f1)
-        m1 = _lookup_mid(e1_k)  # edge (f1, f2)
-        m2 = _lookup_mid(e2_k)  # edge (f2, f0)
-
-        s0 = m0 >= 0
-        s1 = m1 >= 0
-        s2 = m2 >= 0
-        n_split = s0.astype(np.int32) + s1.astype(np.int32) + s2.astype(np.int32)
-
+        u, v = np.divmod(split_keys, nv)
+        verts = np.vstack((verts, .5 * (verts[u] + verts[v])))
+        # Propagate each split to *all* incident faces, even outside the ROI.
+        # An edge with either endpoint unmarked cannot be a split edge.
+        marked = np.zeros(nv, dtype=bool)
+        marked[u] = marked[v] = True
+        eligible = marked[faces]
+        row, col = np.nonzero(eligible & eligible[:, [1, 2, 0]])
+        u, v = faces[row, col], faces[row, (col + 1) % 3]
+        keys = np.minimum(u, v) * nv + np.maximum(u, v)
+        pos = np.minimum(np.searchsorted(split_keys, keys), len(split_keys) - 1)
+        found = split_keys[pos] == keys
+        mids = np.full_like(faces, -1)
+        mids[row[found], col[found]] = nv + pos[found]
+        m0, m1, m2 = mids.T
+        s0, s1, s2 = m0 >= 0, m1 >= 0, m2 >= 0
+        n_split = s0.astype(np.int8) + s1 + s2
         new_face_parts: list[np.ndarray] = []
 
         # Case 0: Untouched triangles
@@ -915,31 +951,26 @@ def _subdivide_roi_red_green(
             new_face_parts.append(np.column_stack([x2, x1, c3]))
             new_face_parts.append(np.column_stack([x0, x1, x2]))
 
-        # Case 1: Green 1-to-2 split (rotate so split edge is (a, b))
-        k1 = n_split == 1
-        if k1.any():
-            f1 = faces[k1]
-            s0_1, s1_1 = s0[k1], s1[k1]
-            a1 = np.where(s0_1, f1[:, 0], np.where(s1_1, f1[:, 1], f1[:, 2]))
-            b1 = np.where(s0_1, f1[:, 1], np.where(s1_1, f1[:, 2], f1[:, 0]))
-            c1 = np.where(s0_1, f1[:, 2], np.where(s1_1, f1[:, 0], f1[:, 1]))
-            xm = np.where(s0_1, m0[k1], np.where(s1_1, m1[k1], m2[k1]))
+        # Rotate green triangles cyclically to put the split edge first
+        # (one split), or the unsplit edge opposite vertex a (two splits).
+        one = np.flatnonzero(n_split == 1)
+        if len(one):
+            j = np.argmax(mids[one] >= 0, axis=1)
+            a1 = faces[one, j]
+            b1 = faces[one, (j + 1) % 3]
+            c1 = faces[one, (j + 2) % 3]
+            xm = mids[one, j]
             new_face_parts.append(np.column_stack([a1, xm, c1]))
             new_face_parts.append(np.column_stack([xm, b1, c1]))
 
-        # Case 2: Green 1-to-3 split (rotate so UNSPLIT edge is (b, c), split edges are (a,b) & (c,a))
-        k2 = n_split == 2
-        if k2.any():
-            f2 = faces[k2]
-            u0 = ~s0[k2]  # unsplit edge is (0,1) -> rotate so (b,c)=(0,1), a=2
-            u1 = ~s1[k2]  # unsplit edge is (1,2) -> no rotate, a=0
-            # u2 = ~s2[k2]: unsplit edge is (2,0) -> rotate so (b,c)=(2,0), a=1
-            a2 = np.where(u1, f2[:, 0], np.where(u0, f2[:, 2], f2[:, 1]))
-            b2 = np.where(u1, f2[:, 1], np.where(u0, f2[:, 0], f2[:, 2]))
-            c2 = np.where(u1, f2[:, 2], np.where(u0, f2[:, 1], f2[:, 0]))
-            # Midpoint on (a2, b2) and midpoint on (c2, a2)
-            mab = np.where(u1, m0[k2], np.where(u0, m2[k2], m1[k2]))
-            mca = np.where(u1, m2[k2], np.where(u0, m1[k2], m0[k2]))
+        two = np.flatnonzero(n_split == 2)
+        if len(two):
+            j = np.argmin(mids[two], axis=1)
+            a2 = faces[two, (j + 2) % 3]
+            b2 = faces[two, j]
+            c2 = faces[two, (j + 1) % 3]
+            mab = mids[two, (j + 2) % 3]
+            mca = mids[two, (j + 1) % 3]
 
             # Tip triangle (a2, mab, mca)
             new_face_parts.append(np.column_stack([a2, mab, mca]))
@@ -956,9 +987,9 @@ def _subdivide_roi_red_green(
                 new_face_parts.append(np.column_stack([mab[use_bm], b2[use_bm], mca[use_bm]]))
                 new_face_parts.append(np.column_stack([b2[use_bm], c2[use_bm], mca[use_bm]]))
 
-        faces = np.vstack(new_face_parts).astype(np.int64)
+        faces = np.vstack(new_face_parts)
 
-    refined = M.Mesh(verts, faces, dict(mesh.meta))
+    refined = mesh.copy() if len(verts) == orig_nv else M.Mesh(verts, faces, dict(mesh.meta))
     return refined, int(len(verts) - orig_nv)
 
 
@@ -1109,7 +1140,6 @@ def apply_canvas_to_mesh(
     v_n = dem["normals"]
 
     new_verts = refined.verts.copy()
-    roi_pts = new_verts[roi_vids]
 
     r_uv = np.hypot(uv[:, 0], uv[:, 1])
     in_disk = r_uv <= radius_m
@@ -1135,34 +1165,38 @@ def apply_canvas_to_mesh(
             fade = np.ones_like(r_norm)
 
         # Exact freeze_ports protection (M=1 => strictly 0.0 displacement)
-        freeze_m = evaluate_freeze_mask(roi_pts[idx_in], merged_ports)
-        port_protected_verts = int((freeze_m > 1e-6).sum())
-        weight = fade * (1.0 - freeze_m)
-        weight = np.where(freeze_m >= 1.0 - 1e-12, 0.0, weight)
+        active_ids = roi_vids[idx_in]
+        weight = fade
+        if merged_ports:
+            freeze_m = evaluate_freeze_mask(new_verts[active_ids], merged_ports)
+            port_protected_verts = int(np.count_nonzero(freeze_m > 1e-6))
+            weight *= 1.0 - freeze_m
+            weight[freeze_m >= 1.0 - 1e-12] = 0.
 
         depth_m = float(depth_mm) * 1e-3
-        sampled = _bilinear_sample(field.astype(np.float64), u_norm, v_norm)
-
+        # Float64 interpolation weights promote just the sampled pixels.
+        sampled = _bilinear_sample(field, u_norm, v_norm)
+        normals = v_n[idx_in]
         if is_vdm:
             # Tangent-space vector displacement: dx*t_u + dy*t_v + dz*n
             scale_v = (depth_m * weight)[:, None]
             disp_vec = scale_v * (
                 sampled[:, 0:1] * t_u[idx_in]
                 + sampled[:, 1:2] * t_v[idx_in]
-                + sampled[:, 2:3] * v_n[idx_in]
+                + sampled[:, 2:3] * normals
             )
-            signed_disp_mm = np.einsum("ij,ij->i", disp_vec, v_n[idx_in]) * 1000.0
+            signed_disp_mm = np.einsum("ij,ij->i", disp_vec, normals) * 1000.0
         else:
             signed_disp_m = sampled * depth_m * weight
-            disp_vec = signed_disp_m[:, None] * v_n[idx_in]
+            disp_vec = signed_disp_m[:, None] * normals
             signed_disp_mm = signed_disp_m * 1000.0
 
-        new_verts[roi_vids[idx_in]] += disp_vec
+        new_verts[active_ids] += disp_vec
         max_disp_mm = float(signed_disp_mm.max())
         min_disp_mm = float(signed_disp_mm.min())
         rms_disp_mm = float(np.sqrt(np.mean(signed_disp_mm ** 2)))
 
-    sculpted = M.Mesh(new_verts, refined.faces.copy(), dict(mesh.meta))
+    sculpted = M.Mesh(new_verts, refined.faces, dict(mesh.meta))
     topo = M.topology(sculpted)
     report = {
         "ok": True,

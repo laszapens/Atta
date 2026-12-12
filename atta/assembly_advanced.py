@@ -63,10 +63,7 @@ def _mesh_mass_props(mesh: Mesh, density_g_cm3: float) -> dict:
     v = np.asarray(mesh.verts, dtype=np.float64)
     f = np.asarray(mesh.faces, dtype=np.int64)
     if len(v) == 0 or len(f) == 0:
-        return {
-            "volume_mm3": 0.0, "mass_g": 0.0, "com_mm": [0.0, 0.0, 0.0],
-            "inertia_g_mm2": [[0.0] * 3 for _ in range(3)],
-        }
+        return _mass_report(0., density_g_cm3, np.zeros(3), np.zeros((3, 3)))
     # Shift origin to mesh mean for numerical precision
     ref = v.mean(axis=0)
     p0 = v[f[:, 0]] - ref
@@ -80,11 +77,7 @@ def _mesh_mass_props(mesh: Mesh, density_g_cm3: float) -> dict:
         det = -det
         vol_m3 = -vol_m3
     if vol_m3 < 1e-18:
-        return {
-            "volume_mm3": 0.0, "mass_g": 0.0,
-            "com_mm": (ref * 1000.0).tolist(),
-            "inertia_g_mm2": [[0.0] * 3 for _ in range(3)],
-        }
+        return _mass_report(0., density_g_cm3, ref, np.zeros((3, 3)))
 
     # Exact centroid of each tetrahedron is (0 + p0 + p1 + p2) / 4
     tet_vol = det / 6.0
@@ -110,10 +103,13 @@ def _mesh_mass_props(mesh: Mesh, density_g_cm3: float) -> dict:
     # Inertia tensor I = rho * (tr(C) I - C)
     density_g_m3 = float(density_g_cm3) * 1e6
     I_g_m2 = density_g_m3 * (float(np.trace(C_com)) * np.eye(3) - C_com)
-    # Convert m^2 -> mm^2 (* 1e6)
-    I_g_mm2 = I_g_m2 * 1e6
+    return _mass_report(vol_m3, density_g_cm3, ref + com_rel, I_g_m2)
 
-    com_world_mm = (ref + com_rel) * 1000.0
+
+def _mass_report(vol_m3, density_g_cm3, com_m, I_g_m2):
+    """Keep SI values at full precision through placement and aggregation."""
+    I_g_mm2 = I_g_m2 * 1e6
+    com_world_mm = com_m * 1000.0
     vol_mm3 = vol_m3 * 1e9
     mass_g = vol_mm3 * float(density_g_cm3) * 1e-3
     return {
@@ -123,7 +119,7 @@ def _mesh_mass_props(mesh: Mesh, density_g_cm3: float) -> dict:
         "inertia_g_mm2": [[round(float(val), 4) for val in row] for row in I_g_mm2],
         "_vol_m3": vol_m3,
         "_mass_g": mass_g,
-        "_com_m": ref + com_rel,
+        "_com_m": com_m,
         "_I_g_m2": I_g_m2,
     }
 
@@ -163,6 +159,7 @@ def mass_properties(
     densities: Mapping[str, float] | None = None,
     gravity_axis: tuple[float, float, float] = (0.0, 0.0, -1.0),
     support_band_mm: float = 1.0,
+    _part_keys: Mapping[str, str] | None = None,
 ) -> dict:
     """Compute exact per-part & total mass, CoM, inertia tensor, and tip-over stability."""
     part_meshes: Mapping[str, Mesh] = built.get("part_meshes") or {}
@@ -175,13 +172,25 @@ def mass_properties(
     weighted_com = np.zeros(3, dtype=np.float64)
     raw_items = []
     all_verts = []
+    local_props = {}
 
     for pid, mesh in part_meshes.items():
         part = parts_obj.get(pid)
         mat = (getattr(part, "material", None) or "default") if part is not None else "default"
         mat_key = str(mat).strip().lower()
         rho = float(dens_override.get(pid, MATERIAL_DENSITY_G_CM3.get(mat_key, MATERIAL_DENSITY_G_CM3["default"])))
-        mp = _mesh_mass_props(mesh, rho)
+        if _part_keys is None:
+            mp = _mesh_mass_props(mesh, rho)
+        else:
+            # Integrate once per shape at unit density. The centroid moves
+            # with the pose, and inertia about it only rotates and scales.
+            key = _part_keys[pid]
+            if key not in local_props:
+                local_props[key] = _mesh_mass_props(part.mesh, 1.)
+            local = local_props[key]
+            R = part.pose.R
+            mp = _mass_report(local["_vol_m3"], rho, part.pose.point(local["_com_m"]),
+                              rho * (R @ local["_I_g_m2"] @ R.T))
         total_mass += mp["_mass_g"]
         total_vol += mp["volume_mm3"]
         weighted_com += mp["_mass_g"] * mp["_com_m"]

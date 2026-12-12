@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import math
 import time
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -331,8 +332,8 @@ def _build_part_mesh(part_spec: dict, *, quality: str,
                     path="parts", fix="use graph, subassembly, model_id, or recipe")
 
 
-def _auto_ports(mesh: Mesh) -> dict[str, Port]:
-    b = mesh.meta.get("bbox") or None
+def _auto_ports(mesh: Mesh, bbox=None) -> dict[str, Port]:
+    b = mesh.meta.get("bbox") or bbox
     if b is None:
         from . import mesh as M
         b = M.bbox(mesh)
@@ -377,14 +378,14 @@ def _declared_port(raw: Mapping) -> Port:
                 kind=str(raw.get("kind") or "axis"), x_axis=x_axis)
 
 
-def _ports_for(part_spec: Mapping, mesh: Mesh) -> dict[str, Port]:
+def _ports_for(part_spec: Mapping, mesh: Mesh, bbox=None) -> dict[str, Port]:
     from .spec import _validate_ports
     errors = []
     declared = _validate_ports(part_spec.get("ports"), "ports", errors)
     if errors:
         err = errors[0]
         raise AttaError(err["code"], err["message"], path=err["path"], fix=err["fix"])
-    ports = _auto_ports(mesh)
+    ports = _auto_ports(mesh, bbox)
     for sp_name, sp_info in (mesh.meta.get("_subassembly_ports") or {}).items():
         ports[sp_name] = Port(
             name=sp_name,
@@ -1016,11 +1017,11 @@ def broadphase(items: Mapping[str, dict], *, margin_mm: float = 0.0) -> list[tup
 
 def collision_report(meshes: Mapping[str, Mesh], *,
                      allow: set[tuple[str, str]] | None = None,
-                     max_samples: int = 4000, _handles=None) -> dict:
+                     max_samples: int = 4000, _handles=None, _bboxes=None) -> dict:
     from .assembly_advanced import _solid, _volume
 
     allow = allow or set()
-    bboxes = {name: _bbox_of(mesh) for name, mesh in meshes.items()}
+    bboxes = _bboxes if _bboxes is not None else {name: _bbox_of(mesh) for name, mesh in meshes.items()}
     pairs = broadphase(bboxes, margin_mm=0.0)
     # A single pair goes through the normal probe, including its diagnostic
     # voxel fallback. For repeated candidates weld each world mesh just once.
@@ -1078,9 +1079,9 @@ def collision_report(meshes: Mapping[str, Mesh], *,
 
 
 def clearance_report(meshes: Mapping[str, Mesh], *, threshold_mm: float = 5.0,
-                     max_samples: int = 300) -> dict:
+                     max_samples: int = 300, _bboxes=None) -> dict:
     threshold = max(0.0, float(threshold_mm))
-    bboxes = {name: _bbox_of(mesh) for name, mesh in meshes.items()}
+    bboxes = _bboxes if _bboxes is not None else {name: _bbox_of(mesh) for name, mesh in meshes.items()}
     pairs = broadphase(bboxes, margin_mm=threshold)
     # Coincident instances can share a measurement, including its witness
     # points, only when both world-space arrays agree exactly.
@@ -1126,8 +1127,8 @@ def clearance_report(meshes: Mapping[str, Mesh], *, threshold_mm: float = 5.0,
 def _part_cache_key(part_spec: dict, quality: str) -> str:
     import hashlib
     import json
-    raw = json.dumps({"spec": part_spec, "quality": quality},
-                     sort_keys=True, default=str)
+    raw = json.dumps({"spec": part_spec, "quality": quality}, sort_keys=True,
+                     default=lambda x: x.tolist() if isinstance(x, np.ndarray) else str(x))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -1176,6 +1177,10 @@ def build(spec: Mapping, *, quality: str = "draft", root=None,
         raw_parts = [raw_by_id[pid] for pid in order]
     parts: list[Part] = []
     part_reports: list[dict] = []
+    # Keep caller cache entries as (mesh, source). Share local geometry and
+    # measurements only within this build, independently of poses and ports.
+    templates = {}
+    part_keys = {}
     for raw in raw_parts:
         if not isinstance(raw, Mapping):
             raise AttaError("assembly_part", "each part must be an object",
@@ -1186,36 +1191,40 @@ def build(spec: Mapping, *, quality: str = "draft", root=None,
                             path="parts", fix="give each part a unique id")
         part_spec = _part_spec_doc(raw)
         key = _part_cache_key(part_spec, q)
-        if cache is not None and key in cache:
-            cached_mesh, source_report = cache[key]
-            mesh = cached_mesh.copy()
-        else:
-            mesh, source_report = _build_part_mesh(part_spec, quality=q, root=root)
-            if cache is not None:
-                cache[key] = (mesh.copy(), dict(source_report))
-        if len(mesh.verts) == 0:
-            raise AttaError("assembly_part_empty",
-                            "part %r built an empty mesh" % pid, path="parts",
-                            fix="check the part recipe/graph")
-        mesh = mesh.copy()
-        mesh.meta.setdefault("part_id", pid)
-        ports = _ports_for(raw, mesh)
-        pose = _initial_pose(raw)
-        parts.append(Part(pid, mesh, _bbox_of(mesh), ports, pose,
-                          bool(raw.get("fixed", False)), part_spec,
-                          raw.get("material"), q))
-        topo = mesh.topology()
-        part_reports.append({
-            "id": pid, "source": source_report,
-            "material": raw.get("material") or spec.get("material"),
-            "fixed": bool(raw.get("fixed", False)),
-            "metrics": {
-                "bbox_mm": metrology.bbox_mm(mesh),
-                "volume_mm3": metrology.volume_mm3(mesh),
+        part_keys[pid] = key
+        if key not in templates:
+            if cache is not None and key in cache:
+                source, source_report = cache[key]
+            else:
+                source, source_report = _build_part_mesh(part_spec, quality=q, root=root)
+                if cache is not None:
+                    cache[key] = (source.copy(), deepcopy(source_report))
+            if len(source.verts) == 0:
+                raise AttaError("assembly_part_empty",
+                                "part %r built an empty mesh" % pid, path="parts",
+                                fix="check the part recipe/graph")
+            topo = source.topology()
+            metrics = {
+                "bbox_mm": metrology.bbox_mm(source),
+                "volume_mm3": metrology.volume_mm3(source),
                 "closed": bool(topo.get("closed")),
                 "genus": topo.get("genus"),
                 "n_components": topo.get("n_components"),
-            },
+            }
+            templates[key] = (source, source_report, _bbox_of(source), metrics)
+        source, source_report, bbox, metrics = templates[key]
+        mesh = Mesh(source.verts.copy(), source.faces.copy(), deepcopy(source.meta))
+        mesh.meta.setdefault("part_id", pid)
+        ports = _ports_for(raw, mesh, bbox)
+        pose = _initial_pose(raw)
+        parts.append(Part(pid, mesh, deepcopy(bbox), ports, pose,
+                          bool(raw.get("fixed", False)), part_spec,
+                          raw.get("material"), q))
+        part_reports.append({
+            "id": pid, "source": deepcopy(source_report),
+            "material": raw.get("material") or spec.get("material"),
+            "fixed": bool(raw.get("fixed", False)),
+            "metrics": deepcopy(metrics),
             "ports": sorted(ports),
         })
 
@@ -1258,19 +1267,19 @@ def build(spec: Mapping, *, quality: str = "draft", root=None,
     for row in model.get("allow_interference") or []:
         if isinstance(row, Mapping):
             allow.add(tuple(sorted((str(row.get("a")), str(row.get("b"))))))
-    collision = collision_report(world_meshes, allow=allow)
+    world_bounds = {pid: _bbox_of(mesh) for pid, mesh in world_meshes.items()}
+    collision = collision_report(world_meshes, allow=allow, _bboxes=world_bounds)
     clearance_cfg = model.get("clearance") or {}
     threshold = float(clearance_cfg.get("threshold_mm", 5.0)) \
         if isinstance(clearance_cfg, Mapping) else 5.0
-    clearance = clearance_report(world_meshes, threshold_mm=threshold)
+    clearance = clearance_report(world_meshes, threshold_mm=threshold, _bboxes=world_bounds)
 
     composite = concat([world_meshes[p.id] for p in placed.values()])
     metrics = metrology.measure(composite, wall=False, dihedral=True,
                                 curvature=False)
-    metrics["bbox_mm"] = metrology.bbox_mm(composite)
 
     from .assembly_advanced import mass_properties as _mass_props
-    mp = _mass_props({"parts": placed, "part_meshes": world_meshes})
+    mp = _mass_props({"parts": placed, "part_meshes": world_meshes}, _part_keys=part_keys)
 
     assembly = {
         "part_count": len(placed),

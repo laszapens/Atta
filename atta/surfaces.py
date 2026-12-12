@@ -202,10 +202,7 @@ def sweep(section_xy, path, closed=False, twist_deg=0.0, scale_end=1.0) -> Mesh:
     if closed and len(p) < 3:
         raise AttaError("bad_arg", "closed sweep needs >= 3 path points", path="path",
                         fix="provide at least three points for a closed path")
-    probe = np.vstack([p, p[:1]]) if closed else p
-    t, nn, bb = _curves.parallel_frames(probe)
-    if closed:
-        t, nn, bb = t[:-1], nn[:-1], bb[:-1]
+    _, nn, bb = _curves.parallel_frames(p, closed=closed)
     m = len(p)
     frac = np.arange(m) / (float(m) if closed else float(max(1, m - 1)))
     tw = math.radians(float(twist_deg))

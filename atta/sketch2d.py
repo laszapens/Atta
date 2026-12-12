@@ -263,6 +263,63 @@ class _SketchEquations:
         return residual, J if full else J[:, self.free]
 
 
+def _damped_solve(eq, base, x0, lb, ub, residual, jac, tol, budget):
+    """Try a few interior LM steps with the same displacement prior as TRF.
+
+    Return only a converged solution. A bound, a stalled model, or a poorly
+    conditioned normal system leaves the original seed intact for TRF.
+    """
+    if budget < 2 or np.any(x0 <= lb) or np.any(x0 >= ub):
+        return None, 0
+    dense = len(x0) <= 96 and jac.shape[0] * len(x0) <= 262144
+    if dense:
+        from scipy.linalg import cho_factor, cho_solve
+    else:
+        from scipy.sparse.linalg import spsolve
+
+    x = x0
+    cost = residual @ residual
+    damping = 1e-6
+    goal = min(1e-9, tol * 1e-3)
+    for step in range(min(12, budget - 1)):
+        J = jac.toarray() if dense else jac
+        normal = J.T @ J
+        rhs = -(J.T @ residual + 1e-12 * (x - x0))
+        if not np.isfinite(rhs).all() or not rhs.any():
+            return None, step
+        # Isotropic damping selects a minimum-norm step in free directions.
+        diag = normal.diagonal()
+        mu = max(1., float(diag.max())) * damping + 1e-12
+        try:
+            if dense:
+                normal.flat[::len(x) + 1] += mu
+                delta = cho_solve(cho_factor(normal, check_finite=False), rhs,
+                                  check_finite=False)
+            else:
+                normal.setdiag(diag + mu)
+                delta = spsolve(normal, rhs)
+        except np.linalg.LinAlgError:
+            return None, step
+        trial = x + delta
+        if not np.isfinite(trial).all() or np.any(trial <= lb) or np.any(trial >= ub):
+            return None, step
+        vals = base.copy()
+        vals[eq.free] = trial
+        r, candidate = eq.evaluate(vals)
+        if np.max(np.abs(r)) <= goal:
+            return (vals, r), step + 1
+        offset = trial - x0
+        next_cost = r @ r + 1e-12 * (offset @ offset)
+        if next_cost < cost * (1. - 1e-10):
+            x, residual, jac, cost = trial, r, candidate, next_cost
+            damping = max(1e-12, damping * .1)
+        elif next_cost >= cost * (1. + 1e-10) and damping < .01:
+            damping *= 10.
+        else:
+            return None, step + 1
+    return None, step + 1
+
+
 class _SketchSystem:
     """Compiled variable + entity + constraint system ready for sparse solving."""
 
@@ -688,18 +745,22 @@ class _SketchSystem:
         )
 
     def _solve_subset(self, active_terms, *, tol_mm=1e-4, max_nfev=400, multistart=True):
-        from scipy.optimize import least_squares
-        from scipy.sparse import eye, vstack
-
         eq = self.equations if active_terms is self.terms else _SketchEquations(
             active_terms, self.vars, self.l_ref)
         base = self._get_vals_array()
         x0, lb, ub, _, _ = self._free_spec()
         best_vals = base
-        best_r, _ = eq.evaluate(base)
+        best_r, jac = eq.evaluate(base)
         best_max = float(np.max(np.abs(best_r), initial=0.))
         if not len(x0) or best_max <= tol_mm * 1e-3:
             return base, best_r, int(bool(len(best_r)))
+
+        fast, extra = _damped_solve(eq, base, x0, lb, ub, best_r, jac, tol_mm, max_nfev)
+        if fast is not None:
+            return fast[0], fast[1], 1 + extra
+
+        from scipy.optimize import least_squares
+        from scipy.sparse import eye, vstack
 
         prior = 1e-6 * eye(len(x0), format="csr")
         last = None
@@ -716,14 +777,15 @@ class _SketchSystem:
                         matrix if len(x) > 1 else matrix.toarray())
             return last
 
-        total_nfev = 1
+        total_nfev = 1 + extra
         rng = np.random.default_rng(13107)
         for trial in range(4 if multistart else 1):
             start = x0 if trial == 0 else x0 + rng.normal(0., max(.25, .03 * self.l_ref), len(x0))
             result = least_squares(lambda x: evaluate(x)[1], np.clip(start, lb, ub),
                                    jac=lambda x: evaluate(x)[2], bounds=(lb, ub), method="trf",
                                    tr_options={"atol": 1e-13, "btol": 1e-13} if len(x0) > 1 else {},
-                                   ftol=1e-12, xtol=1e-12, gtol=1e-12, max_nfev=max_nfev)
+                                   ftol=1e-12, xtol=1e-12, gtol=1e-12,
+                                   max_nfev=max_nfev - extra if trial == 0 else max_nfev)
             total_nfev += int(result.nfev)
             current = float(np.max(abs(result.fun[:len(best_r)])))
             if current < best_max:
