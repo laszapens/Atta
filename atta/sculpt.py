@@ -10,7 +10,7 @@ Architecture
   at a fraction of the RAM.
 * **Exact mesh-to-SDF** (``mesh_to_sparse_sdf``): converts any closed Atta
   triangle ``Mesh`` into a full or local-ROI narrow-band sparse SDF using
-  exact BVH triangle projections and fast generalized winding numbers.
+  exact BVH projections and angle-weighted pseudonormals on closed meshes.
 * **Assembly Port Protection** (``FreezeMask``): compact-support Wendland C2
   masks lock mating ports, boxes, and spheres so sculpting never drifts
   mechanical interfaces.
@@ -708,6 +708,10 @@ def mesh_to_sparse_sdf(
     span = tuple(hi - lo + 1)
     total = math.prod(map(int, span))
     radius = math.sqrt(3) * (BRICK_SIZE - 1) * 0.5 * h
+    # A retained brick has at least one sample in the band. Every other
+    # sample is within one brick diagonal of that witness, so this limit
+    # preserves even the full, unclipped distances stored outside the band.
+    limit = abs(level) + band_dist + 2 * radius
     for start in range(0, total, 65536):
         flat = np.arange(start, min(total, start + 65536))
         keys = lo + np.column_stack(np.unravel_index(flat, span))
@@ -715,7 +719,7 @@ def mesh_to_sparse_sdf(
         if candidates is None:
             # Distance is 1-Lipschitz. An entire brick outside this interval
             # cannot touch the offset band, even for a large inward offset.
-            dist = _signed_samples(tree, centers) - level
+            dist = _signed_samples(tree, centers, max_dist=limit) - level
             near = np.abs(dist) <= band_dist + radius
             deep = dist < -(band_dist + radius)
         else:
@@ -727,25 +731,39 @@ def mesh_to_sparse_sdf(
             grid.brick_signs[bk] = -1
 
         selected = keys[near]
-        for s in range(0, len(selected), 128):
-            batch = selected[s:s + 128]
-            ijk = batch[:, None, :] * BRICK_SIZE + _LOCAL
-            pts = origin + ijk.reshape(-1, 3) * h
-            values = (_signed_samples(tree, pts) - level).reshape(len(batch), -1)
+        for batch in _brick_packets(selected):
+            values = tree.signed_distance_bricks(origin, h, batch, BRICK_SIZE, max_dist=limit)
+            values = values.reshape(len(batch), -1) - level
             keep = np.min(np.abs(values), axis=1) <= band_dist
-            for bk in map(tuple, batch[~keep & (values[:, 0] < 0)].tolist()):
+            inside = values[:, 0] < 0
+            unknown = ~keep & ~np.isfinite(values[:, 0])
+            if unknown.any():
+                mid = origin + (batch[unknown] * BRICK_SIZE + (BRICK_SIZE - 1) * 0.5) * h
+                inside[unknown] = tree.is_inside(mid)
+            for bk in map(tuple, batch[~keep & inside].tolist()):
                 grid.brick_signs[bk] = -1
             for bk, block in zip(map(tuple, batch[keep].tolist()), values[keep]):
                 grid.ensure_brick(bk).flat[:] = block
     return grid
 
 
-def _signed_samples(tree, points):
-    """Evaluate the mesh sign only where the bounding box admits material."""
-    dist = tree.closest_points(points)[0]
-    within = np.flatnonzero(((points >= tree.bmin[0]) & (points <= tree.bmax[0])).all(axis=1))
-    dist[within[tree.is_inside(points[within])]] *= -1
+def _signed_samples(tree, points, *, max_dist=np.inf):
+    """Signed coarse samples. A pruned brick still needs its interior sign."""
+    dist = tree.signed_distance(points, max_dist=max_dist)
+    missed = np.flatnonzero(~np.isfinite(dist))
+    if len(missed):
+        dist[missed[tree.is_inside(points[missed])]] = -np.inf
     return dist
+
+
+def _brick_packets(keys):
+    """Bound temporary scan grids to 128 cubed, even for distant components."""
+    if not len(keys):
+        return
+    tiles = (keys - keys.min(axis=0)) // 16
+    order = np.lexsort(tiles.T)
+    cuts = np.flatnonzero(np.any(np.diff(tiles[order], axis=0), axis=1)) + 1
+    yield from np.split(keys[order], cuts)
 
 
 def _rasterize_bricks(tree, origin, step, shape, pad, max_bricks):

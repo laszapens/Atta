@@ -11,6 +11,7 @@ from __future__ import annotations
 import weakref
 import zlib
 from collections import OrderedDict
+from functools import cached_property
 
 import numpy as np
 
@@ -39,6 +40,16 @@ def _vectors(data, path):
         pass
     raise AttaError("bad_arg", "expected finite 3D vectors", path=path,
                     fix="pass an (n, 3) array in metres")
+
+
+def _distance_limit(value):
+    try:
+        limit = float(value)
+    except (ValueError, TypeError) as exc:
+        raise AttaError("bad_arg", "invalid distance limit", path="max_dist") from exc
+    if not limit >= 0:
+        raise AttaError("bad_arg", "expected a non-negative distance limit", path="max_dist")
+    return limit
 
 
 def _ranges(starts, counts):
@@ -131,12 +142,15 @@ class MeshBVH:
                             fix="pass three valid vertex indices per triangle")
         a, b, c = (verts[col] for col in faces.T)
         self._build(a, b - a, c - a, b, c, leaf_size)
+        self._faces = np.asarray(faces[self.faces_orig_idx], dtype=np.intp)
+        self._verts = verts.copy()
 
     @classmethod
     def from_edges(cls, a, e1, e2, *, leaf_size=12):
         """Construct directly from metrology's triangle edge arrays."""
         tree = cls.__new__(cls)
         tree._build(a, e1, e2, a + e1, a + e2, leaf_size)
+        tree._faces = None
         return tree
 
     def _build(self, a, e1, e2, b, c, leaf_size):
@@ -177,14 +191,67 @@ class MeshBVH:
         self.tri_start = starts[:used].copy()
         self.tri_end = ends[:used].copy()
         self.faces_orig_idx = order
+        self._tri_idx = np.empty_like(order)
+        self._tri_idx[order] = np.arange(n)
         self.v0, self.e1, self.e2 = (np.ascontiguousarray(x[order]) for x in (a, e1, e2))
         self.tmin, self.tmax = lo[order], hi[order]
-        dipole = 0.5 * np.cross(self.e1, self.e2)
+        self._cross = np.cross(self.e1, self.e2)
+        dipole = 0.5 * self._cross
         area = np.sqrt(_dot(dipole, dipole))
         self.fn = dipole / np.where(area > 0, area, 1.0)[:, None]
         self._moments(parents, centers[order], dipole, area)
-        self._trace_q = np.trace(self.Q, axis1=1, axis2=2)
-        self._trace_h = np.einsum("niik->nk", self.H) + 2 * np.einsum("nikk->ni", self.H)
+
+    @cached_property
+    def is_closed_manifold(self):
+        """Check paired, oppositely oriented half-edges and one fan per vertex.
+
+        Build the Bærentzen–Aanæs pseudonormals once, on the first sign
+        query. Ray-only trees and unindexed triangle soups need no adjacency.
+        Half-edge i is opposite barycentric coordinate i within its face.
+        """
+        f = self._faces
+        if f is None or not len(f) or len(f) % 2 or not np.any(self.fn, axis=1).all():
+            return False
+        nv = int(f.max()) + 1
+        u, v = f[:, [1, 2, 0]].ravel(), f[:, [2, 0, 1]].ravel()
+        key = np.minimum(u, v) * nv + np.maximum(u, v)
+        order = np.argsort(key, kind="stable")
+        a, b = order[::2], order[1::2]
+        if ((u[a] != v[b]).any() or (v[a] != u[b]).any()
+                or (key[a[:-1]] == key[a[1:]]).any()):
+            return False
+        twin = np.empty_like(order)
+        twin[a], twin[b] = b, a
+        # Follow one outgoing half-edge per vertex around its link. A
+        # bow-tie vertex would leave a second cycle of edges unvisited.
+        first = np.full(nv, -1, dtype=np.intp)
+        first[u] = np.arange(len(u))
+        start = first[first >= 0]
+        nxt = twin + np.where(twin % 3 == 2, -2, 1)
+        current = start
+        visited = 0
+        while len(current):
+            visited += len(current)
+            current = nxt[current]
+            pending = current != start
+            current, start = current[pending], start[pending]
+        if visited != len(u):
+            return False
+
+        # Reversing the whole surface must leave the material side negative.
+        volume6 = _dot(self.v0 - self.v0[0], self._cross).sum()
+        if volume6 == 0:
+            return False
+        self._face_normals = self.fn * np.sign(volume6)
+        self._edge_normals = self._face_normals[:, None] + self._face_normals[twin.reshape(-1, 3) // 3]
+        self._vertex_normals = np.zeros((nv, 3))
+        magnitude = np.sqrt(_dot(self._cross, self._cross))
+        ab, ac = self.e1, self.e2
+        for i, (x, y) in enumerate(((ab, ac), (-ab, ac - ab), (-ac, ab - ac))):
+            angle = np.arctan2(magnitude, _dot(x, y))
+            np.add.at(self._vertex_normals, f[:, i], angle[:, None] * self._face_normals)
+        self._twin = twin
+        return True
 
     def _moments(self, parents, centers, dipole, area):
         """Barill moments through order two, translated from children to parent."""
@@ -257,6 +324,7 @@ class MeshBVH:
             return
         root = np.zeros(1, dtype=np.intp)
         stack = [(root, root)]
+        pending, count = [], 0
         while stack:
             a, b = stack.pop()
             if len(a) > _PACKET:
@@ -270,7 +338,17 @@ class MeshBVH:
                 a, b = a[overlap], b[overlap]
             leaf = (self.left[a] < 0) & (self.left[b] < 0)
             if leaf.any():
-                yield from self._leaf_overlaps(a[leaf], b[leaf])
+                # Most leaf tiles are sparse. Coalesce their hits before
+                # running adjacency and orientation filters on the packet.
+                for x, y in self._leaf_overlaps(a[leaf], b[leaf]):
+                    if pending and count + len(x) > _PAIR_LIMIT:
+                        yield tuple(np.concatenate(parts) for parts in zip(*pending))
+                        pending, count = [], 0
+                    pending.append((x, y))
+                    count += len(x)
+                    if count >= 4 * _PACKET:
+                        yield tuple(np.concatenate(parts) for parts in zip(*pending))
+                        pending, count = [], 0
                 a, b = a[~leaf], b[~leaf]
             if not len(a):
                 continue
@@ -281,6 +359,8 @@ class MeshBVH:
             rr = split_a & split_b
             stack.append((np.concatenate((a0, a0[split_b], self.right[a[rl]], self.right[a[rr]])),
                           np.concatenate((b0, self.right[b[split_b]], b0[rl], self.right[b[rr]]))))
+        if pending:
+            yield tuple(np.concatenate(parts) for parts in zip(*pending))
 
     def _leaf_overlaps(self, a, b):
         # Broadcast small leaf tiles. Never materialise the full Cartesian
@@ -491,16 +571,56 @@ class MeshBVH:
             return parts[0]
         return tuple(np.concatenate(x) for x in zip(*parts))
 
-    def closest_points(self, points, *, return_barycentrics=False):
+    def _box_pairs(self, lo, hi):
+        """Stream (box row, internal triangle) pairs, including touching boxes."""
+        if not self.n_tris:
+            return
+
+        def overlaps(rows, ids, lower, upper):
+            valid = np.ones(len(rows), dtype=bool)
+            for k in range(3):
+                valid &= (lower[ids, k] <= hi[rows, k]) & (upper[ids, k] >= lo[rows, k])
+            return valid
+
+        rows = np.arange(len(lo))
+        stack = [(rows, np.zeros_like(rows))]
+        while stack:
+            rows, nodes = stack.pop()
+            if len(rows) > _PAIR_LIMIT:
+                stack.append((rows[_PAIR_LIMIT:], nodes[_PAIR_LIMIT:]))
+                rows, nodes = rows[:_PAIR_LIMIT], nodes[:_PAIR_LIMIT]
+            keep = overlaps(rows, nodes, self.bmin, self.bmax)
+            rows, nodes = rows[keep], nodes[keep]
+            left = self.left[nodes]
+            leaf = left < 0
+            for q, t in self._expand(rows[leaf], nodes[leaf]):
+                keep = overlaps(q, t, self.tmin, self.tmax)
+                if keep.any():
+                    yield q[keep], t[keep]
+            if not leaf.all():
+                child = left[~leaf]
+                stack.append((np.tile(rows[~leaf], 2), np.concatenate((child, child + 1))))
+
+    def query_box_triangles(self, bmin, bmax):
+        """Original face IDs whose AABBs intersect a closed query box."""
+        lo, hi = _vectors(bmin, "bmin"), _vectors(bmax, "bmax")
+        if len(lo) != 1 or len(hi) != 1 or np.any(lo > hi):
+            raise AttaError("bad_arg", "expected one ordered bounding box", path="bmin")
+        chunks = [self.faces_orig_idx[t] for _, t in self._box_pairs(lo, hi)]
+        return np.concatenate(chunks) if chunks else np.empty(0, dtype=np.intp)
+
+    def closest_points(self, points, *, max_dist=np.inf, return_barycentrics=False):
         """Exact distances, positions and original face indices, optionally barycentrics.
 
         Initial nearest-box descent seeds an upper bound from an actual
         triangle. All overlapping alternatives remain eligible, even ties.
-        Empty geometry yields +inf, NaN positions and face index -1.
+        The distance limit is inclusive. Empty geometry and misses beyond
+        max_dist yield +inf, NaN positions/barycentrics and face index -1.
         """
         points = _vectors(points, "points")
         n = len(points)
-        best = np.full(n, np.inf)
+        limit = _distance_limit(max_dist)
+        best = np.full(n, limit * limit)
         closest = np.full((n, 3), np.nan)
         bary = np.full_like(closest, np.nan)
         face = np.full(n, -1, dtype=np.int64)
@@ -517,7 +637,7 @@ class MeshBVH:
                 # the first exact projection. Reject individual boxes too.
                 p = points[ids]
                 limit = best[i:i + _PACKET].copy()
-                if np.isinf(limit).any():
+                if (face[i:i + _PACKET] < 0).any():
                     witness = p - self.v0[tri]
                     np.minimum.at(limit, ids - i, _dot(witness, witness))
                 delta = np.maximum(np.maximum(self.tmin[tri] - p, p - self.tmax[tri]), 0)
@@ -533,12 +653,175 @@ class MeshBVH:
                 pick = order[np.r_[True, np.diff(ids[order]) != 0]]
                 rows = ids[pick]
                 improve = ((d2[pick] < best[rows]) |
-                           ((d2[pick] == best[rows]) & (original[pick] < face[rows])))
+                           ((d2[pick] == best[rows]) &
+                            ((face[rows] < 0) | (original[pick] < face[rows]))))
                 rows, pick = rows[improve], pick[improve]
                 best[rows], face[rows] = d2[pick], original[pick]
                 closest[rows], bary[rows] = cl[pick], ba[pick]
+        best[face < 0] = np.inf
         result = (np.sqrt(best), closest, face)
         return result + (bary,) if return_barycentrics else result
+
+    def signed_distance(self, points, *, max_dist=np.inf):
+        """Exact closest distance, negative in material, +inf beyond max_dist.
+
+        A closed oriented surface uses the face, edge or angle-weighted
+        vertex pseudonormal at the projection. For open, degenerate or
+        non-manifold inputs use the generalized winding classification.
+        """
+        points = _vectors(points, "points")
+        dist, q, face, bary = self.closest_points(
+            points, max_dist=max_dist, return_barycentrics=True)
+        rows = np.flatnonzero(face >= 0)
+        if not len(rows):
+            return dist
+        if not self.is_closed_manifold:
+            dist[rows[self.is_inside(points[rows])]] *= -1
+            return dist
+        tri = self._tri_idx[face[rows]]
+        normal = self._face_normals[tri]
+        weights = bary[rows]
+        zero = weights <= 8 * np.finfo(float).eps
+        count = zero.sum(axis=1)
+        edges = np.flatnonzero(count == 1)
+        corners = np.flatnonzero(count >= 2)
+        normal[edges] = self._edge_normals[tri[edges], zero[edges].argmax(axis=1)]
+        vertex = self._faces[tri[corners], weights[corners].argmax(axis=1)]
+        normal[corners] = self._vertex_normals[vertex]
+        dist[rows[_dot(points[rows] - q[rows], normal) < 0]] *= -1
+        return dist
+
+    @cached_property
+    def _feature_slopes(self):
+        """Bounds for scan conversion of the face, edge and vertex regions.
+
+        Slice across the dominant normal axis k. Where the incident fan
+        projects without folding, the displacement from a closest feature
+        has each transverse slope between the incident face slopes. Indeed,
+        moving from the projection along either transverse coordinate on
+        the surface cannot decrease distance. The two one-sided derivatives
+        bound that displacement by the slopes on the two sides. At a fold
+        use a padded feature box instead.
+        """
+        f = self._faces
+        n = self._face_normals
+        axis = np.abs(n).argmax(axis=1)
+        slope = n / n[np.arange(len(n)), axis, None]
+        faces = axis, slope, slope
+
+        def fan(normals, owner):
+            k = np.abs(normals).argmax(axis=1)
+            incident = np.repeat(n, 3, axis=0)
+            divisor = incident[np.arange(len(incident)), k[owner]]
+            direction = normals[np.arange(len(k)), k]
+            fold = divisor * np.sign(direction[owner]) < 0.25
+            slopes = incident / np.where(fold, 1, divisor)[:, None]
+            lo, hi = np.full_like(normals, np.inf), np.full_like(normals, -np.inf)
+            np.minimum.at(lo, owner, slopes)
+            np.maximum.at(hi, owner, slopes)
+            k[owner[fold]] = -1
+            return k, lo, hi
+
+        primary = np.minimum(np.arange(len(self._twin)), self._twin)
+        edges = fan(self._edge_normals.reshape(-1, 3), primary)
+        vertices = fan(self._vertex_normals, f.ravel())
+        return faces, edges, vertices
+
+    def signed_distance_bricks(self, origin, spacing, keys, size, *, max_dist):
+        """Sample a spatial packet of equal regular bricks in metres.
+
+        Query the BVH for the padded boxes, then scan the union of their
+        candidate features once across the grid. Return one (size,)*3
+        array per brick, with +inf beyond the inclusive distance limit.
+        """
+        max_dist = _distance_limit(max_dist)
+        keys = np.asarray(keys, dtype=np.intp).reshape(-1, 3)
+
+        def point_packets():
+            local = np.indices((size,) * 3).reshape(3, -1).T
+            out = np.empty((len(keys), size**3))
+            for first in range(0, len(keys), 64):
+                batch = keys[first:first + 64]
+                ijk = batch[:, None] * size + local
+                pts = origin + ijk.reshape(-1, 3) * spacing
+                out[first:first + len(batch)] = self.signed_distance(
+                    pts, max_dist=max_dist).reshape(len(batch), -1)
+            return out.reshape(-1, size, size, size)
+
+        if not len(keys) or not self.is_closed_manifold:
+            return point_packets()
+        start = keys.min(axis=0) * size
+        shape = (keys.max(axis=0) + 1) * size - start
+        if np.any(shape > 128):
+            # Sparse keys far apart should never allocate their entire domain.
+            return point_packets()
+        axes = [o + spacing * (s + np.arange(n)) for o, s, n in zip(origin, start, shape)]
+        lo = origin + spacing * (keys * size) - max_dist
+        hi = origin + spacing * (keys * size + size - 1) + max_dist
+        selected = np.zeros(self.n_tris, dtype=bool)
+        pairs = 0
+        for _, tri in self._box_pairs(lo, hi):
+            pairs += len(tri)
+            if pairs > 8 * size**3 * len(keys):
+                # At extreme triangle densities a near-first traversal can
+                # rule out entire subtrees before expanding the features.
+                return point_packets()
+            selected[tri] = True
+        ids = np.flatnonzero(selected)
+        best = np.full(tuple(shape), max_dist * max_dist)
+        values = np.full_like(best, np.inf)
+        if len(ids):
+            tri = self._faces[ids]
+            half = (3 * ids[:, None] + np.arange(3)).ravel()
+            edges = np.unique(np.minimum(half, self._twin[half]))
+            ends = self._faces[edges[:, None] // 3, (edges[:, None] + [1, 2]) % 3]
+            corners = np.unique(tri)
+            features = ((ids, tri, self._face_normals[ids]),
+                        (edges, ends, self._edge_normals.reshape(-1, 3)[edges]),
+                        (corners, corners[:, None], self._vertex_normals[corners]))
+            for (idx, vertices, normal), bounds in zip(features, self._feature_slopes):
+                axis, lower, upper = bounds
+                for k in range(3):
+                    use = (axis[idx] == k) | ((k == 2) & (axis[idx] < 0))
+                    rows = idx[use]
+                    if not len(rows):
+                        continue
+                    _scan_features(axes, spacing, max_dist, k, self._verts[vertices[use]],
+                                   normal[use], lower[rows], upper[rows], axis[rows] < 0,
+                                   best, values)
+        lattice = [((keys[:, i, None] * size - start[i]) + np.arange(size))
+                   for i in range(3)]
+        x, y, z = lattice
+        return values[x[:, :, None, None], y[:, None, :, None], z[:, None, None, :]]
+
+    @cached_property
+    def _winding_coefficients(self):
+        """Collect like monomials of the second-order Barill expansion once."""
+        q, h = self.Q, self.H
+        tq = np.trace(q, axis1=1, axis2=2)
+        th = np.einsum("niik->nk", h) + 2 * np.einsum("nikk->ni", h)
+        # Fold trace terms into the homogeneous polynomials using s = r.r.
+        cols = list(self.P.T)
+        cols.extend(tq - 3 * q[:, i, i] for i in range(3))
+        cols.extend(-3 * (q[:, i, j] + q[:, j, i]) for i, j in ((0, 1), (0, 2), (1, 2)))
+        for i in range(3):
+            for j in range(3):
+                term = h[:, i, i, j]
+                if i != j:
+                    term = term + 2 * h[:, i, j, i]
+                cols.append(7.5 * term - 1.5 * th[:, j])
+        cols.append(15 * (h[:, 0, 1, 2] + h[:, 0, 2, 1] + h[:, 1, 2, 0]))
+        return np.column_stack(cols)
+
+    def _far_angles(self, nodes, r, s):
+        x, y, z = r.T
+        (px, py, pz, xx, yy, zz, xy, xz, yz, xxx, xxy, xxz, yyx, yyy, yyz,
+         zzx, zzy, zzz, xyz) = self._winding_coefficients[nodes].T
+        first = x * px + y * py + z * pz
+        second = x * (x * xx + y * xy + z * xz) + y * (y * yy + z * yz) + z * z * zz
+        third = (x*x * (x * xxx + y * xxy + z * xxz) + y*y * (x * yyx + y * yyy + z * yyz)
+                 + z*z * (x * zzx + y * zzy + z * zzz) + x*y*z * xyz)
+        return (first + (second + third / s) / s) / (s * np.sqrt(s))
 
     def winding_number(self, points, accuracy_beta=2.0):
         """Signed generalized winding numbers (outward orientation gives +1).
@@ -566,7 +849,7 @@ class MeshBVH:
                     b, c = a + self.e1[tri], a + self.e2[tri]
                     # Van Oosterom-Strackee. The triple product using edges
                     # avoids subtracting large nearly parallel query vectors.
-                    num = _dot(a, np.cross(self.e1[tri], self.e2[tri]))
+                    num = _dot(a, self._cross[tri])
                     la, lb, lc = (np.sqrt(_dot(x, x)) for x in (a, b, c))
                     den = la * lb * lc + lc * _dot(a, b) + la * _dot(b, c) + lb * _dot(c, a)
                     omega = np.where(num != 0, 2.0 * np.arctan2(num, den), 0.0)
@@ -579,14 +862,7 @@ class MeshBVH:
                     d2 = _dot(r, r)
                     far = d2 > (beta * self.radius[nodes]) ** 2
                     if far.any():
-                        j, x, s = nodes[far], r[far], d2[far]
-                        # G = r / |r|^3, grad G = (I - 3 rr^T / |r|^2) / |r|^3
-                        rq = np.einsum("ij,ijk,ik->i", x, self.Q[j], x)
-                        # 1/2 H_ijk d_i d_j G_k, with H symmetric in i,j.
-                        rh = np.einsum("ni,nj,nk,nijk->n", x, x, x, self.H[j])
-                        second = (7.5 * rh / s - 1.5 * _dot(x, self._trace_h[j])) / s
-                        omega = (_dot(x, self.P[j]) + self._trace_q[j] - 3 * rq / s + second)
-                        omega /= s * np.sqrt(s)
+                        omega = self._far_angles(nodes[far], r[far], d2[far])
                         np.add.at(result, ids[far], omega)
                         ids, nodes = ids[~far], nodes[~far]
                 for i in range(0, len(ids), _PACKET):
@@ -604,6 +880,105 @@ class MeshBVH:
     def is_inside(self, points, accuracy_beta=2.0):
         """Classify material on consistently oriented meshes of either winding."""
         return np.abs(self.winding_number(points, accuracy_beta)) > 0.5
+
+
+def _scan_features(axes, spacing, radius, k, vertices, normal, lower, upper, folded,
+                   best, values):
+    """Intersect extruded features with grid slices, in bounded packets."""
+    i, j = (k + 1) % 3, (k + 2) % 3
+    width = vertices.shape[1]
+    # A face projects along its unit normal. For a fan allow both sides
+    # and the full depth of the distance band.
+    depth = radius * np.abs(normal[:, k]) if width == 3 else radius
+    z = vertices[:, :, k]
+    begin = np.searchsorted(axes[k], z.min(axis=1) - depth, side="left")
+    end = np.searchsorted(axes[k], z.max(axis=1) + depth, side="right")
+    # Slice bounds are affine in the slice coordinate. Form intercepts
+    # relative to the first grid point, avoiding world-coordinate products.
+    planes = []
+    for dim in (i, j):
+        x = (vertices[:, :, dim] - axes[dim][0]) / spacing
+        y = (z - axes[k][0]) / spacing
+        a, b = lower[:, dim], upper[:, dim]
+        left, right = x - y*a[:, None], x - y*b[:, None]
+        pad = radius / spacing
+        planes.append((a, b, left.min(1), right.min(1), left.max(1), right.max(1),
+                       x.min(1) - pad, x.max(1) + pad))
+
+    def span(rows, height, dim, bounds):
+        a, b, la, lb, ha, hb, box_lo, box_hi = bounds
+        sa, sb = height * a[rows], height * b[rows]
+        lo = np.minimum(la[rows] + sa, lb[rows] + sb)
+        hi = np.maximum(ha[rows] + sa, hb[rows] + sb)
+        lo = np.where(folded[rows], box_lo[rows], np.maximum(lo, box_lo[rows]))
+        hi = np.where(folded[rows], box_hi[rows], np.minimum(hi, box_hi[rows]))
+        left = np.maximum(np.ceil(lo - slack), 0).astype(np.intp)
+        right = np.minimum(np.floor(hi + slack) + 1, len(axes[dim])).astype(np.intp)
+        return left, np.maximum(right - left, 0)
+
+    # Round bounds outwards in lattice units. A large translation may
+    # cost several ulps when forming an axis from its origin and spacing.
+    slack = 32 * np.finfo(float).eps * (1 + max(np.max(np.abs(a)) for a in axes) / spacing)
+    strides = np.array(best.strides) // best.itemsize
+    best, values = best.ravel(), values.ravel()
+    # Covering a large planar patch can produce many more voxels than
+    # triangles. Bound both the slice count and the expanded voxel count.
+    batch = max(1, _PAIR_LIMIT // len(axes[k]))
+    for first in range(0, len(begin), batch):
+        s = slice(first, first + batch)
+        rows, height = _ranges(begin[s], end[s] - begin[s])
+        rows += first
+        x, nx = span(rows, height, i, planes[0])
+        y, ny = span(rows, height, j, planes[1])
+        counts = nx * ny
+        ends = np.cumsum(counts)
+        first_row = 0
+        while first_row < len(ends):
+            start = ends[first_row] - counts[first_row]
+            last = max(first_row + 1, np.searchsorted(ends, start + _PAIR_LIMIT, side="right"))
+            owner = np.repeat(np.arange(first_row, last), counts[first_row:last])
+            first_row = last
+            u, v = np.divmod(ends[owner] - 1 - np.arange(start, ends[last - 1]), ny[owner])
+            pos = [None] * 3
+            pos[i], pos[j], pos[k] = x[owner] + u, y[owner] + v, height[owner]
+            a, b, c = pos
+            site = a * strides[0] + b * strides[1] + c
+            _project_features(vertices, normal, rows[owner], site, axes, pos, best, values)
+
+
+def _project_features(vertices, normal, rows, site, axes, pos, best, values):
+    """Ericson face/segment/vertex projections for a regular grid packet."""
+    a = vertices[:, 0]
+    x, y, z = (axis[p] - a[rows, dim] for dim, (axis, p) in enumerate(zip(axes, pos)))
+
+    def dot(v):
+        return x * v[rows, 0] + y * v[rows, 1] + z * v[rows, 2]
+
+    if vertices.shape[1] == 3:
+        ab, ac = vertices[:, 1] - a, vertices[:, 2] - a
+        left, right = np.cross(normal, ab), np.cross(ac, normal)
+        u, v = dot(right), dot(left)
+        inside = (u >= 0) & (v >= 0) & (u + v <= _dot(ab, right)[rows])
+        d = dot(normal)[inside]
+        site = site[inside]
+        d2 = d*d
+    else:
+        if vertices.shape[1] == 2:
+            edge = vertices[:, 1] - a
+            # The vertex pass owns the endpoints. Clamping an exterior
+            # projection here would give it the wrong pseudonormal.
+            t = dot(edge) / _dot(edge, edge)[rows]
+            interior = (t > 0) & (t < 1)
+            rows, site, t = rows[interior], site[interior], t[interior]
+            x, y, z = x[interior], y[interior], z[interior]
+            x -= t * edge[rows, 0]
+            y -= t * edge[rows, 1]
+            z -= t * edge[rows, 2]
+        d2 = x*x + y*y + z*z
+        d = np.copysign(np.sqrt(d2), dot(normal))
+    np.minimum.at(best, site, d2)
+    take = best[site] == d2
+    values[site[take]] = d[take]
 
 
 def _closest_point_on_triangles_vec(p, a, b, c):

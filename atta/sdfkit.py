@@ -653,7 +653,7 @@ def _tpms_derivatives(key, u, v, w, *, second=False):
         gx, gy, gz = -sx, -sy, -sz
         if second:
             xx, yy, zz = -cx, -cy, -cz
-            xy = xz = yz = 0.0
+            xy = xz = yz = np.zeros_like(F)
     elif key == "diamond":
         a, b, c, d = sx * sy * sz, sx * cy * cz, cx * sy * cz, cx * cy * sz
         F = a + b + c + d
@@ -674,12 +674,7 @@ def _tpms_derivatives(key, u, v, w, *, second=False):
             xy, xz, yz = 4 * sx * sy * cz, 4 * sx * cy * sz, 4 * cx * sy * sz
     if not second:
         return F, gx, gy, gz
-    H = np.empty((len(F), 3, 3))
-    H[:, 0, 0], H[:, 1, 1], H[:, 2, 2] = xx, yy, zz
-    H[:, 0, 1] = H[:, 1, 0] = xy
-    H[:, 0, 2] = H[:, 2, 0] = xz
-    H[:, 1, 2] = H[:, 2, 1] = yz
-    return F, np.column_stack((gx, gy, gz)), H
+    return F, (gx, gy, gz), (xx, yy, zz, xy, xz, yz)
 
 
 def _edge_root_count(kind: str, axis: int, phi_rad, offset: float) -> int | None:
@@ -812,6 +807,72 @@ def tpms_block_genus(kind: str, k: int, l: int, m: int, *,
     return bulk * kx * ky * kz - nx * kx - ny * ky - nz * kz + 1
 
 
+def _tpms_grid_periods(coords, period):
+    """Reuse complete unit cells of a commensurate Cartesian sampling grid."""
+    shape = coords[0].shape
+    if len(shape) != 3 or min(shape) < 2:
+        return coords, None
+    axes, indices = [], []
+    for i, a in enumerate(coords):
+        line = a.swapaxes(0, i)[:, 0, 0]
+        step = abs(float(line[1]) - float(line[0]))
+        if not (step > 0 and 1 <= period / step <= len(line) / 2):
+            return coords, None
+        count = round(period / step)
+        # Check the whole grid, including the final partial cell. Allow only
+        # floating-point roundoff in the translation by one period.
+        if (not np.all(a.swapaxes(0, i) == line[:, None, None]) or
+                not np.allclose(np.abs(line[count:] - line[:-count]), period,
+                                rtol=8 * np.finfo(float).eps, atol=0)):
+            return coords, None
+        axes.append(line[:count])
+        indices.append(np.arange(len(line)) % count)
+    return np.meshgrid(*axes, indexing="ij"), np.ix_(*indices)
+
+
+def _tpms_kkt_step(delta, mu, g, h, f):
+    """Solve [A g; g^T 0] step = [delta + mu*g; f], A = I + mu*H.
+
+    Write w = adj(A) g. Multiplying the Schur complement by det(A)
+    leaves just g.w as denominator, even when A itself is singular.
+    For C v = g cross v, the tangent block of the inverse is C^T A C / (g.w).
+    """
+    x, y, z = delta
+    gx, gy, gz = g
+    xx, yy, zz, xy, xz, yz = h
+    xx, yy, zz = 1 + mu * xx, 1 + mu * yy, 1 + mu * zz
+    xy, xz, yz = mu * xy, mu * xz, mu * yz
+    # Six distinct cofactors of the symmetric block A.
+    cxx, cyy, czz = yy*zz - yz*yz, xx*zz - xz*xz, xx*yy - xy*xy
+    cxy, cxz, cyz = xz*yz - zz*xy, xy*yz - yy*xz, xy*xz - xx*yz
+    det = xx*cxx + xy*cxy + xz*cxz
+    wx = cxx*gx + cxy*gy + cxz*gz
+    wy = cxy*gx + cyy*gy + cyz*gz
+    wz = cxz*gx + cyz*gy + czz*gz
+    den = gx*wx + gy*wy + gz*wz
+    scale = (gx*gx + gy*gy + gz*gz) * (xx*xx + yy*yy + zz*zz + 2*(xy*xy + xz*xz + yz*yz))
+    singular = np.abs(den) <= 32 * np.finfo(float).eps * scale
+    den[singular] = 1.0
+
+    i, j, k = gy*z - gz*y, gz*x - gx*z, gx*y - gy*x
+    rx, ry, rz = xx*i + xy*j + xz*k, xy*i + yy*j + yz*k, xz*i + yz*j + zz*k
+    step = ((wx*f + ry*gz - rz*gy) / den, (wy*f + rz*gx - rx*gz) / den,
+            (wz*f + rx*gy - ry*gx) / den, mu + (wx*x + wy*y + wz*z - det*f) / den)
+    if singular.any():
+        # A focal point can have a singular tangent Hessian. Restrict the
+        # minimum-norm fallback to those rows, leaving regular systems alone.
+        s = singular
+        mat = np.zeros((s.sum(), 4, 4))
+        mat[:, 0, 0], mat[:, 1, 1], mat[:, 2, 2] = xx[s], yy[s], zz[s]
+        for row, col, value in ((0, 1, xy), (0, 2, xz), (1, 2, yz),
+                                (0, 3, gx), (1, 3, gy), (2, 3, gz)):
+            mat[:, row, col] = mat[:, col, row] = value[s]
+        rhs = np.column_stack([q[s] + mu[s] * r[s] for q, r in zip(delta, g)] + [f[s]])
+        for component, value in zip(step, np.einsum("nij,nj->ni", np.linalg.pinv(mat), rhs).T):
+            component[s] = value
+    return step
+
+
 def tpms_sheet_distance(kind: str, X, Y, Z, period, thickness, *,
                         offset=0.0, phase=(0.0, 0.0, 0.0),
                         band_margin=None, newton_steps=3):
@@ -840,8 +901,9 @@ def tpms_sheet_distance(kind: str, X, Y, Z, period, thickness, *,
     ph = _check_vec3(phase, "phase")
 
     k = 2.0 * math.pi / period
-    F, gx, gy, gz = tpms_eval(kind, X, Y, Z, period, offset=offset, phase=ph)
-    gx, gy, gz = gx / k, gy / k, gz / k
+    coords, repeat = _tpms_grid_periods(np.broadcast_arrays(X, Y, Z), period)
+    F, gx, gy, gz = tpms_eval(kind, *coords, period, offset=offset, phase=ph)
+    gx, gy, gz = (np.broadcast_to(a / k, F.shape) for a in (gx, gy, gz))
     g2 = gx * gx + gy * gy + gz * gz
     d0 = np.abs(F) / np.sqrt(g2 + 0.05 ** 2) / k
     half_t = 0.5 * thickness
@@ -850,44 +912,48 @@ def tpms_sheet_distance(kind: str, X, Y, Z, period, thickness, *,
     else:
         margin = _check_finite_num(band_margin, "band_margin", positive=True)
     if newton_steps == 0:
-        return d0 - half_t
+        return (d0 if repeat is None else d0[repeat]) - half_t
 
-    # Only materialise the small KKT systems for one packet at a time.
-    coords = np.broadcast_arrays(X, Y, Z)
+    # Keep the six symmetric Hessian components in separate, contiguous
+    # arrays. Compact the packet as soon as rows satisfy both KKT conditions.
     band = np.flatnonzero(d0 <= 1.6 * (half_t + margin))
     out = np.array(d0, dtype=np.float64, copy=True)
     phase_rad = 2 * math.pi * np.asarray(ph)
-    for start in range(0, len(band), 32768):
-        idx = band[start:start + 32768]
-        p = np.column_stack([a.flat[idx] for a in coords]) * k + phase_rad
-        grad = np.column_stack([a.flat[idx] for a in (gx, gy, gz)])
+    for start in range(0, len(band), 8192):
+        idx = band[start:start + 8192]
+        p = tuple(a.flat[idx] * k + angle for a, angle in zip(coords, phase_rad))
         # First Newton step at delta = mu = 0 is the normal projection.
-        mu = F.flat[idx] / np.maximum(g2.flat[idx], 1e-24)
+        norm2 = g2.flat[idx]
+        mu = F.flat[idx] / np.maximum(norm2, 1e-24)
         # Keep the seed in the local basin at low-gradient necks.
-        mu *= 0.4 / np.maximum(0.4, np.abs(mu) * np.sqrt(g2.flat[idx]))
-        delta = -mu[:, None] * grad
-        active = np.arange(len(idx))
+        mu *= 0.4 / np.maximum(0.4, np.abs(mu) * np.sqrt(norm2))
+        delta = tuple(-mu * a.flat[idx] for a in (gx, gy, gz))
         for _ in range(newton_steps):
-            x = p[active] + delta[active]
-            value, g, H = _tpms_derivatives(str(kind), *x.T, second=True)
-            rhs = np.column_stack((delta[active] + mu[active, None] * g, value - offset))
-            moving = (np.max(np.abs(rhs), axis=1) > 1e-12) & (np.sum(g * g, axis=1) > 1e-24)
-            active = active[moving]
-            if not len(active):
-                break
-            mat = np.zeros((len(active), 4, 4))
-            mat[:, :3, :3] = np.eye(3) + mu[active, None, None] * H[moving]
-            mat[:, 3, :3] = mat[:, :3, 3] = g[moving]
-            try:
-                step = np.linalg.solve(mat, rhs[moving, :, None])[..., 0]
-            except np.linalg.LinAlgError:
-                # A focal point can have a singular tangent Hessian.
-                step = np.einsum("nij,nj->ni", np.linalg.pinv(mat), rhs[moving])
-            scale = 0.5 / np.maximum(0.5, np.linalg.norm(step[:, :3], axis=1))
-            delta[active] -= step[:, :3] * scale[:, None]
-            mu[active] -= step[:, 3] * scale
-        out.flat[idx] = np.linalg.norm(delta, axis=1) / k
-    return out - half_t
+            x = (a + b for a, b in zip(p, delta))
+            value, g, H = _tpms_derivatives(str(kind), *x, second=True)
+            f = value - offset
+            residual2 = sum((a + mu*b)**2 for a, b in zip(delta, g))
+            norm2 = sum(a*a for a in g)
+            # |delta cross g| <= |delta + mu*g| |g|.
+            aligned = residual2 * np.maximum(1, norm2) <= 1e-22
+            done = ((np.abs(f) <= 1e-12) & aligned) | (norm2 <= 1e-24)
+            if done.any():
+                out.flat[idx[done]] = np.sqrt(sum(a[done]**2 for a in delta)) / k
+                active = np.flatnonzero(~done)
+                idx = idx[active]
+                if not len(idx):
+                    break
+                p, delta, g, H = (tuple(a[active] for a in group) for group in (p, delta, g, H))
+                f, mu = f[active], mu[active]
+            step = _tpms_kkt_step(delta, mu, g, H, f)
+            scale = 0.5 / np.maximum(0.5, np.sqrt(sum(a*a for a in step[:3])))
+            for a, b in zip(delta, step):
+                a -= b * scale
+            mu -= step[3] * scale
+        if len(idx):
+            out.flat[idx] = np.sqrt(sum(a*a for a in delta)) / k
+    out -= half_t
+    return out if repeat is None else out[repeat]
 
 
 def tpms_sheet_volume_estimate(kind: str, size, period, thickness, *, offset=0.0) -> float:

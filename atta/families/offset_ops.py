@@ -27,7 +27,7 @@ normals include exactly ``(0,1,1)/sqrt(2)``.  It is convex-only by construction
 and says so (``offset_not_convex``).
 
 ``round`` samples a sparse band about the requested distance level. Exact
-BVH projections and generalized winding signs feed manifold dual contouring
+BVH projections and angle-weighted pseudonormals feed manifold dual contouring
 at the requested resolution. Shells subtract the inward offset.
 """
 
@@ -36,6 +36,7 @@ from __future__ import annotations
 import numpy as np
 
 from .. import features as _F
+from ..bvh import get_bvh
 from ..errors import AttaError
 from ..mesh import Mesh, oriented, topology
 
@@ -141,17 +142,20 @@ def offset_mesh(mesh, distance, mode="round", resolution=None, thickness=None,
     if not isinstance(mesh, Mesh):
         raise AttaError("bad_arg", "offset input must be a Mesh", path="mesh",
                         fix="wire a solid feature into the op's inputs")
-    topo = topology(mesh)
-    if not topo["closed"]:
-        raise AttaError("offset_open_input",
-                        "offset needs a closed solid; the input has %d boundary edge(s)"
-                        % topo["boundary_edges"], path="mesh",
-                        fix="close the input (thicken a surface, cap the ends) first")
+    mode = str(mode or "round").lower()
+    # Reuse the signed-distance tree's stricter manifold check. Preserve
+    # the topology diagnostics and winding fallback for other inputs.
+    if mode == "mitre" or not get_bvh(mesh).is_closed_manifold:
+        topo = topology(mesh)
+        if not topo["closed"]:
+            raise AttaError("offset_open_input",
+                            "offset needs a closed solid; the input has %d boundary edge(s)"
+                            % topo["boundary_edges"], path="mesh",
+                            fix="close the input (thicken a surface, cap the ends) first")
     v = np.asarray(mesh.verts, float)
     lo, hi = v.min(axis=0), v.max(axis=0)
     smallest = float((hi - lo).min())
     d = float(distance)
-    mode = str(mode or "round").lower()
     if mode not in ("round", "mitre", "shell"):
         raise AttaError("bad_arg", "mode must be round, mitre or shell", path="mode",
                         fix="use mode='round'")

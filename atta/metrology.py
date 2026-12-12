@@ -553,9 +553,9 @@ def self_intersection(mesh: M.Mesh, max_pairs: int = 200000) -> dict:
     bad = np.zeros(len(f), dtype=bool)
     truncated = False
     if len(f) >= 2 and len(v) and np.isfinite(v).all():
-        lo, hi = v.min(axis=0), v.max(axis=0)
-        local = v - (lo + (hi - lo) * 0.5)
-        tree = MeshBVH(local, f)
+        # Use the original coordinates for equality tests and exact dyadic
+        # predicates. The plane tests form differences relative to a vertex.
+        tree = get_bvh(mesh)
         spans = np.empty(len(f))
         spans[tree.faces_orig_idx] = (tree.tmax - tree.tmin).max(axis=1)
         for ca, cb in tree.overlapping_pairs():
@@ -569,8 +569,19 @@ def self_intersection(mesh: M.Mesh, max_pairs: int = 200000) -> dict:
             if len(ca) > remaining:
                 ca, cb = ca[:remaining], cb[:remaining]
                 truncated = True
-            hits = _tri_tri_intersect_batch(local, f, ca, cb, spans)
             checked += len(ca)
+            # If both boxes have width along an axis and just touch on it,
+            # any contact lies on the boundary of BOTH triangles. Neither
+            # coplanar area nor an interior crossing is possible. Retain
+            # flat boxes: a triangle can lie in the separating plane.
+            i, j = tree._tri_idx[ca], tree._tri_idx[cb]
+            touch = np.zeros(len(i), dtype=bool)
+            for axis in range(3):
+                al, ah = tree.tmin[i, axis], tree.tmax[i, axis]
+                bl, bh = tree.tmin[j, axis], tree.tmax[j, axis]
+                touch |= ((al == bh) | (bl == ah)) & (al < ah) & (bl < bh)
+            ca, cb = ca[~touch], cb[~touch]
+            hits = _tri_tri_intersect_batch(v, f, ca, cb, spans)
             intersections += int(hits.sum())
             bad[ca[hits]] = bad[cb[hits]] = True
             if truncated:

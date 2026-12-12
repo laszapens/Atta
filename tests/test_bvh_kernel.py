@@ -141,6 +141,67 @@ def test_empty_and_invalid_queries():
         tree.raycast_first([[0, 1, 1]], [])
 
 
+def test_closest_distance_limit_and_box_query(monkeypatch):
+    mesh = P.box([2] * 3)
+    tree = MeshBVH(mesh, leaf_size=2)
+    d, q, ids, weights = tree.closest_points(
+        [[1.25, 0, 0], [1.26, 0, 0]], max_dist=.25, return_barycentrics=True)
+    assert d[0] == .25 and ids[0] >= 0
+    np.testing.assert_allclose(q[0], [1, 0, 0])
+    assert np.isinf(d[1]) and ids[1] == -1
+    assert np.isnan(q[1]).all() and np.isnan(weights[1]).all()
+    assert tree.closest_points([1, 0, 0], max_dist=0)[2][0] == ids[0]
+    plane = np.flatnonzero((mesh.verts[mesh.faces, 0] == 1).all(axis=1))
+    np.testing.assert_array_equal(np.sort(tree.query_box_triangles([1, 0, 0], [2, .1, .1])), plane)
+    with pytest.raises(AttaError):
+        tree.closest_points([0, 0, 0], max_dist=-1)
+    monkeypatch.setattr(tree, "_expand", lambda *_: pytest.fail("visited a pruned leaf"))
+    assert np.isinf(tree.signed_distance([5, 0, 0], max_dist=.25)[0])
+
+
+def test_pseudonormal_signs_on_faces_edges_corners_and_cavities(monkeypatch):
+    inner = P.box([2] * 3)
+    mesh = concat([P.box([6] * 3), Mesh(inner.verts, inner.faces[:, ::-1])])
+    pts = np.array([[0, 0, 0], [1.2, .3, .5], [1.2, 1.2, .5], [1.2, 1.2, 1.2],
+                    [3.5, 0, 0], [3.5, 3.5, 0], [3.5, 3.5, 3.5], [3, 3, 3]])
+    expected = [1, -.2, -.2*np.sqrt(2), -.2*np.sqrt(3), .5, .5*np.sqrt(2), .5*np.sqrt(3), 0]
+    for faces in (mesh.faces, mesh.faces[:, ::-1]):
+        tree = MeshBVH(mesh.verts, faces)
+        assert tree.is_closed_manifold
+        monkeypatch.setattr(tree, "winding_number", lambda *_: pytest.fail("unneeded winding"))
+        np.testing.assert_allclose(tree.signed_distance(pts), expected, atol=1e-15)
+
+
+def test_open_inconsistent_and_nonmanifold_sign_fallback():
+    box = P.box([2] * 3)
+    flipped = box.faces.copy()
+    flipped[0] = flipped[0, ::-1]
+    # Two closed boxes meeting at just one vertex have paired half-edges
+    # but the shared vertex has a disconnected link.
+    pair = concat([box, P.box([2] * 3, center=(2, 2, 2))])
+    i, j = np.flatnonzero((pair.verts == 1).all(axis=1))
+    pair.faces[pair.faces == j] = i
+    pts = np.array([[0, 0, 0], [.1, .2, .4], [1.2, .3, .1]])
+    for mesh in (Mesh(box.verts, box.faces[:-1]), Mesh(box.verts, flipped), pair):
+        tree = MeshBVH(mesh)
+        assert not tree.is_closed_manifold
+        np.testing.assert_array_equal(tree.signed_distance(pts) < 0, tree.is_inside(pts))
+
+
+def test_brick_samples_match_individual_projections():
+    torus = P.torus(.03, .01, seg_major=16, seg_minor=8).transform(rotate_deg=(33, 19, 71))
+    tree = MeshBVH(torus)
+    keys = np.array([[0, 0, 0], [-1, 1, 0], [1, -1, -1]])
+    origin = np.array([.005, -.02, -.01])
+    local = np.indices((8, 8, 8)).reshape(3, -1).T
+    pts = origin + .002 * (keys[:, None] * 8 + local).reshape(-1, 3)
+    d = tree.closest_points(pts)[0]
+    expected = np.where(tree.is_inside(pts, np.inf), -d, d)
+    expected[d > .012] = np.inf
+    got = tree.signed_distance_bricks(origin, .002, keys, 8, max_dist=.012)
+    np.testing.assert_allclose(got.ravel(), expected, rtol=0, atol=1e-14)
+
+
 def _brute_rays(mesh, origins, dirs):
     """Exhaustive Möller-Trumbore with sorted same-facing tie removal."""
     a, b, c = mesh.verts[mesh.faces].transpose(1, 0, 2)
