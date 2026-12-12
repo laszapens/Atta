@@ -501,11 +501,18 @@ def _eval_expr(expr, scope, path, allow_bool=False):
         return bool(expr)
     if isinstance(expr, (int, float)):
         return float(expr)
+    return _compile_expr(expr, path, allow_bool)(scope)
+
+
+def _compile_expr(expr, path, allow_bool=False, *, referenced_names=None):
+    """Parse once and reuse the same restricted AST interpreter across scopes."""
     try:
         tree = ast.parse(str(expr), mode="eval")
     except SyntaxError as exc:
         raise AttaError("bad_arg", "expression %r is not valid arithmetic: %s" % (expr, exc),
                         path=path, fix="use valid arithmetic/math/conditional/comprehension syntax")
+    if referenced_names is not None:
+        referenced_names.update(node.id for node in ast.walk(tree) if isinstance(node, ast.Name))
 
     def ev(node, local_scope, bool_ok):
         if isinstance(node, ast.Expression):
@@ -667,7 +674,7 @@ def _eval_expr(expr, scope, path, allow_bool=False):
         raise AttaError("bad_arg", "expression uses an unsupported operation", path=path,
                         fix="use arithmetic, math functions, conditionals, lists, or list comprehensions")
 
-    return ev(tree, dict(scope), bool(allow_bool))
+    return lambda scope: ev(tree, dict(scope), bool(allow_bool))
 
 
 def _resolve(value, params, path):
