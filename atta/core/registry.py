@@ -206,19 +206,23 @@ MODULES: dict[str, ModuleDescriptor] = {
     "design": _desc(
         "design",
         "atta_design",
-        "DFM rule checks (printability, moldability, machinability, stability) & conjure archetype planning.",
+        "Audit printability, moldability, machinability, stability and structural weak sections, or plan an archetype.",
         ("audit", "conjure"),
         {
             "op": {"type": "string", "enum": ["audit", "conjure"], "default": "audit"},
             "model_id": {"type": "string"},
             "rules": {"type": "array", "items": {"type": "string"}},
+            "pull_axis": {"type": "array", "items": {"type": "number"}, "minItems": 3,
+                          "maxItems": 3, "default": [0.0, 0.0, 1.0]},
+            "axes_mode": {"type": "string", "enum": ["3axis", "3+2", "6axis"], "default": "3axis"},
+            "slenderness_limit": {"type": "number", "minimum": 0.0, "default": 15.0},
             "label": {"type": "string"},
             "size_mm": {"type": "array", "items": {"type": "number"}},
             "build": {"type": "boolean", "default": False},
         },
         fallback_skill=(
             "# Module `design` -> `atta_design`\n"
-            "Ops: audit (printability, moldability, machinability, stability, readability) & conjure (archetype planner)."
+            "Use audit for DFM, stability, structural and readability checks. Use conjure for archetype planning."
         ),
     ),
     "blender_studio": _desc(

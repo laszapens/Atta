@@ -24,25 +24,26 @@ Proportion
     ``symmetry_report`` — which axes are symmetric, and how exactly.
 
 Manufacturability
-    ``printability`` — minimum wall, overhang angle, and the fraction of the
-    surface that needs support.
-    ``moldability`` — draft angle and undercut detection (a rough proxy).
-    ``machinability`` — internal sharp corners smaller than a tool radius.
+    ``printability`` — minimum wall, overhangs and unsupported islands.
+    ``moldability`` — draft and occlusion along the two mold pull directions.
+    ``machinability`` — sharp internal corners and spindle access.
+    ``stability`` — center of mass relative to the support footprint.
+    ``structural`` — section area, bending inertia and slenderness.
 
 Every check returns ``{"id", "ok", "value", "advice"}`` — never a bare number,
 because the point is to tell the agent what to change.  ``ok=None`` means "not
-applicable" (e.g. printability on a solid block), which is different from a
+applicable" (e.g. structural checks on an empty mesh), which is different from a
 failure.
 """
 
 from __future__ import annotations
 
 import math
+from functools import cached_property
 
 import numpy as np
 
 from . import mesh as M
-from . import probe
 
 __all__ = [
     "RULE_NAMES",
@@ -56,6 +57,7 @@ __all__ = [
     "moldability",
     "machinability",
     "stability",
+    "structural",
     "METHOD",
 ]
 
@@ -71,6 +73,7 @@ RULE_NAMES = (
     "moldability",
     "machinability",
     "stability",
+    "structural",
 )
 
 
@@ -202,6 +205,8 @@ def negative_space(mesh, *, res=48):
     A good form has *deliberate* negative space: gaps big enough to see.  Many
     tiny holes read as noise; no holes at all reads as a brick.
     """
+    from . import probe
+
     sil = probe.silhouette(mesh, views=("front", "top"), res=res)
     out = {}
     for view in ("front", "top"):
@@ -396,108 +401,375 @@ def symmetry_report(mesh):
 
 # ---------------------------------------------------------------- making
 
+class _Surface:
+    """Share geometry across the rules of one report, never across mesh edits."""
+
+    def __init__(self, mesh):
+        from .metrology import _face_normals
+
+        self.mesh = mesh
+        self.v = mesh.verts
+        self.f = mesh.faces
+        self.n, self.areas = _face_normals(self.v, self.f)
+        valid = self.areas > 0.0
+        if not valid.all():
+            self.f = self.f[valid]
+            self.n = self.n[valid]
+            self.areas = self.areas[valid]
+        self.area = float(self.areas.sum())
+        # Unreferenced vertices cannot support a part or set its cut planes.
+        used = np.zeros(len(self.v), dtype=bool)
+        used[self.f] = True
+        points = self.v[used]
+        self.lo = points.min(axis=0) if len(points) else np.zeros(3)
+        self.span = points.max(axis=0) - self.lo if len(points) else np.zeros(3)
+        self.diag = float(np.linalg.norm(self.span))
+        self.plate_z = self.lo[2] + max(1e-6, self.diag * 1e-4)
+
+    def area_fraction(self, mask):
+        return float(self.areas[mask].sum()) / self.area if self.area else 0.0
+
+    @cached_property
+    def plate(self):
+        return (self.n[:, 2] < -0.95) & (self.v[self.f, 2].max(axis=1) <= self.plate_z)
+
+    @cached_property
+    def centers(self):
+        a, b, c = (self.v[col] for col in self.f.T)
+        return a + ((b - a) + (c - a)) / 3.0
+
+    @cached_property
+    def tree(self):
+        from .bvh import get_bvh
+        return get_bvh(self.mesh)
+
+    def blocked(self, ids, direction):
+        """Test outward-offset face centers, including grazing side-mill paths."""
+        if not len(ids):
+            return np.zeros(0, dtype=bool)
+        eps = max(1e-6, self.diag * 2e-5)
+        origins = self.centers[ids] + eps * (self.n[ids] + 0.5 * direction)
+        rays = np.broadcast_to(direction, origins.shape)
+        return np.isfinite(self.tree.raycast_first(origins, rays, t_min=1e-9))
+
+    @cached_property
+    def bends(self):
+        """Return normal cosines and signed plane distances on interior edges."""
+        from .metrology import _edge_table
+
+        edges, counts, order, starts, owners = _edge_table(self.v, self.f)
+        two = counts == 2
+        u, v = edges[two].T
+        pos = starts[two]
+        a, b = owners[order[pos]], owners[order[pos + 1]]
+        # The second half-edge must run back from v to u.
+        paired = self.f[b, order[pos + 1] // len(self.f)] == v
+        tol = max(1e-12, self.diag * 1e-10)
+        keep = paired & (np.linalg.norm(self.v[v] - self.v[u], axis=1) > tol)
+        a, b = a[keep], b[keep]
+        cosine = np.einsum("ij,ij->i", self.n[a], self.n[b])
+        # A neighbour above the outward face plane makes a re-entrant corner.
+        side = np.einsum("ij,ij->i", self.centers[b] - self.centers[a], self.n[a])
+        return cosine, side
+
+    def sharp_edges(self, degrees):
+        cosine, side = self.bends
+        sharp = cosine < math.cos(math.radians(degrees)) - 1e-12
+        return (int(np.count_nonzero(sharp & (side > 0))),
+                int(np.count_nonzero(sharp & (side < 0))), len(cosine))
+
+
+def _surface(mesh):
+    return mesh if isinstance(mesh, _Surface) else _Surface(mesh)
+
+
+def _unsupported_islands(surface):
+    """Connected one-ring minima with a non-negligible downward surface."""
+    z, f = surface.v[:, 2], surface.f
+    local = z > surface.plate_z
+    # Each triangle contributes both other vertices to each vertex's ring.
+    heights = z[f]
+    local[f[heights > heights.min(axis=1, keepdims=True) + 1e-9]] = False
+    incident = local[f].any(axis=1)
+    if not incident.any():
+        return 0
+
+    # Merge only adjacent minima. A supported root at the same height must
+    # not join separate cantilever tips into one component.
+    faces = f[incident]
+    u, v = faces.ravel(), faces[:, [1, 2, 0]].ravel()
+    both = local[u] & local[v]
+    u, v = u[both], v[both]
+    parent = np.arange(len(z))
+    while len(u):
+        a, b = parent[u], parent[v]
+        if np.array_equal(a, b):
+            break
+        np.minimum.at(parent, np.maximum(a, b), np.minimum(a, b))
+        parent = parent[parent]
+
+    # All minima on one triangle are connected. Count its area once, even
+    # at a single pointed minimum. Flat upward cap interiors have no underside.
+    seed = faces[np.arange(len(faces)), local[faces].argmax(axis=1)]
+    weights = surface.areas[incident] * (surface.n[incident, 2] < 0.0)
+    areas = np.bincount(parent[seed], weights=weights)
+    return int(np.count_nonzero(areas >= 1e-10))
+
+
 def printability(mesh, *, min_wall_mm=0.8, max_overhang_deg=45.0):
-    """Minimum wall and overhang fraction, as an FDM printer sees them."""
+    """Check sampled walls, unsupported minima and overhangs above the bed."""
     from . import metrology
 
-    wall = metrology.wall_thickness(mesh, max_samples=400)
+    surface = _surface(mesh)
+    min_wall_mm = float(min_wall_mm)
+    wall = metrology.wall_thickness(surface.mesh, max_samples=400) if surface.area else {}
     got_wall = wall.get("min_mm")
-    v = np.asarray(mesh.verts, dtype=np.float64)
-    f = np.asarray(mesh.faces, dtype=np.int64)
-    a = v[f[:, 0]]
-    b = v[f[:, 1]]
-    c = v[f[:, 2]]
-    n = np.cross(b - a, c - a)
-    ln = np.linalg.norm(n, axis=1, keepdims=True)
-    n = n / np.where(ln > 0, ln, 1.0)
-    areas = 0.5 * ln.reshape(-1)
-    # Downward-facing normals beyond the overhang limit need support.
-    limit = math.cos(math.radians(180.0 - float(max_overhang_deg)))
-    downward = n[:, 2] < -abs(limit)
-    overhang_area = float(areas[downward].sum())
-    total_area = float(areas.sum()) or 1e-18
-    frac = overhang_area / total_area
-    ok = None
+    nz = surface.n[:, 2]
+    limit = abs(math.cos(math.radians(float(max_overhang_deg))))
+    overhang = (nz < -limit) & ~surface.plate
+    overhang_area = float(surface.areas[overhang].sum())
+    frac = overhang_area / surface.area if surface.area else 0.0
+    # A downward horizontal face is at zero degrees from -Z.
+    min_cos = float((-nz[overhang]).min(initial=1.0))
+    angle = math.degrees(math.acos(min_cos))
+    islands = _unsupported_islands(surface) if surface.area else 0
+    wall_ok = got_wall is None or got_wall >= min_wall_mm
+    ok = bool(wall_ok and not islands and frac <= 0.25) if surface.area else None
     advice = []
-    if got_wall is not None:
-        ok = bool(float(got_wall) >= float(min_wall_mm))
-        advice.append(
-            "minimum wall %.2f mm %s the %.2f mm print limit"
-            % (float(got_wall), "meets" if ok else "is below", float(min_wall_mm)))
+    if not surface.area:
+        advice.append("No printable surface to evaluate.")
+    elif got_wall is None:
+        advice.append("No measurable wall for the thickness check.")
     else:
-        advice.append("no measurable wall (solid part): wall check not applicable")
+        advice.append("Minimum wall %.2f mm %s the %.2f mm print limit."
+                      % (got_wall, "meets" if wall_ok else "is below", min_wall_mm))
+    if islands:
+        label = "island" if islands == 1 else "islands"
+        advice.append("Support %d floating %s or reorient the part." % (islands, label))
     if frac > 0.25:
-        advice.append("%.0f%% of the surface overhangs past %.0f deg: add "
-                      "chamfers or reorient before printing"
-                      % (frac * 100.0, float(max_overhang_deg)))
-    return _check("printability", ok,
-                  {"min_wall_mm": got_wall,
-                   "overhang_fraction": round(frac, 4),
-                   "limits": {"min_wall_mm": float(min_wall_mm),
-                              "max_overhang_deg": float(max_overhang_deg)}},
-                  "; ".join(advice))
+        advice.append("Overhangs cover %.1f%% of the surface. Add chamfers or reorient the part."
+                      % (frac * 100.0))
+    return _check(
+        "printability", ok,
+        {"min_wall_mm": got_wall, "overhang_fraction": metrology._display(frac, 4),
+         "build_plate_area_mm2": metrology._display(surface.areas[surface.plate].sum() * 1e6, 6),
+         "overhang_area_mm2": metrology._display(overhang_area * 1e6, 6),
+         "unsupported_islands": islands, "max_overhang_angle_deg": round(angle, 4),
+         "limits": {"min_wall_mm": min_wall_mm,
+                    "max_overhang_deg": float(max_overhang_deg)}},
+        " ".join(advice))
 
 
-def moldability(mesh, *, min_draft_deg=1.0):
-    """Rough draft-angle check for a two-part mould.
+def moldability(mesh, *, min_draft_deg=1.0, pull_axis=(0.0, 0.0, 1.0)):
+    """Check two-part mold draft and visibility toward each face's pull side."""
+    from .metrology import _display
 
-    A face is "draftable" when its normal has a positive Z component (it can
-    be pulled along +Z) or a negative one (pulled along -Z).  A vertical wall
-    exactly at 0 degrees is the problem case: it drags on the mould.
-    """
-    v = np.asarray(mesh.verts, dtype=np.float64)
-    f = np.asarray(mesh.faces, dtype=np.int64)
-    if len(f) == 0:
-        return _check("moldability", None, {}, "empty mesh")
-    a = v[f[:, 0]]
-    b = v[f[:, 1]]
-    c = v[f[:, 2]]
-    n = np.cross(b - a, c - a)
-    ln = np.linalg.norm(n, axis=1, keepdims=True)
-    n = n / np.where(ln > 0, ln, 1.0)
-    areas = 0.5 * ln.reshape(-1)
-    total = float(areas.sum()) or 1e-18
-    # Draft angle relative to the pull axis (+Z): 90 deg is a flat face.
-    draft = np.degrees(np.arcsin(np.clip(np.abs(n[:, 2]), 0.0, 1.0)))
+    d = np.asarray(pull_axis, dtype=np.float64)
+    if d.shape != (3,) or not np.isfinite(d).all() or not np.any(d):
+        raise ValueError("pull_axis must be a finite nonzero 3-vector")
+    # Scale first so even very large or small finite directions normalize.
+    d = d / np.max(np.abs(d))
+    d /= np.linalg.norm(d)
+    surface = _surface(mesh)
     need = float(min_draft_deg)
-    bad = draft < need
-    frac = float(areas[bad].sum()) / total
-    ok = bool(frac <= 0.05)
+    sin_need = math.sin(math.radians(need))
+    nd = surface.n @ d
+    vertical = np.abs(nd) < sin_need
+    blocked = np.zeros(len(nd), dtype=bool)
+    for sign in (1, -1):
+        ids = np.flatnonzero(sign * nd >= sin_need)
+        blocked[ids] |= surface.blocked(ids, sign * d)
+
+    draft_frac = surface.area_fraction(vertical)
+    undercut_frac = surface.area_fraction(blocked)
+    ok = bool(draft_frac <= 0.05 and undercut_frac <= 0.01) if surface.area else None
+    advice = []
+    if not surface.area:
+        advice.append("No mold surface to evaluate.")
+    if draft_frac > 0.05:
+        advice.append("Add at least %.1f degrees of draft to the %.1f%% of the surface "
+                      "that would drag during release." % (need, draft_frac * 100.0))
+    if undercut_frac > 0.01:
+        advice.append("Undercuts block %.1f%% of the surface. Change the pull axis, "
+                      "remove the obstruction or use a side action." % (undercut_frac * 100.0))
     return _check(
         "moldability", ok,
-        {"vertical_area_fraction": round(frac, 4),
-         "min_draft_deg": need},
-        ("at most %.1f%% of the surface is vertical: a two-part mould can "
-         "release it" % (frac * 100.0) if ok else
-         "%.0f%% of the surface is vertical (< %.1f deg draft): add draft or "
-         "plan a side-action, or the part will drag in the mould"
-         % (frac * 100.0, need)))
+        {"vertical_area_fraction": _display(draft_frac, 4), "min_draft_deg": need,
+         "undercut_area_fraction": _display(undercut_frac, 4),
+         "undercut_faces": int(blocked.sum()), "pull_axis": d.tolist()},
+        " ".join(advice) or "Draft and undercut areas are within the two-part mold limits.")
 
 
-def machinability(mesh, *, tool_radius_mm=3.0):
-    """Count internal corners too tight for a round cutter.
+def machinability(mesh, *, tool_radius_mm=3.0, axes_mode="3axis"):
+    """Check re-entrant corners and spindle lines of sight at face centers."""
+    from .metrology import _display
 
-    A concave edge sharper than the tool radius cannot be cut without leaving a
-    fillet; this reports the fraction of concave sharp edges that violate it.
-    """
-    from . import metrology
-
-    dih = metrology.dihedral(mesh)
-    sharp = int(dih.get("count_gt_30") or 0)
-    total = int(dih.get("count") or 0) or 1
-    frac = sharp / float(total)
-    ok = bool(frac <= 0.15)
+    if axes_mode not in ("3axis", "3+2", "6axis"):
+        raise ValueError("axes_mode must be '3axis', '3+2' or '6axis'")
+    surface = _surface(mesh)
+    sharp, convex, total = surface.sharp_edges(30) if surface.area else (0, 0, 0)
+    frac = sharp / total if total else 0.0
+    if axes_mode == "3axis":
+        # A vertical wall can be side-milled if its offset ray clears the roof.
+        inaccessible = (surface.n[:, 2] < -0.05) & ~surface.plate
+        ids = np.flatnonzero(~(inaccessible | surface.plate))
+        inaccessible[ids] = surface.blocked(ids, np.array([0., 0., 1.]))
+    else:
+        inaccessible = np.ones(len(surface.f), dtype=bool)
+        for direction in np.vstack((np.eye(3), -np.eye(3))):
+            ids = np.flatnonzero(inaccessible & (surface.n @ direction > 0.01))
+            inaccessible[ids] = surface.blocked(ids, direction)
+            if not inaccessible.any():
+                break
+    blocked_frac = surface.area_fraction(inaccessible)
+    ok = bool(frac <= 0.15 and blocked_frac <= 0.02) if surface.area else None
+    advice = []
+    if not surface.area:
+        advice.append("No machining surface to evaluate.")
+    if frac > 0.15:
+        advice.append("Fillet the %d sharp internal edges to fit a cutter of radius %.2f mm."
+                      % (sharp, float(tool_radius_mm)))
+    if blocked_frac > 0.02:
+        advice.append("The spindle cannot reach %.1f%% of the surface in %s mode. "
+                      "Change the setup or open the obstructed features."
+                      % (blocked_frac * 100.0, axes_mode))
     return _check(
         "machinability", ok,
         {"sharp_edge_fraction": round(frac, 4), "sharp_edges": sharp,
-         "total_edges": total, "tool_radius_mm": float(tool_radius_mm)},
-        ("sharp edges are %.1f%% of the edge set: a %.1f mm cutter can reach "
-         "the concave corners" % (frac * 100.0, float(tool_radius_mm))
-         if ok else
-         "%.0f%% of edges are sharper than 30 deg: a %.1f mm round cutter "
-         "cannot reach the internal corners. Add fillets or accept a "
-         "secondary EDM operation"
-         % (min(100.0, frac * 100.0), float(tool_radius_mm))))
+         "total_edges": total, "tool_radius_mm": float(tool_radius_mm),
+         "concave_sharp_edges": sharp, "concave_sharp_fraction": round(frac, 4),
+         "convex_sharp_edges": convex, "inaccessible_area_fraction": _display(blocked_frac, 4),
+         "axes_mode": axes_mode},
+        " ".join(advice) or "Internal corners and spindle access are within the machining limits.")
+
+
+# ---------------------------------------------------------------- structural
+
+def _section_moments(z, uv, faces, cut):
+    """Integrate oriented segments from triangles straddling a half-open cut."""
+    if len(faces) < 3:
+        return None
+    below = z[faces] < cut
+    nxt = below[:, [1, 2, 0]]
+    # Winding gives exactly one falling and one rising edge per triangle.
+    # Interpolate both from low to high for identical shared endpoints.
+    down = (~below & nxt).argmax(axis=1)
+    up = (below & ~nxt).argmax(axis=1)
+    rows = np.arange(len(faces))[:, None]
+    lo = faces[rows, np.column_stack(((down + 1) % 3, up))]
+    hi = faces[rows, np.column_stack((down, (up + 1) % 3))]
+    # Every starting edge must also end a segment. This tests closure for
+    # all loops at once, including holes and connectors at on-plane vertices.
+    keys = lo * len(z) + hi
+    if not np.array_equal(np.sort(keys[:, 0]), np.sort(keys[:, 1])):
+        return None
+    t = (cut - z[lo]) / (z[hi] - z[lo])
+    points = uv[lo] + t[:, :, None] * (uv[hi] - uv[lo])
+    u0, v0 = points[:, 0].T
+    u1, v1 = points[:, 1].T
+    cross = u0 * v1 - u1 * v0
+    twice_area = float(cross.sum())
+    area = abs(twice_area) / 2.0
+    if area <= 1e-12:
+        return None
+    uc = float(((u0 + u1) * cross).sum()) / (3.0 * twice_area)
+    vc = float(((v0 + v1) * cross).sum()) / (3.0 * twice_area)
+
+    # Integrate about the centroid directly. Keep opposite signs on inner
+    # contours so voids subtract both area and inertia from the section.
+    u0, u1 = u0 - uc, u1 - uc
+    v0, v1 = v0 - vc, v1 - vc
+    cross = (u0 * v1 - u1 * v0) * math.copysign(1.0, twice_area)
+    iuu = float(((v0**2 + v0 * v1 + v1**2) * cross).sum()) / 12.0
+    ivv = float(((u0**2 + u0 * u1 + u1**2) * cross).sum()) / 12.0
+    iuv = float(((2 * u0 * v0 + u0 * v1 + u1 * v0 + 2 * u1 * v1) * cross).sum()) / 24.0
+    polar = iuu + ivv
+    # Equivalent to half the trace minus the Mohr circle radius, without
+    # subtracting two large, nearly equal values for thin rectangles.
+    inertia = min(iuu, ivv)
+    if iuv:
+        delta = abs(iuu - ivv) * 0.5
+        inertia -= iuv * iuv / (delta + math.hypot(delta, iuv))
+    if inertia <= 0.0:
+        return None
+    return area, inertia, uc, vc, iuu, ivv, polar
+
+
+def structural(mesh, *, slices=24, slenderness_limit=15.0):
+    """Screen the longest bounding-box axis for necks and Euler slenderness.
+
+    The section integrals are exact for the cut polygons. The minimum over
+    sampled planes is a geometric screen and assumes no loads or material.
+    """
+    from .metrology import _display
+
+    if not isinstance(slices, (int, np.integer)) or slices < 1:
+        raise ValueError("slices must be a positive integer")
+    limit = float(slenderness_limit)
+    if not math.isfinite(limit) or limit < 0.0:
+        raise ValueError("slenderness_limit must be finite and >= 0")
+    surface = _surface(mesh)
+    if not surface.area or surface.span.min() <= 1e-12:
+        return _check("structural", None, {}, "A solid with measurable thickness is required.")
+    axis = int(surface.span.argmax())
+    name = "xyz"[axis]
+    length = float(surface.span[axis])
+    # Work in a local frame to preserve precision on translated assemblies.
+    axes = [(axis + 1) % 3, (axis + 2) % 3]
+    origin = surface.lo[axes] + 0.5 * surface.span[axes]
+    uv = surface.v[:, axes] - origin
+    z = surface.v[:, axis] - surface.lo[axis]
+    heights = z[surface.f]
+    low, high = heights.min(axis=1), heights.max(axis=1)
+    cuts = np.linspace(0.06, 0.94, slices) if slices > 1 else np.array([0.5])
+    sections = []
+    for cut in cuts * length:
+        faces = surface.f[(low < cut) & (high >= cut)]
+        moments = _section_moments(z, uv, faces, cut)
+        if moments is not None:
+            sections.append((cut, *moments))
+    if not sections:
+        return _check("structural", None, {},
+                      "No closed sections with measurable area and inertia.")
+
+    positions, area, inertia, uc, vc, iuu, ivv, polar = np.asarray(sections).T
+    min_a, median_a = float(area.min()), float(np.median(area))
+    min_i, median_i = float(inertia.min()), float(np.median(inertia))
+    area_ratio, inertia_ratio = min_a / median_a, min_i / median_i
+    slenderness = length / math.sqrt(min_i / min_a)
+    # Prefer the least bending inertia among equally narrow sections. Pick a
+    # real sample near the middle of a flat neck, never a gap between cuts.
+    narrow = np.flatnonzero(np.isclose(area, min_a, rtol=1e-10, atol=0.0))
+    weakest = narrow[np.isclose(inertia[narrow], inertia[narrow].min(), rtol=1e-10, atol=0.0)]
+    k = weakest[len(weakest) // 2]
+    position = float((surface.lo[axis] + positions[k]) * 1e3)
+    risers, _, _ = surface.sharp_edges(45)
+    ok = bool(area_ratio >= 0.25 and slenderness <= limit)
+    advice = []
+    if not ok:
+        advice.append("Weakest section at %s = %.3f mm." % (name, position))
+    if area_ratio < 0.25:
+        advice.append("Widen the neck or add ribs there to restore section area.")
+    if slenderness > limit:
+        advice.append("Slenderness %.2f exceeds %.2f. Increase the minor dimension "
+                      "or shorten the unsupported span." % (slenderness, limit))
+    return _check(
+        "structural", ok,
+        {"min_area_mm2": _display(min_a * 1e6, 6), "median_area_mm2": _display(median_a * 1e6, 6),
+         "area_bottleneck_ratio": _display(area_ratio, 8),
+         "min_inertia_mm4": _display(min_i * 1e12, 6),
+         "median_inertia_mm4": _display(median_i * 1e12, 6),
+         "inertia_bottleneck_ratio": _display(inertia_ratio, 8),
+         "weakest_section_pos_mm": _display(position, 6), "dominant_axis": name,
+         "slenderness_ratio": _display(slenderness, 6), "concave_stress_riser_edges": risers},
+        " ".join(advice) or "Section area and slenderness are within the screening limits.",
+        detail={"slices": int(slices), "valid_slices": len(sections), "slenderness_limit": limit,
+                "weakest_section": {
+                    "uv_axes": ["xyz"[i] for i in axes],
+                    "centroid_uv_mm": np.round((origin + [uc[k], vc[k]]) * 1e3, 6).tolist(),
+                    "I_uu_mm4": _display(iuu[k] * 1e12, 6), "I_vv_mm4": _display(ivv[k] * 1e12, 6),
+                    "I_min_mm4": _display(inertia[k] * 1e12, 6),
+                    "J_mm4": _display(polar[k] * 1e12, 6)}})
 
 
 # ---------------------------------------------------------------- stability
@@ -615,7 +887,8 @@ def design_report(mesh, *, target_size_mm=None, rules=None,
                   min_wall_mm=0.8, max_overhang_deg=45.0,
                   min_draft_deg=1.0, tool_radius_mm=3.0,
                   readability_threshold=0.90,
-                  margin_mm: float = 1.0) -> dict:
+                  margin_mm: float = 1.0, slenderness_limit: float = 15.0,
+                  pull_axis=(0.0, 0.0, 1.0), axes_mode="3axis") -> dict:
     """Run the design rules and return one report.
 
     ``rules`` selects a subset by id; the default runs all of them.  Every
@@ -644,15 +917,19 @@ def design_report(mesh, *, target_size_mm=None, rules=None,
         checks.append(proportion(mesh, target=target_size_mm))
     if want("symmetry"):
         checks.append(symmetry_report(mesh))
+    surface_rules = {"printability", "moldability", "machinability", "structural"}
+    surface = _Surface(mesh) if wanted is None or wanted & surface_rules else None
     if want("printability"):
-        checks.append(printability(mesh, min_wall_mm=min_wall_mm,
+        checks.append(printability(surface, min_wall_mm=min_wall_mm,
                                    max_overhang_deg=max_overhang_deg))
     if want("moldability"):
-        checks.append(moldability(mesh, min_draft_deg=min_draft_deg))
+        checks.append(moldability(surface, min_draft_deg=min_draft_deg, pull_axis=pull_axis))
     if want("machinability"):
-        checks.append(machinability(mesh, tool_radius_mm=tool_radius_mm))
+        checks.append(machinability(surface, tool_radius_mm=tool_radius_mm, axes_mode=axes_mode))
     if want("stability"):
         checks.append(stability(mesh, margin_mm=margin_mm))
+    if want("structural"):
+        checks.append(structural(surface, slenderness_limit=slenderness_limit))
 
     failed = [c for c in checks if c["ok"] is False]
     passed = [c for c in checks if c["ok"] is True]
