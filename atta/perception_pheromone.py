@@ -12,7 +12,7 @@ Compresses a 3D mesh into an LLM-native topological road-map without Blender:
    * Explicit topological cycles (handles, arches, through-hole bridges)
    * Structural bottlenecks (narrowest necks/walls with exact 3D mm coordinates)
 2. **Surface Geodesic Pheromone Diffusion** (``geodesic_diffusion``):
-   Runs sparse surface-graph Dijkstra sweeps to compute true surface-crawling
+   Runs sparse surface-graph Dijkstra sweeps to estimate surface-crawling
    geodesic diameter, tortuosity ratio (``geodesic / euclidean``), connected
    shell count, and thin-wall/fold hotspots (points close in 3D space but far
    apart along the surface).
@@ -57,7 +57,6 @@ def voxelize_mesh(mesh: M.Mesh, *, max_dim: int = 36) -> tuple[np.ndarray, np.nd
     max_dim = max(12, min(64, int(max_dim)))
     voxel = max_span / float(max_dim)
 
-    # Pad by 1 voxel on each side so EDT boundary distances are exact
     dims = np.maximum(np.ceil(span / voxel).astype(int), 2)
     nx, ny, nz = int(dims[0]), int(dims[1]), int(dims[2])
     origin = lo.copy()
@@ -75,42 +74,45 @@ def voxelize_mesh(mesh: M.Mesh, *, max_dim: int = 36) -> tuple[np.ndarray, np.nd
         verts, faces, fn, u_ax, v_ax, d_ax, u_lo, u_hi, v_lo, v_hi, nx, ny
     )
 
-    occ = np.zeros((nx, ny, nz), dtype=bool)
-    z0_m = float(origin[2])
-    if len(ap) > 0:
-        up, sp = np.unique(ap, return_index=True)
-        ends = np.append(sp[1:], len(ap))
-        for pi, s, e in zip(up, sp, ends):
-            row, col = divmod(int(pi), nx)
-            iy = (ny - 1) - row
-            ix = col
-            ivs = pxray._pair_intervals(aw[s:e], ands[s:e])
-            for z_a, z_b in ivs:
-                k0 = max(0, int(math.floor((z_a - z0_m) / voxel)))
-                k1 = min(nz, int(math.ceil((z_b - z0_m) / voxel)))
-                if k1 > k0:
-                    occ[ix, iy, k0:k1] = True
+    p, a, b = pxray._intervals(ap, aw, ands)
+    # Rasterize half-open spans with a difference array. Two disjoint
+    # intervals may cover the same coarse voxel, so accumulate counts.
+    k0 = np.clip(np.floor((a - origin[2]) / voxel).astype(int), 0, nz)
+    k1 = np.clip(np.ceil((b - origin[2]) / voxel).astype(int), 0, nz)
+    col = ((p % nx) * ny + ny - 1 - p // nx) * (nz + 1)
+    size = nx * ny * (nz + 1)
+    delta = (np.bincount(col + k0, minlength=size)
+             - np.bincount(col + k1, minlength=size))
+    occ = delta.reshape(nx, ny, nz + 1)[:, :, :-1].cumsum(axis=2) > 0
 
     return occ, origin, voxel
 
 
 # ------------------------------------ 2. Reeb + Medial EDT Topological Skeleton
 
+def _slice_holes(labels: np.ndarray, count: int) -> np.ndarray:
+    """Holes per 8-connected component, ignoring one-pixel voids.
+
+    Each 2x2 window belongs to at most one foreground component. The
+    quarter-Euler weights are +1 for a single occupied corner, -1 for
+    three, and -2 for a diagonal pair (4-connected background).
+    """
+    x = np.pad(labels, 1)
+    a, b, c, d = x[:-1, :-1], x[:-1, 1:], x[1:, :-1], x[1:, 1:]
+    ids = np.maximum(np.maximum(a, b), np.maximum(c, d))
+    code = (a > 0) + 2 * (b > 0) + 4 * (c > 0) + 8 * (d > 0)
+    lut = np.array([0, 1, 1, 0, 1, 0, -2, -1, 1, -2, 0, -1, 0, -1, -1, 0])
+    chi = np.bincount(ids.ravel(), lut[code.ravel()], minlength=count + 1) / 4
+    up = x[:-2, 1:-1]
+    single = ((labels == 0) & (up != 0) & (up == x[2:, 1:-1])
+              & (up == x[1:-1, :-2]) & (up == x[1:-1, 2:]))
+    return 1 - chi.astype(int) - np.bincount(up[single], minlength=count + 1)
+
+
 def _count_slice_holes(mask_2d: np.ndarray) -> int:
-    """Count interior 4-connected void regions inside a 2D solid mask."""
-    empty = ~mask_2d
-    lbl, n = ndimage.label(empty)
-    if n == 0:
-        return 0
-    border = set(lbl[0, :]) | set(lbl[-1, :]) | set(lbl[:, 0]) | set(lbl[:, -1])
-    border.discard(0)
-    holes = 0
-    for k in range(1, n + 1):
-        if k in border:
-            continue
-        if int((lbl == k).sum()) >= 2:
-            holes += 1
-    return holes
+    """Count enclosed four-connected voids larger than one pixel."""
+    labels, n = ndimage.label(mask_2d, structure=np.ones((3, 3)))
+    return int(_slice_holes(labels, n)[1:].sum())
 
 
 def _extract_reeb_axis(
@@ -132,96 +134,66 @@ def _extract_reeb_axis(
 
     slice_nodes: list[dict] = []
     slice_labels: list[np.ndarray] = []
-    slice_node_map: list[dict[int, int]] = []
-
     struct2d = np.ones((3, 3), dtype=int)
     for is_ in range(ns):
         sl = occ_p[:, :, is_]
         lbl, n_cc = ndimage.label(sl, structure=struct2d)
-        slice_labels.append(lbl)
-        nmap: dict[int, int] = {}
-        for cid in range(1, n_cc + 1):
-            cmask = (lbl == cid)
-            pix = int(cmask.sum())
-            if pix == 0:
-                continue
-            us, vs = np.nonzero(cmask)
-            cu = (float(us.mean()) + 0.5) * voxel + origin[u_ax]
-            cv = (float(vs.mean()) + 0.5) * voxel + origin[v_ax]
-            cs = (is_ + 0.5) * voxel + origin[s_ax]
-            pos = [0.0, 0.0, 0.0]
-            pos[u_ax] = cu * 1000.0
-            pos[v_ax] = cv * 1000.0
-            pos[s_ax] = cs * 1000.0
-
-            inscribed_r = float(edt_p[:, :, is_][cmask].max())
-            area_mm2 = pix * (voxel_mm * voxel_mm)
-            equiv_r = math.sqrt(area_mm2 / math.pi)
-            holes = _count_slice_holes(cmask)
-
-            nid = len(slice_nodes)
-            nmap[cid] = nid
+        offset = len(slice_nodes)
+        slice_labels.append(np.where(sl, lbl + offset - 1, -1))
+        if not n_cc:
+            continue
+        us, vs = np.nonzero(sl)
+        ids = lbl[us, vs]
+        counts = np.bincount(ids)[1:]
+        pos = np.empty((n_cc, 3))
+        pos[:, u_ax] = origin[u_ax] + (np.bincount(ids, us)[1:] / counts + 0.5) * voxel
+        pos[:, v_ax] = origin[v_ax] + (np.bincount(ids, vs)[1:] / counts + 0.5) * voxel
+        pos[:, s_ax] = origin[s_ax] + (is_ + 0.5) * voxel
+        radii = np.zeros(n_cc + 1)
+        np.maximum.at(radii, ids, edt_p[us, vs, is_])
+        areas = counts * voxel_mm**2
+        holes = _slice_holes(lbl, n_cc)[1:]
+        for j, xyz in enumerate(np.round(pos * 1000, 2).tolist()):
             slice_nodes.append({
-                "id": nid,
-                "iz": is_,
-                "pos_mm": [round(pos[0], 2), round(pos[1], 2), round(pos[2], 2)],
-                "inscribed_r_mm": round(inscribed_r, 2),
-                "equiv_r_mm": round(equiv_r, 2),
-                "area_mm2": round(area_mm2, 1),
-                "hollow": holes > 0,
-                "holes": holes,
-                "voxels": pix,
+                "id": offset + j, "iz": is_, "pos_mm": xyz,
+                "inscribed_r_mm": round(float(radii[j + 1]), 2),
+                "equiv_r_mm": round(math.sqrt(areas[j] / math.pi), 2),
+                "area_mm2": round(float(areas[j]), 1),
+                "hollow": bool(holes[j]), "holes": int(holes[j]),
+                "voxels": int(counts[j]),
             })
-        slice_node_map.append(nmap)
 
     adj: dict[int, set[int]] = {n["id"]: set() for n in slice_nodes}
-    for is_ in range(ns - 1):
-        l0 = slice_labels[is_]
-        l1 = slice_labels[is_ + 1]
-        both = (l0 > 0) & (l1 > 0)
-        if not both.any():
-            continue
-        pairs = np.unique(np.column_stack([l0[both], l1[both]]), axis=0)
-        m0 = slice_node_map[is_]
-        m1 = slice_node_map[is_ + 1]
-        for c0, c1 in pairs.tolist():
-            u = m0.get(c0)
-            v = m1.get(c1)
-            if u is not None and v is not None:
+    for l0, l1 in zip(slice_labels, slice_labels[1:]):
+        both = (l0 >= 0) & (l1 >= 0)
+        if both.any():
+            pairs = l0[both].astype(np.int64) * len(adj) + l1[both]
+            for key in np.unique(pairs).tolist():
+                u, v = divmod(key, len(adj))
                 adj[u].add(v)
                 adj[v].add(u)
 
-    # Prune tiny 1-2 slice noise spurs
-    min_spur_len = 2
-    changed = True
-    removed: set[int] = set()
-    while changed:
-        changed = False
-        for u in list(adj.keys()):
-            if u in removed:
-                continue
-            nbrs = [v for v in adj[u] if v not in removed]
-            if len(nbrs) != 1:
-                continue
-            chain = [u]
-            cur = nbrs[0]
-            prev = u
-            while len(chain) <= min_spur_len:
-                cn = [x for x in adj[cur] if x not in removed and x != prev]
-                if len(cn) == 0:
-                    chain.append(cur)
-                    break
-                if len(cn) >= 2:
-                    if sum(slice_nodes[k]["voxels"] for k in chain) < max(6, nu * nv // 40):
-                        for k in chain:
-                            removed.add(k)
-                        changed = True
-                    break
-                chain.append(cur)
-                prev, cur = cur, cn[0]
+    # Follow each leaf at most two slices, stopping at the first junction.
+    leaves = deque((u,) for u, nbrs in adj.items() if len(nbrs) == 1)
+    threshold = max(6, nu * nv // 40)
+    while leaves:
+        chain = leaves.popleft()
+        tail = chain[-1]
+        if tail not in adj:
+            continue
+        ahead = adj[tail].difference(chain)
+        if len(ahead) != 1:
+            continue
+        cur = ahead.pop()
+        if len(adj[cur]) == 2 and len(chain) < 2:
+            leaves.append((*chain, cur))
+        elif len(adj[cur]) >= 3 and sum(slice_nodes[k]["voxels"] for k in chain) < threshold:
+            adj[cur].remove(tail)
+            for k in chain:
+                del adj[k]
 
-    active_ids = [u for u in adj if u not in removed]
-    clean_adj = {u: [v for v in adj[u] if v not in removed] for u in active_ids}
+    active_ids = list(adj)
+    clean_adj = {u: list(nbrs) for u, nbrs in adj.items()}
 
     critical: set[int] = set()
     for u in active_ids:
@@ -557,13 +529,11 @@ def geodesic_diffusion(mesh: M.Mesh) -> dict:
             "thin_fold_hotspots": [], "ms": _ms(t0),
         }
 
-    # Build undirected edge-length sparse graph
-    e0 = faces[:, [0, 1]]
-    e1 = faces[:, [1, 2]]
-    e2 = faces[:, [2, 0]]
-    edges = np.vstack([e0, e1, e2])
-    u = edges[:, 0]
-    v = edges[:, 1]
+    # CSR sums duplicate entries. Count each edge once, even at a seam
+    # where more than two incident triangles share the same endpoints.
+    edges = np.stack((faces.ravel(), faces[:, [1, 2, 0]].ravel()), axis=1)
+    edges.sort(axis=1)
+    u, v = np.divmod(np.unique(edges[:, 0] * n_v + edges[:, 1]), n_v)
     lens = np.linalg.norm(verts[v] - verts[u], axis=1)
 
     rows = np.concatenate([u, v])
@@ -592,28 +562,40 @@ def geodesic_diffusion(mesh: M.Mesh) -> dict:
     euc_span_m = float(np.linalg.norm(verts[node_b] - verts[node_a]))
     tortuosity = geo_diam_m / max(euc_span_m, 1e-9)
 
-    # Detect thin-wall / deep-fold hotspots: vertices close in 3D to node_a (or median seed)
-    # yet very far along the surface!
-    bbox_diag = max(float(np.linalg.norm(verts.max(axis=0) - verts.min(axis=0))), 1e-6)
-    euc_from_a = np.linalg.norm(verts[in_main] - verts[node_a], axis=1)
-    geo_from_a = da[in_main]
+    # Farthest-point sampling in the surface metric. Retain the best
+    # encounter per vertex so several seeds can reveal different folds.
+    points = verts[in_main]
+    scale = max(float(np.linalg.norm(np.ptp(points, axis=0))), 1e-6)
+    nearest = np.full(len(points), np.inf)
+    best = np.zeros(len(points))
+    chord = np.zeros(len(points))
+    source = node_a
+    for _ in range(min(8, len(points))):
+        distances = da if source == node_a else dijkstra(graph, indices=source)
+        geo = distances[in_main]
+        euc = np.linalg.norm(points - verts[source], axis=1)
+        near = (euc > 0.015 * scale) & (euc < 0.25 * scale)
+        ratios = np.divide(geo, euc, out=np.zeros_like(geo), where=near)
+        better = ratios > best
+        best[better], chord[better] = ratios[better], euc[better]
+        np.minimum(nearest, geo, out=nearest)
+        farthest = np.argmax(nearest)
+        if nearest[farthest] <= 0:
+            break
+        source = in_main[farthest]
 
-    # Ratio of geodesic / euclidean distance for vertices within 25% of bbox diag
-    near_mask = (euc_from_a > bbox_diag * 0.015) & (euc_from_a < bbox_diag * 0.25) & np.isfinite(geo_from_a)
     hotspots = []
-    if near_mask.any():
-        ratios = geo_from_a[near_mask] / euc_from_a[near_mask]
-        cand_idx = in_main[near_mask]
-        top_k = np.argsort(-ratios)[:3]
-        for ti in top_k:
-            if ratios[ti] >= 2.8:
-                vi = int(cand_idx[ti])
-                hotspots.append({
-                    "pos_mm": [round(float(x) * 1000.0, 2) for x in verts[vi]],
-                    "euclidean_mm": round(float(euc_from_a[near_mask][ti]) * 1000.0, 2),
-                    "geodesic_mm": round(float(geo_from_a[near_mask][ti]) * 1000.0, 2),
-                    "fold_ratio": round(float(ratios[ti]), 2),
-                })
+    for _ in range(3):
+        i = int(np.argmax(best))
+        if best[i] < 2.8:
+            break
+        hotspots.append({
+            "pos_mm": np.round(points[i] * 1000.0, 2).tolist(),
+            "euclidean_mm": round(float(chord[i]) * 1000.0, 2),
+            "geodesic_mm": round(float(chord[i] * best[i]) * 1000.0, 2),
+            "fold_ratio": round(float(best[i]), 2),
+        })
+        best[np.linalg.norm(points - points[i], axis=1) < 0.03 * scale] = 0.0
 
     return {
         "geodesic_diameter_mm": round(geo_diam_m * 1000.0, 2),

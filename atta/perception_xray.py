@@ -24,6 +24,7 @@ from typing import Mapping, Sequence
 import numpy as np
 
 from . import mesh as M
+from ._raster import expanded_indices
 
 METHOD = "atta.perceive.sem_xray/v1"
 ASSEMBLY_METHOD = "atta.perceive.assembly_xray/v1"
@@ -93,8 +94,8 @@ def _rasterize_abuffer(verts: np.ndarray, faces: np.ndarray, fn: np.ndarray,
                        u_ax: np.ndarray, v_ax: np.ndarray, d_ax: np.ndarray,
                        u_lo: float, u_hi: float, v_lo: float, v_hi: float,
                        cols: int, rows: int,
-                       chunk_pairs: int = 1_500_000):
-    """Vectorized chunked orthographic A-buffer returning sorted hits."""
+                       chunk_pairs: int = 1_500_000, *, front_only: bool = False):
+    """Sorted A-buffer hits, or just the nearest hit per pixel for edge maps."""
     if len(faces) == 0:
         empty_i = np.zeros(0, dtype=np.int64)
         empty_f = np.zeros(0, dtype=np.float64)
@@ -151,50 +152,49 @@ def _rasterize_abuffer(verts: np.ndarray, faces: np.ndarray, fn: np.ndarray,
     tri_chunks = []
     nd_chunks = []
 
-    # Process in bounded-memory chunks over triangles
-    n_act = len(active)
-    start_t = 0
-    while start_t < n_act:
-        cum = np.cumsum(counts[start_t:])
-        # Always take at least 1 triangle
-        cut = int(np.searchsorted(cum, chunk_pairs, side="right"))
-        end_t = start_t + max(1, cut)
+    if front_only:
+        depth = np.full(rows * cols, np.inf)
+        front = np.full(rows * cols, -1, dtype=np.int64)
 
-        c_sub = counts[start_t:end_t]
-        total = int(c_sub.sum())
-        if total > 0:
-            c_cum = np.cumsum(c_sub)
-            c_starts = c_cum - c_sub
-            t_local = np.repeat(np.arange(end_t - start_t, dtype=np.int64), c_sub)
-            local_idx = np.arange(total, dtype=np.int64) - np.repeat(c_starts, c_sub)
-            nc_rep = np.repeat(nc[start_t:end_t], c_sub)
-            rr = np.repeat(r0_a[start_t:end_t], c_sub) + (local_idx // nc_rep)
-            cc = np.repeat(c0_a[start_t:end_t], c_sub) + (local_idx % nc_rep)
+    for i, offset in expanded_indices(counts, chunk_pairs):
+        rr = r0_a[i] + offset // nc[i]
+        cc = c0_a[i] + offset % nc[i]
+        tri_ids = active[i]
+        gu = px_u[cc]
+        gv = px_v[rr]
 
-            tri_ids = active[start_t + t_local]
-            gu = px_u[cc]
-            gv = px_v[rr]
+        inv_d = 1.0 / denom[tri_ids]
+        l0 = ((by[tri_ids] - cy[tri_ids]) * (gu - cx[tri_ids])
+              + (cx[tri_ids] - bx[tri_ids]) * (gv - cy[tri_ids])) * inv_d
+        l1 = ((cy[tri_ids] - ay[tri_ids]) * (gu - cx[tri_ids])
+              + (ax[tri_ids] - cx[tri_ids]) * (gv - cy[tri_ids])) * inv_d
+        l2 = 1.0 - l0 - l1
 
-            inv_d = 1.0 / denom[tri_ids]
-            l0 = ((by[tri_ids] - cy[tri_ids]) * (gu - cx[tri_ids])
-                  + (cx[tri_ids] - bx[tri_ids]) * (gv - cy[tri_ids])) * inv_d
-            l1 = ((cy[tri_ids] - ay[tri_ids]) * (gu - cx[tri_ids])
-                  + (ax[tri_ids] - cx[tri_ids]) * (gv - cy[tri_ids])) * inv_d
-            l2 = 1.0 - l0 - l1
-
-            inside = (l0 >= -1e-9) & (l1 >= -1e-9) & (l2 >= -1e-9)
-            if inside.any():
-                ti_in = tri_ids[inside]
-                pix_in = rr[inside] * cols + cc[inside]
-                w_in = (l0[inside] * tw[ti_in, 0]
-                        + l1[inside] * tw[ti_in, 1]
-                        + l2[inside] * tw[ti_in, 2])
+        inside = (l0 >= -1e-9) & (l1 >= -1e-9) & (l2 >= -1e-9)
+        if inside.any():
+            ti_in = tri_ids[inside]
+            pix_in = rr[inside] * cols + cc[inside]
+            w_in = (l0[inside] * tw[ti_in, 0]
+                    + l1[inside] * tw[ti_in, 1]
+                    + l2[inside] * tw[ti_in, 2])
+            if front_only:
+                # Resolve equal depths by earliest triangle, including
+                # ties across chunks. Input triangle IDs are increasing.
+                closer = w_in < depth[pix_in]
+                p, z = pix_in[closer], w_in[closer]
+                np.minimum.at(depth, p, z)
+                win = z == depth[p]
+                front[p] = len(faces)
+                np.minimum.at(front, p[win], ti_in[closer][win])
+            else:
                 pix_chunks.append(pix_in)
                 w_chunks.append(w_in)
                 tri_chunks.append(ti_in)
                 nd_chunks.append(nd[ti_in])
 
-        start_t = end_t
+    if front_only:
+        pixels = np.flatnonzero(front >= 0)
+        return pixels, depth[pixels], front[pixels], nd[front[pixels]]
 
     if not pix_chunks:
         empty_i = np.zeros(0, dtype=np.int64)
@@ -210,42 +210,51 @@ def _rasterize_abuffer(verts: np.ndarray, faces: np.ndarray, fn: np.ndarray,
     return all_pix[order], all_w[order], all_tri[order], all_nd[order]
 
 
-def _pair_intervals(ws: np.ndarray, nds: np.ndarray,
-                    eps_w: float = 1e-6) -> list[tuple[float, float]]:
-    """Pair sorted ray hits into solid (w_in, w_out) intervals."""
-    cw: list[float] = []
-    cnd: list[float] = []
-    for k in range(len(ws)):
-        wk = float(ws[k])
-        ndk = float(nds[k])
-        if cw and abs(wk - cw[-1]) < eps_w and (ndk * cnd[-1] > 0):
-            continue
-        cw.append(wk)
-        cnd.append(ndk)
+def _intervals(pix: np.ndarray, w: np.ndarray, nd: np.ndarray, eps_w: float = 1e-6):
+    """Even/odd intervals in a (pixel, depth)-sorted stream of intersections.
 
-    intervals: list[tuple[float, float]] = []
-    in_w = None
-    for wk, ndk in zip(cw, cnd):
-        if ndk < 0:
-            if in_w is None:
-                in_w = wk
-        else:
-            if in_w is not None:
-                if wk > in_w:
-                    intervals.append((in_w, wk))
-                in_w = None
+    Merge repeated hits on a shared edge with the same orientation. Opposite
+    crossings must survive even for walls thinner than eps_w. Restart parity
+    at each pixel so an open shell cannot shift any later ray.
+    """
+    duplicate = ((pix[1:] == pix[:-1]) & (np.diff(w) < eps_w)
+                 & (nd[1:] * nd[:-1] > 0))
+    keep = np.flatnonzero(np.r_[True, ~duplicate]) if len(pix) else np.empty(0, dtype=int)
+    p = pix[keep]
+    i = np.arange(len(p))
+    starts = np.maximum.accumulate(np.where(np.diff(p, prepend=-1) != 0, i, 0))
+    left = np.flatnonzero(((i - starts)[:-1] % 2 == 0) & (p[:-1] == p[1:]))
+    a, b = w[keep[left]], w[keep[left + 1]]
+    ok = b > a
+    return p[left[ok]], a[ok], b[ok]
 
-    if not intervals and len(cw) >= 2:
-        for k in range(0, len(cw) - 1, 2):
-            if cw[k + 1] > cw[k]:
-                intervals.append((cw[k], cw[k + 1]))
-    return intervals
+
+def _pair_intervals(ws: np.ndarray, nds: np.ndarray, eps_w: float = 1e-6):
+    """Compatibility wrapper for one ray."""
+    _, a, b = _intervals(np.zeros(len(ws), dtype=np.int64), ws, nds, eps_w)
+    return list(zip(a.tolist(), b.tolist()))
+
+
+def _text_rows(chars: np.ndarray) -> list[str]:
+    return ["".join(row) for row in chars.tolist()]
+
+
+def _ramp_lines(ramp: str, index: np.ndarray) -> list[str]:
+    return _text_rows(np.asarray(list(ramp))[index])
+
+
+def _braille_lines(bits: np.ndarray) -> list[str]:
+    h, w = bits.shape
+    padded = np.pad(bits, ((0, -h % 4), (0, -w % 2)))
+    cells = padded.reshape((h + 3) // 4, 4, (w + 1) // 2, 2)
+    codes = np.einsum("ijkl,jl->ik", cells, np.asarray(_BRAILLE_BITS, dtype=np.uint16))
+    points = np.where(codes, codes + 0x2800, 32).astype(np.uint32)
+    return _text_rows(points.view("U1"))
 
 
 def _render_braille_edges(edge_grid: np.ndarray, hit_mask: np.ndarray,
                           threshold: float = 0.42) -> list[str]:
     """Pack a high-res binary edge grid into 2x4 Unicode Braille characters."""
-    h, w = edge_grid.shape
     # Silhouette boundary OR strong SEM grazing edge
     padded = np.pad(hit_mask, 1, mode="constant", constant_values=False)
     sil_edge = hit_mask & ~(
@@ -253,26 +262,7 @@ def _render_braille_edges(edge_grid: np.ndarray, hit_mask: np.ndarray,
     )
     bits_map = sil_edge | (hit_mask & (edge_grid >= threshold))
 
-    out_h = (h + 3) // 4
-    out_w = (w + 1) // 2
-    lines = []
-    for by in range(out_h):
-        row_chars = []
-        for bx in range(out_w):
-            code = 0
-            for dy in range(4):
-                yy = by * 4 + dy
-                if yy >= h:
-                    continue
-                for dx in range(2):
-                    xx = bx * 2 + dx
-                    if xx >= w:
-                        continue
-                    if bits_map[yy, xx]:
-                        code |= _BRAILLE_BITS[dy][dx]
-            row_chars.append(chr(0x2800 + code) if code else " ")
-        lines.append("".join(row_chars))
-    return lines
+    return _braille_lines(bits_map)
 
 
 def scan_sem_xray(mesh: M.Mesh, *, view: str = "front", width: int = 44,
@@ -321,38 +311,22 @@ def scan_sem_xray(mesh: M.Mesh, *, view: str = "front", width: int = 44,
     cavity_mm = np.zeros((rows, cols), dtype=np.float64)
     n_layers = np.zeros((rows, cols), dtype=np.int32)
 
-    if len(all_pix) > 0:
-        uniq_pix, split_idx = np.unique(all_pix, return_index=True)
-        ends = np.append(split_idx[1:], len(all_pix))
-        for pi, s, e in zip(uniq_pix, split_idx, ends):
-            r, c = divmod(int(pi), cols)
-            ws = all_w[s:e]
-            tis = all_tri[s:e]
-            nds = all_nd[s:e]
+    if len(all_pix):
+        first = np.flatnonzero(np.diff(all_pix, prepend=-1))
+        p = all_pix[first]
+        nd0 = all_nd[first]
+        hit_mask.flat[p] = True
+        first_w.flat[p] = all_w[first]
+        first_edge.flat[p] = (1.0 - np.minimum(1.0, np.abs(nd0))) ** 0.80
+        key = fn[all_tri[first]] @ light_dir
+        first_key.flat[p] = np.maximum(0, np.where(nd0 > 0, -key, key))
 
-            hit_mask[r, c] = True
-            w0 = float(ws[0])
-            ti0 = int(tis[0])
-            nd0 = float(nds[0])
-            n0 = fn[ti0]
-            if nd0 > 0:
-                n0 = -n0
-                nd0 = -nd0
-
-            first_w[r, c] = w0
-            cos_theta = min(1.0, abs(nd0))
-            first_edge[r, c] = (1.0 - cos_theta) ** 0.80
-            first_key[r, c] = max(0.0, float(np.dot(n0, light_dir)))
-
-            intervals = _pair_intervals(ws, nds)
-            n_layers[r, c] = len(intervals)
-            if intervals:
-                thick_mm[r, c] = sum(b - a for a, b in intervals) * 1000.0
-                if len(intervals) >= 2:
-                    cavity_mm[r, c] = sum(
-                        intervals[k + 1][0] - intervals[k][1]
-                        for k in range(len(intervals) - 1)
-                    ) * 1000.0
+        p, a, b = _intervals(all_pix, all_w, all_nd)
+        n_layers.flat[:] = np.bincount(p, minlength=rows * cols)
+        thick_mm.flat[:] = np.bincount(p, weights=(b - a) * 1000, minlength=rows * cols)
+        same = p[1:] == p[:-1]
+        cavity_mm.flat[:] = np.bincount(p[1:][same], (a[1:] - b[:-1])[same] * 1000,
+                                        minlength=rows * cols)
 
     # --- Channel 1: SEM Edge-Depth Field ---
     sem_vals = np.zeros((rows, cols), dtype=np.float64)
@@ -367,19 +341,10 @@ def scan_sem_xray(mesh: M.Mesh, *, view: str = "front", width: int = 44,
         if s_hi - s_lo > 1e-6:
             sem_vals = np.clip((sem_vals - s_lo) / (s_hi - s_lo), 0.0, 1.0)
 
-    sem_lines = []
-    for r in range(rows):
-        row_c = []
-        for c in range(cols):
-            if not hit_mask[r, c]:
-                row_c.append(" ")
-            else:
-                idx = 1 + int(round(sem_vals[r, c] * (len(SEM_RAMP) - 2)))
-                row_c.append(SEM_RAMP[idx])
-        sem_lines.append("".join(row_c))
+    sem_idx = 1 + np.rint(sem_vals * (len(SEM_RAMP) - 2)).astype(int)
+    sem_lines = _ramp_lines(SEM_RAMP, np.where(hit_mask, sem_idx, 0))
 
-    # --- Channel 2A: X-Ray Beer-Lambert + CT Window/Level Thickness Map ---
-    xray_lines = []
+    # Beer-Lambert attenuation with CT windowing
     t_pos = thick_mm[thick_mm > 0]
     t_min = float(t_pos.min()) if len(t_pos) else 0.0
     t_p98 = float(np.percentile(t_pos, 98)) if len(t_pos) else 1.0
@@ -387,51 +352,28 @@ def scan_sem_xray(mesh: M.Mesh, *, view: str = "front", width: int = 44,
     span_t = max(t_p98 - t_min, 1e-6)
     use_window = (t_p98 - t_min) > 0.05
 
-    for r in range(rows):
-        row_c = []
-        for c in range(cols):
-            tm = thick_mm[r, c]
-            if tm <= 0.0:
-                row_c.append(" ")
-            elif not use_window:
-                row_c.append(XRAY_RAMP[-2])
-            else:
-                norm = min(1.0, max(0.0, (tm - t_min) / span_t))
-                att = (1.0 - math.exp(-1.8 * norm)) / (1.0 - math.exp(-1.8))
-                idx = 1 + int(round(att * (len(XRAY_RAMP) - 2)))
-                row_c.append(XRAY_RAMP[idx])
-        xray_lines.append("".join(row_c))
-
-    # --- Channel 2B: X-Ray Layer Count Map ---
-    layer_lines = []
-    for r in range(rows):
-        row_c = []
-        for c in range(cols):
-            nl = int(n_layers[r, c])
-            if nl <= 0:
-                row_c.append(" ")
-            elif nl < len(LAYER_CHARS) - 1:
-                row_c.append(LAYER_CHARS[nl])
-            else:
-                row_c.append("+")
-        layer_lines.append("".join(row_c))
+    if use_window:
+        norm = np.clip((thick_mm - t_min) / span_t, 0, 1)
+        att = np.expm1(-1.8 * norm) / math.expm1(-1.8)
+        x_idx = 1 + np.rint(att * (len(XRAY_RAMP) - 2)).astype(int)
+    else:
+        x_idx = len(XRAY_RAMP) - 2
+    xray_lines = _ramp_lines(XRAY_RAMP, np.where(thick_mm > 0, x_idx, 0))
+    layer_lines = _ramp_lines(LAYER_CHARS, np.minimum(n_layers, len(LAYER_CHARS) - 1))
 
     # Optional 2x4 Unicode Braille high-res edge map
     braille_lines = None
     if braille_edges:
         b_cols = min(128, cols * 2)
         b_rows = min(96, rows * 4)
-        bp, bw, bt, bnd = _rasterize_abuffer(
-            verts, faces, fn, u_ax, v_ax, d_ax, u_lo, u_hi, v_lo, v_hi, b_cols, b_rows
+        bp, _, _, bnd = _rasterize_abuffer(
+            verts, faces, fn, u_ax, v_ax, d_ax, u_lo, u_hi, v_lo, v_hi, b_cols, b_rows,
+            front_only=True,
         )
         b_hit = np.zeros((b_rows, b_cols), dtype=bool)
         b_edge = np.zeros((b_rows, b_cols), dtype=np.float64)
-        if len(bp) > 0:
-            up, sp = np.unique(bp, return_index=True)
-            for pi, s in zip(up, sp):
-                rr, cc = divmod(int(pi), b_cols)
-                b_hit[rr, cc] = True
-                b_edge[rr, cc] = (1.0 - min(1.0, abs(float(bnd[s])))) ** 0.80
+        b_hit.flat[bp] = True
+        b_edge.flat[bp] = (1 - np.minimum(1.0, np.abs(bnd))) ** 0.80
         braille_lines = _render_braille_edges(b_edge, b_hit)
 
     hit_count = int(hit_mask.sum())
@@ -555,89 +497,85 @@ def scan_assembly_xray(part_meshes: Mapping[str, M.Mesh], *,
     cols = width
     rows = max(8, min(36, int(round(cols * ((v_hi - v_lo) / (u_hi - u_lo)) / char_aspect))))
 
-    # Per-pixel list of (w_in, w_out, part_idx)
-    pix_intervals: dict[int, list[tuple[float, float, int]]] = {}
-    for p_idx, (pid, verts, faces, fn) in enumerate(prepped):
+    intervals = []
+    layers = np.zeros(rows * cols, dtype=int)
+    for part, (_, verts, faces, fn) in enumerate(prepped):
         ap, aw, _, ands = _rasterize_abuffer(
             verts, faces, fn, u_ax, v_ax, d_ax, u_lo, u_hi, v_lo, v_hi, cols, rows
         )
-        if len(ap) == 0:
-            continue
-        up, sp = np.unique(ap, return_index=True)
-        ends = np.append(sp[1:], len(ap))
-        for pi, s, e in zip(up, sp, ends):
-            ivs = _pair_intervals(aw[s:e], ands[s:e])
-            if ivs:
-                bucket = pix_intervals.setdefault(int(pi), [])
-                for a, b in ivs:
-                    bucket.append((a, b, p_idx))
+        p, a, b = _intervals(ap, aw, ands)
+        if len(p):
+            layers[p[np.diff(p, prepend=-1) != 0]] += 1
+            intervals.append((p, a, b, np.full_like(p, part)))
 
-    part_chars = [[" " for _ in range(cols)] for _ in range(rows)]
-    overlap_chars = [[" " for _ in range(cols)] for _ in range(rows)]
-    layer_chars = [[" " for _ in range(cols)] for _ in range(rows)]
-
-    overlap_pixels = 0
-    contact_pixels = 0
-    multi_part_pixels = 0
-    max_overlap_mm = 0.0
-    gap_samples_mm: list[float] = []
+    part_chars = np.full(rows * cols, " ")
+    overlap_chars = np.where(layers > 0, ".", " ")
+    overlap = np.zeros_like(layers, dtype=bool)
+    contact = np.zeros_like(overlap)
     pair_overlaps: dict[tuple[str, str], dict] = {}
     pair_gaps: dict[tuple[str, str], list[float]] = {}
-
+    gap_samples_mm = []
     overlap_eps = 1e-5   # 0.01 mm
     contact_tol = 2e-4   # 0.20 mm
 
-    for pi, ivs in pix_intervals.items():
-        r, c = divmod(pi, cols)
-        ivs.sort(key=lambda x: x[0])
+    if intervals:
+        p, a, b, parts = (np.concatenate(x) for x in zip(*intervals))
+        # Sort exits before entries at coincident endpoints. The sweep is
+        # linear in endpoints plus actual intersecting pairs (which must be
+        # reported even if one interval completely contains another).
+        entering = np.arange(2 * len(p)) < len(p)
+        order = np.lexsort((entering, np.r_[a, b], np.tile(p, 2)))
+        entry = entering[order]
+        ids = order % len(p)
+        pixels = p[ids]
+        first = ids[np.diff(pixels, prepend=-1) != 0]
+        symbols = np.asarray(list(PART_SYMBOLS))
+        part_chars[p[first]] = symbols[parts[first] % len(symbols)]
 
-        front_part = ivs[0][2]
-        sym = PART_SYMBOLS[front_part % len(PART_SYMBOLS)]
-        part_chars[r][c] = sym
-        overlap_chars[r][c] = "."
-        distinct_parts = {x[2] for x in ivs}
-        nl = len(distinct_parts)
-        layer_chars[r][c] = LAYER_CHARS[min(nl, len(LAYER_CHARS) - 1)]
+        # A maximal air gap is bounded by the last exit and the next entry.
+        # Skipping intervening solids would count material as air.
+        depth = np.cumsum(np.where(entry, 1, -1))
+        gap_i = np.flatnonzero((depth[:-1] == 0) & (pixels[:-1] == pixels[1:]))
+        left, right = ids[gap_i], ids[gap_i + 1]
+        other = parts[left] != parts[right]
+        left, right = left[other], right[other]
+        gaps = a[right] - b[left]
+        contact[p[left[gaps <= contact_tol]]] = True
+        gap_samples_mm = (gaps * 1000).tolist()
+        for pa, pb, gap in zip(parts[left], parts[right], gap_samples_mm):
+            key = (part_ids[min(pa, pb)], part_ids[max(pa, pb)])
+            pair_gaps.setdefault(key, []).append(gap)
 
-        if nl >= 2:
-            multi_part_pixels += 1
+        if np.any(depth > 1):
+            # For every interval the entries it overlaps form a contiguous
+            # range in start order. Emit only those pairs, in bounded batches.
+            starts = ids[entry]
+            before_exit = np.empty_like(starts)
+            before_exit[ids[~entry]] = entry.cumsum()[~entry]
+            counts = before_exit[starts] - np.arange(1, len(starts) + 1)
+            for i, offset in expanded_indices(counts, 262144):
+                left, right = starts[i], starts[i + 1 + offset]
+                ov = np.minimum(b[left], b[right]) - a[right]
+                valid = ov > overlap_eps
+                pixel = p[left[valid]]
+                overlap[pixel] = True
+                pa, pb = parts[left[valid]], parts[right[valid]]
+                for pix, u, v, mm in zip(pixel.tolist(), np.minimum(pa, pb).tolist(),
+                                         np.maximum(pa, pb).tolist(), (ov[valid] * 1000).tolist()):
+                    key = (part_ids[u], part_ids[v])
+                    rec = pair_overlaps.setdefault(key, {"pixels": 0, "max_depth_mm": 0.0,
+                                                         "last_pixel": -1})
+                    if rec["last_pixel"] != pix:
+                        rec["pixels"] += 1
+                        rec["last_pixel"] = pix
+                    rec["max_depth_mm"] = max(rec["max_depth_mm"], mm)
 
-        # Pairwise interval overlap & air gap check along this ray
-        has_overlap = False
-        has_contact = False
-        for i in range(len(ivs)):
-            a0, a1, pa = ivs[i]
-            for j in range(i + 1, len(ivs)):
-                b0, b1, pb = ivs[j]
-                if pa == pb:
-                    continue
-                pair_key = (part_ids[min(pa, pb)], part_ids[max(pa, pb)])
-                ov = min(a1, b1) - max(a0, b0)
-                if ov > overlap_eps:
-                    has_overlap = True
-                    ov_mm = ov * 1000.0
-                    max_overlap_mm = max(max_overlap_mm, ov_mm)
-                    rec = pair_overlaps.setdefault(
-                        pair_key, {"pixels": 0, "max_depth_mm": 0.0}
-                    )
-                    rec["pixels"] += 1
-                    rec["max_depth_mm"] = max(rec["max_depth_mm"], ov_mm)
-                else:
-                    gap = max(a0, b0) - min(a1, b1)
-                    if gap >= 0.0:
-                        gap_mm = gap * 1000.0
-                        gap_samples_mm.append(gap_mm)
-                        pair_gaps.setdefault(pair_key, []).append(gap_mm)
-                        if gap <= contact_tol:
-                            has_contact = True
-
-        if has_overlap:
-            overlap_pixels += 1
-            part_chars[r][c] = "!"
-            overlap_chars[r][c] = "!"
-        elif has_contact:
-            contact_pixels += 1
-            overlap_chars[r][c] = "="
+    overlap_chars[contact] = "="
+    part_chars[overlap] = overlap_chars[overlap] = "!"
+    overlap_pixels = int(overlap.sum())
+    contact_pixels = int((contact & ~overlap).sum())
+    multi_part_pixels = int((layers > 1).sum())
+    max_overlap_mm = max((v["max_depth_mm"] for v in pair_overlaps.values()), default=0.0)
 
     legend = {PART_SYMBOLS[i % len(PART_SYMBOLS)]: pid for i, pid in enumerate(part_ids)}
     legend["!"] = "3D inter-part overlap (collision)"
@@ -660,13 +598,14 @@ def scan_assembly_xray(part_meshes: Mapping[str, M.Mesh], *,
         "schema": ASSEMBLY_METHOD,
         "view": view,
         "grid": f"{cols}x{rows}",
-        "part_map": ["".join(row) for row in part_chars],
-        "overlap_map": ["".join(row) for row in overlap_chars],
-        "part_depth_layers": ["".join(row) for row in layer_chars],
+        "part_map": _text_rows(part_chars.reshape(rows, cols)),
+        "overlap_map": _text_rows(overlap_chars.reshape(rows, cols)),
+        "part_depth_layers": _ramp_lines(LAYER_CHARS, np.minimum(
+            layers.reshape(rows, cols), len(LAYER_CHARS) - 1)),
         "legend": legend,
         "pairs": pair_summary,
         "telemetry": {
-            "hit_pixels": len(pix_intervals),
+            "hit_pixels": int(np.count_nonzero(layers)),
             "multi_part_pixels": multi_part_pixels,
             "overlap_pixels": overlap_pixels,
             "contact_pixels": contact_pixels,

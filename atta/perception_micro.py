@@ -5,8 +5,8 @@ Three physical-instrument-inspired micro-scale geometry probes with ZERO
 Blender or OpenGL dependencies:
 
 1. **STM / AFM Contact Microscope** (``stm_scan``):
-   Surface-conforming geodesic polar parameterization via Discrete Exponential
-   Maps (Schmidt et al., SIGGRAPH 2006) with parallel-transported tangent
+   Surface-conforming geodesic polar parameterization via the vector heat
+   method (Sharp, Soliman & Crane, 2019) with parallel-transported tangent
    frames. Measures exact residual relief ``dh(u, v)`` (mm) against either an
    explicit ``reference_mesh`` or a zero-shrinkage implicit-Taubin / biharmonic
    baseline, plus discrete mean/Gaussian curvature ``(H, K)``, ASCII/Braille
@@ -36,7 +36,6 @@ millimetres / degrees for direct LLM consumption.
 
 from __future__ import annotations
 
-import heapq
 import math
 import tempfile
 import time
@@ -46,9 +45,11 @@ from typing import Any, Sequence
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from scipy import sparse
-from scipy.sparse.linalg import spsolve
+from scipy.sparse.linalg import LinearOperator, cg, splu
 
 from . import mesh as M
+from ._intrinsic import CotangentMesh, vector_heat_log
+from ._raster import depth_winners, expanded_indices, face_and_corner_normals
 from . import perception_xray as pxray
 from .bvh import _closest_point_on_triangles_vec, get_bvh
 from .errors import AttaError
@@ -69,15 +70,7 @@ STM_SCHEMA = "atta.perceive.micro.stm/v1"
 LASER_SCHEMA = "atta.perceive.micro.laser/v1"
 OPTICAL_SCHEMA = "atta.perceive.micro.optical/v1"
 
-_HEIGHT_RAMP = " .:-=+*#%@"
 _DIV_RAMP = "v=:-.~+*#^"
-
-_BRAILLE_BITS = (
-    (0x01, 0x08),
-    (0x02, 0x10),
-    (0x04, 0x20),
-    (0x40, 0x80),
-)
 
 _EXTRA_VIEWS = {
     "iso_back": (np.array([1.0, -1.0, -0.75]), np.array([0.0, 0.0, 1.0])),
@@ -148,28 +141,6 @@ def _tangent_basis(normal: np.ndarray,
     return e1, e2, n
 
 
-def _parallel_transport_rot(na: np.ndarray, nb: np.ndarray) -> np.ndarray:
-    """Minimal-angle 3x3 rotation matrix transporting unit normal ``na`` -> ``nb``."""
-    c = float(np.dot(na, nb))
-    if c >= 1.0 - 1e-12:
-        return np.eye(3, dtype=np.float64)
-    v = np.cross(na, nb)
-    s2 = float(np.dot(v, v))
-    if s2 < 1e-20:
-        # 180-degree opposite normals: rotate around any orthogonal axis
-        ax = np.array([1.0, 0.0, 0.0], dtype=np.float64)
-        if abs(float(np.dot(ax, na))) > 0.9:
-            ax = np.array([0.0, 1.0, 0.0], dtype=np.float64)
-        ax = _normalize(ax - float(np.dot(ax, na)) * na)
-        return 2.0 * np.outer(ax, ax) - np.eye(3, dtype=np.float64)
-    vx = np.array([
-        [0.0, -v[2], v[1]],
-        [v[2], 0.0, -v[0]],
-        [-v[1], v[0], 0.0],
-    ], dtype=np.float64)
-    return np.eye(3, dtype=np.float64) + vx + (vx @ vx) * (1.0 / (1.0 + c))
-
-
 def _face_and_vertex_normals(verts: np.ndarray,
                              faces: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute unit face normals, triangle areas (m^2), and area-weighted vertex normals."""
@@ -195,52 +166,7 @@ def _face_and_vertex_normals(verts: np.ndarray,
 def _compute_corner_normals(verts: np.ndarray, faces: np.ndarray,
                             crease_angle_deg: float = 45.0) -> np.ndarray:
     """Per-face-corner unit normals ``(F, 3, 3)`` with sharp-edge crease splitting."""
-    fn, areas, vn = _face_and_vertex_normals(verts, faces)
-    n_verts = len(verts)
-    n_faces = len(faces)
-    corner_n = vn[faces].copy()  # (F, 3, 3)
-    if n_faces == 0:
-        return corner_n
-
-    cos_thresh = math.cos(math.radians(float(crease_angle_deg)))
-    # Identify vertices where any incident face deviates significantly from smooth normal
-    f_dots = np.einsum("ij,ikj->ik", fn, corner_n)  # (F, 3)
-    sharp_mask = f_dots < cos_thresh
-    if not sharp_mask.any():
-        return corner_n
-
-    sharp_verts = np.unique(faces[sharp_mask])
-    is_sharp = np.zeros(n_verts, dtype=bool)
-    is_sharp[sharp_verts] = True
-
-    # Collect (face_idx, corner_slot, vert_idx) only for sharp vertices
-    f_sharp_mask = is_sharp[faces]
-    fi_arr, ci_arr = np.nonzero(f_sharp_mask)
-    vi_arr = faces[fi_arr, ci_arr]
-
-    order = np.argsort(vi_arr)
-    vi_s = vi_arr[order]
-    fi_s = fi_arr[order]
-    ci_s = ci_arr[order]
-
-    _, starts, counts = np.unique(vi_s, return_index=True, return_counts=True)
-    weighted_fn = fn * np.maximum(areas, 1e-18)[:, None]
-
-    for s, cnt in zip(starts.tolist(), counts.tolist()):
-        f_group = fi_s[s:s + cnt]
-        c_group = ci_s[s:s + cnt]
-        if cnt <= 1:
-            corner_n[f_group[0], c_group[0]] = fn[f_group[0]]
-            continue
-        fn_g = fn[f_group]             # (K, 3)
-        wfn_g = weighted_fn[f_group]   # (K, 3)
-        sim = (fn_g @ fn_g.T) >= cos_thresh  # (K, K)
-        acc = sim.astype(np.float64) @ wfn_g  # (K, 3)
-        acc_len = np.linalg.norm(acc, axis=1, keepdims=True)
-        acc = np.where(acc_len > 1e-18, acc / np.where(acc_len > 1e-18, acc_len, 1.0), fn_g)
-        corner_n[f_group, c_group] = acc
-
-    return corner_n
+    return face_and_corner_normals(verts, faces, crease_angle_deg)[2]
 
 
 # --------------------------------------------------------------------------- #
@@ -309,87 +235,11 @@ def compute_discrete_curvatures(mesh: M.Mesh) -> dict:
     (``H = +1/R`` for a sphere of radius ``R``, ``H = +1/(2R)`` for a cylinder).
     """
     verts, faces = _validate_mesh(mesh)
-    nv = len(verts)
-    fn, areas, vn = _face_and_vertex_normals(verts, faces)
-
-    i0, i1, i2 = faces[:, 0], faces[:, 1], faces[:, 2]
-    v0, v1, v2 = verts[i0], verts[i1], verts[i2]
-
-    e01 = v1 - v0
-    e02 = v2 - v0
-    e12 = v2 - v1
-
-    def _angle_cot(u: np.ndarray, v: np.ndarray):
-        nu = np.linalg.norm(u, axis=1)
-        nv_l = np.linalg.norm(v, axis=1)
-        denom = np.maximum(nu * nv_l, 1e-18)
-        cos_a = np.clip(np.einsum("ij,ij->i", u, v) / denom, -1.0, 1.0)
-        ang = np.arccos(cos_a)
-        sin_a = np.maximum(np.sqrt(np.maximum(1.0 - cos_a * cos_a, 0.0)), 1e-6)
-        cot = np.clip(cos_a / sin_a, -50.0, 50.0)
-        return ang, cot
-
-    ang0, cot0 = _angle_cot(e01, e02)       # opposite edge (1, 2)
-    ang1, cot1 = _angle_cot(-e01, e12)      # opposite edge (2, 0)
-    ang2, cot2 = _angle_cot(-e02, -e12)     # opposite edge (0, 1)
-
-    dual_area = np.zeros(nv, dtype=np.float64)
-    third_a = areas / 3.0
-    np.add.at(dual_area, i0, third_a)
-    np.add.at(dual_area, i1, third_a)
-    np.add.at(dual_area, i2, third_a)
-    safe_area = np.maximum(dual_area, 1e-18)
-
-    # Mean curvature vector K_vec = (1 / (2*A_i)) * sum (cot_a + cot_b) * (v_j - v_i)
-    lap = np.zeros_like(verts, dtype=np.float64)
-    # Edge (0, 1) has opposite angle 2 (cot2)
-    w01 = cot2[:, None] * e01
-    np.add.at(lap, i0, w01)
-    np.add.at(lap, i1, -w01)
-    # Edge (1, 2) has opposite angle 0 (cot0)
-    w12 = cot0[:, None] * e12
-    np.add.at(lap, i1, w12)
-    np.add.at(lap, i2, -w12)
-    # Edge (2, 0) has opposite angle 1 (cot1)
-    w20 = cot1[:, None] * (-e02)
-    np.add.at(lap, i2, w20)
-    np.add.at(lap, i0, -w20)
-
-    k_vec = lap / (2.0 * safe_area[:, None])
-    H = -0.5 * np.einsum("ij,ij->i", k_vec, vn)
-
-    # Gaussian curvature via angle defect on interior vertices
-    ang_sum = np.zeros(nv, dtype=np.float64)
-    np.add.at(ang_sum, i0, ang0)
-    np.add.at(ang_sum, i1, ang1)
-    np.add.at(ang_sum, i2, ang2)
-
-    # Detect boundary vertices (edges with count == 1)
-    edges = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]], axis=0)
-    lo = np.minimum(edges[:, 0], edges[:, 1])
-    hi = np.maximum(edges[:, 0], edges[:, 1])
-    key = lo * max(1, nv) + hi
-    _, inv, counts = np.unique(key, return_inverse=True, return_counts=True)
-    bnd_edges = edges[counts[inv] == 1]
-    is_bnd = np.zeros(nv, dtype=bool)
-    if len(bnd_edges):
-        is_bnd[bnd_edges[:, 0]] = True
-        is_bnd[bnd_edges[:, 1]] = True
-
-    K = np.where(is_bnd | (dual_area <= 1e-18), 0.0, (2.0 * math.pi - ang_sum) / safe_area)
-    return {
-        "H": H,
-        "K": K,
-        "dual_area": dual_area,
-        "vertex_normals": vn,
-        "face_normals": fn,
-        "face_areas": areas,
-        "is_boundary": is_bnd,
-    }
+    return CotangentMesh(verts, faces).curvatures()
 
 
 # --------------------------------------------------------------------------- #
-# Discrete Exponential Maps (Schmidt et al., SIGGRAPH 2006)
+# Vector heat logarithmic map
 # --------------------------------------------------------------------------- #
 
 def compute_discrete_exp_map(
@@ -404,9 +254,8 @@ def compute_discrete_exp_map(
 ) -> dict:
     """Compute Discrete Exponential Map geodesic polar coordinates ``(u, v)``.
 
-    Implements Schmidt, Grimm & Wyvill (SIGGRAPH 2006): Dijkstra geodesic
-    expansion from the surface projection of ``center`` with parallel transport
-    of the tangent frame ``(e1, e2, n0)`` across mesh edges and upwind blending.
+    Diffuse a horizontal and radial tangent field using the connection
+    Laplacian on a padded neighborhood, then integrate geodesic distance.
 
     Parameters
     ----------
@@ -441,11 +290,10 @@ def compute_discrete_exp_map(
         raise AttaError("bad_arg", "radius must be finite and > 0 (metres)",
                         path="radius", fix="pass positive radius in metres")
 
-    fn, areas, vn = _face_and_vertex_normals(verts, faces)
-
     # Auto-select center if omitted: prefer high-curvature or front-facing surface point
     if center is None:
         curv = compute_discrete_curvatures(mesh)
+        vn = curv["vertex_normals"]
         abs_h = np.abs(curv["H"])
         # Exclude extreme numerical outliers (poles)
         p99 = float(np.percentile(abs_h, 99)) if len(abs_h) else 0.0
@@ -470,14 +318,54 @@ def compute_discrete_exp_map(
             raise AttaError("bad_arg", "center must be 3 finite numbers (metres)",
                             path="center", fix="pass center=[x, y, z] in metres")
 
-    # Project seed onto nearest point on surface
-    proj = closest_points_on_mesh(seed_pt, mesh)
-    p0 = proj["point"]
-    t0 = int(proj["face_index"])
-    n0_raw = proj["normal"]
+    # Avoid a second full-mesh normal pass during projection.
+    bvh = get_bvh(mesh)
+    _, closest, tri, weights = bvh.closest_points(
+        seed_pt[None, :], return_barycentrics=True)
+    p0, t0, bary = closest[0], int(tri[0]), weights[0]
+    max_geo = r * max(float(margin), 1.05)
+    # Pad the heat domain to reduce Neumann boundary bias. Use an exact
+    # sphere test after broad-phase culling so the domain rotates with the mesh.
+    pad = max_geo * 1.5
+    cand = np.sort(bvh.query_box_triangles(p0 - pad, p0 + pad))
+    a, b, c = verts[faces[cand].T]
+    _, d2, _ = _closest_point_on_triangles_vec(np.broadcast_to(p0, a.shape), a, b, c)
+    valid = np.any(np.cross(b - a, c - a) != 0., axis=1)
+    cand = cand[(d2 <= pad * pad) & valid]
+    if not len(cand) or not np.any(cand == t0):
+        raise AttaError("bad_mesh", "Scan center projects to degenerate geometry", path="mesh")
+
+    # A second sheet inside the ROI must not enter the Poisson system.
+    ids, reverse = np.unique(faces[cand].ravel(), return_inverse=True)
+    local = reverse.reshape(-1, 3)
+    seed = np.searchsorted(ids, faces[t0])
+    graph = sparse.csr_matrix((np.ones(local.size), (local.ravel(), local[:, [1, 2, 0]].ravel())),
+                              shape=(len(ids), len(ids)))
+    count, labels = sparse.csgraph.connected_components(graph, directed=False)
+    if count > 1:
+        cand = cand[labels[local[:, 0]] == labels[seed[0]]]
+        ids, reverse = np.unique(faces[cand].ravel(), return_inverse=True)
+        local = reverse.reshape(-1, 3)
+        seed = np.searchsorted(ids, faces[t0])
+    geom = CotangentMesh(verts[ids], local)
+    # Full incident stars keep displacement normals independent of ROI cuts.
+    if center is None:
+        normals = vn[ids]
+    elif not geom.boundary.any():
+        normals = geom.vn
+    else:
+        # Only boundary vertices can be missing incident triangles.
+        normals = geom.vn.copy()
+        rim = ids[geom.boundary]
+        star = np.zeros(len(verts), dtype=bool)
+        star[rim] = True
+        star_faces = faces[star[faces].any(axis=1)]
+        ring, inverse = np.unique(star_faces.ravel(), return_inverse=True)
+        _, _, ring_normals = _face_and_vertex_normals(verts[ring], inverse.reshape(-1, 3))
+        normals[geom.boundary] = ring_normals[np.searchsorted(ring, rim)]
+    n0_raw = _normalize(bary @ normals[seed])
 
     if frame is not None:
-        e1 = _normalize(frame[0])
         e2 = _normalize(frame[1])
         n0 = _normalize(frame[2])
         # Ensure orthonormal right-handed frame
@@ -486,213 +374,17 @@ def compute_discrete_exp_map(
     else:
         e1, e2, n0 = _tangent_basis(n0_raw, up_hint=up_hint)
 
-    max_geo = r * max(float(margin), 1.05)
-
-    # Pre-select candidate faces whose AABB intersects the cube around p0
-    # Include an extra pad for large triangles straddling the ROI boundary.
-    tri_v = verts[faces]  # (F, 3, 3)
-    tri_min = tri_v.min(axis=1)
-    tri_max = tri_v.max(axis=1)
-    box_lo = p0 - max_geo * 1.15
-    box_hi = p0 + max_geo * 1.15
-    cand_f_mask = np.all(tri_max >= box_lo, axis=1) & np.all(tri_min <= box_hi, axis=1)
-    cand_f_mask[t0] = True
-    cand_f_ids = np.nonzero(cand_f_mask)[0]
-    cand_faces = faces[cand_f_ids]
-
-    # Build local adjacency list for candidate vertices
-    local_verts_global = np.unique(cand_faces.ravel())
-    g2l = {int(gv): li for li, gv in enumerate(local_verts_global.tolist())}
-    n_loc = len(local_verts_global)
-    loc_pos = verts[local_verts_global]
-    loc_vn = vn[local_verts_global].copy()
-
-    adj: list[list[tuple[int, float]]] = [[] for _ in range(n_loc)]
-    seen_edges: set[tuple[int, int]] = set()
-    for f_row in cand_faces:
-        la, lb, lc = g2l[int(f_row[0])], g2l[int(f_row[1])], g2l[int(f_row[2])]
-        for u_l, v_l in ((la, lb), (lb, lc), (lc, la)):
-            ek = (u_l, v_l) if u_l < v_l else (v_l, u_l)
-            if ek in seen_edges:
-                continue
-            seen_edges.add(ek)
-            elen = float(np.linalg.norm(loc_pos[v_l] - loc_pos[u_l]))
-            adj[u_l].append((v_l, elen))
-            adj[v_l].append((u_l, elen))
-
-    # Light normal smoothing for parallel-transport stability across steep groove walls
-    trans_n = loc_vn.copy()
-    for _ in range(max(0, int(smooth_transport_iters))):
-        nxt = trans_n.copy()
-        for li in range(n_loc):
-            nbrs = adj[li]
-            if not nbrs:
-                continue
-            acc = trans_n[li].copy()
-            for nb, _ in nbrs:
-                acc += 0.5 * trans_n[nb]
-            ln = float(np.linalg.norm(acc))
-            if ln > 1e-12:
-                nxt[li] = acc / ln
-        trans_n = nxt
-
-    # Initialize Dijkstra from vertices of seed triangle t0
-    inf = float("inf")
-    dist = np.full(n_loc, inf, dtype=np.float64)
-    settled = np.zeros(n_loc, dtype=bool)
-    parent = np.full(n_loc, -1, dtype=np.int64)
-    uv = np.zeros((n_loc, 2), dtype=np.float64)
-    t_u = np.zeros((n_loc, 3), dtype=np.float64)
-    t_v = np.zeros((n_loc, 3), dtype=np.float64)
-
-    heap: list[tuple[float, int]] = []
-    seed_local_ids: set[int] = set()
-    for gv in faces[t0].tolist():
-        li = g2l[int(gv)]
-        seed_local_ids.add(li)
-        d_vec = loc_pos[li] - p0
-        d_len = float(np.linalg.norm(d_vec))
-        du = float(np.dot(d_vec, e1))
-        dv = float(np.dot(d_vec, e2))
-        proj_len = math.hypot(du, dv)
-        if proj_len > 1e-12 and d_len > 1e-12:
-            scale = d_len / proj_len
-            uv[li, 0] = du * scale
-            uv[li, 1] = dv * scale
-        else:
-            uv[li, 0] = du
-            uv[li, 1] = dv
-        rot = _parallel_transport_rot(n0, trans_n[li])
-        t_u[li] = _normalize(rot @ e1)
-        t_v[li] = _normalize(rot @ e2)
-        dist[li] = d_len
-        heapq.heappush(heap, (d_len, li))
-
-    # Dijkstra expansion up to max_geo (+ 1-ring fringe so boundary triangles stay intact)
-    fringe_limit = max_geo
-    while heap:
-        d_cur, u_l = heapq.heappop(heap)
-        if settled[u_l]:
-            continue
-        settled[u_l] = True
-
-        # Upwind coordinate & frame update for non-seed vertices
-        if u_l not in seed_local_ids and parent[u_l] >= 0:
-            p_primary = int(parent[u_l])
-            # Collect settled upwind neighbors for Schmidt et al. (2006) blending
-            acc_u = 0.0
-            acc_v = 0.0
-            acc_w = 0.0
-            for nb, elen in adj[u_l]:
-                if not settled[nb] or dist[nb] >= d_cur - 1e-15:
-                    continue
-                delta = loc_pos[u_l] - loc_pos[nb]
-                step_u = float(np.dot(delta, t_u[nb]))
-                step_v = float(np.dot(delta, t_v[nb]))
-                plen = math.hypot(step_u, step_v)
-                if plen > 1e-12 and elen > 1e-12:
-                    sc = elen / plen
-                    step_u *= sc
-                    step_v *= sc
-                cand_u = uv[nb, 0] + step_u
-                cand_v = uv[nb, 1] + step_v
-                # Weight favors shortest-path parent strongly, smooths grid bias
-                w = 1.0 / (max(elen, 1e-9) * (1.0 + max(0.0, dist[nb] + elen - d_cur) / max(elen, 1e-9)))
-                if nb == p_primary:
-                    w *= 2.0
-                acc_u += w * cand_u
-                acc_v += w * cand_v
-                acc_w += w
-
-            if acc_w > 0.0:
-                uv[u_l, 0] = acc_u / acc_w
-                uv[u_l, 1] = acc_v / acc_w
-            else:
-                delta = loc_pos[u_l] - loc_pos[p_primary]
-                uv[u_l, 0] = uv[p_primary, 0] + float(np.dot(delta, t_u[p_primary]))
-                uv[u_l, 1] = uv[p_primary, 1] + float(np.dot(delta, t_v[p_primary]))
-
-            # Parallel transport tangent frame from primary geodesic parent
-            rot = _parallel_transport_rot(trans_n[p_primary], trans_n[u_l])
-            tu = rot @ t_u[p_primary]
-            tv = rot @ t_v[p_primary]
-            # Re-orthogonalize against vertex normal
-            nu = trans_n[u_l]
-            tu = _normalize(tu - float(np.dot(tu, nu)) * nu)
-            tv = _normalize(np.cross(nu, tu))
-            t_u[u_l] = tu
-            t_v[u_l] = tv
-
-        if d_cur > fringe_limit:
-            continue
-
-        for nb, elen in adj[u_l]:
-            if settled[nb]:
-                continue
-            nd = d_cur + elen
-            if nd < dist[nb]:
-                dist[nb] = nd
-                parent[nb] = u_l
-                heapq.heappush(heap, (nd, nb))
-
-    # Also project any unsettled 1-ring neighbor of settled vertices inside max_geo
-    # (plus seed triangle vertices for coarse faces whose corners lie outside max_geo)
-    # so triangles straddling the circular viewport have all 3 corners mapped.
-    is_seed_arr = np.zeros(n_loc, dtype=bool)
-    for si in seed_local_ids:
-        is_seed_arr[si] = True
-    inside_core = settled & ((dist <= max_geo) | is_seed_arr)
-    extra_mapped = np.zeros(n_loc, dtype=bool)
-    for u_l in np.nonzero(inside_core)[0].tolist():
-        for nb, elen in adj[u_l]:
-            if not settled[nb] and not extra_mapped[nb]:
-                delta = loc_pos[nb] - loc_pos[u_l]
-                step_u = float(np.dot(delta, t_u[u_l]))
-                step_v = float(np.dot(delta, t_v[u_l]))
-                plen = math.hypot(step_u, step_v)
-                if plen > 1e-12 and elen > 1e-12:
-                    sc = elen / plen
-                    step_u *= sc
-                    step_v *= sc
-                uv[nb, 0] = uv[u_l, 0] + step_u
-                uv[nb, 1] = uv[u_l, 1] + step_v
-                dist[nb] = dist[u_l] + elen
-                rot = _parallel_transport_rot(trans_n[u_l], trans_n[nb])
-                t_u[nb] = _normalize(rot @ t_u[u_l])
-                t_v[nb] = _normalize(np.cross(trans_n[nb], t_u[nb]))
-                extra_mapped[nb] = True
-
-    mapped = settled | extra_mapped
-    keep_loc = np.nonzero(mapped)[0]
-    old2new = np.full(n_loc, -1, dtype=np.int64)
-    old2new[keep_loc] = np.arange(len(keep_loc), dtype=np.int64)
-
-    # Filter candidate faces to those whose 3 vertices are all mapped
-    cf_loc = np.empty_like(cand_faces)
-    for k_i in range(len(cand_faces)):
-        cf_loc[k_i, 0] = g2l[int(cand_faces[k_i, 0])]
-        cf_loc[k_i, 1] = g2l[int(cand_faces[k_i, 1])]
-        cf_loc[k_i, 2] = g2l[int(cand_faces[k_i, 2])]
-    f_mapped = np.all(mapped[cf_loc], axis=1)
-    # Keep faces that have at least one vertex inside max_geo, or touch the seed triangle
-    f_near = np.any((dist[cf_loc] <= max_geo) | is_seed_arr[cf_loc], axis=1) | (cand_f_ids == t0)
-    f_keep = f_mapped & f_near
-
-    roi_face_ids = cand_f_ids[f_keep]
-    local_faces = old2new[cf_loc[f_keep]]
-
-    # Re-project transported frames onto exact vertex normals for displacement fidelity
-    kept_vn = loc_vn[keep_loc]
-    kept_tu = t_u[keep_loc]
-    kept_tv = t_v[keep_loc]
-    # Orthogonalize (kept_tu, kept_tv) against kept_vn
-    dot_un = np.einsum("ij,ij->i", kept_tu, kept_vn)[:, None]
-    kept_tu = kept_tu - dot_un * kept_vn
-    tu_len = np.linalg.norm(kept_tu, axis=1, keepdims=True)
-    kept_tu = np.where(tu_len > 1e-12, kept_tu / np.where(tu_len > 1e-12, tu_len, 1.0), kept_tu)
+    uv, dist, tangent = vector_heat_log(
+        geom, seed, bary, p0, e1, e2, n0, normals, smooth_transport_iters)
+    # Complete every triangle touching the geodesic disk. A coarse triangle
+    # can span the entire disk without having a single vertex inside it.
+    core = dist <= max_geo
+    core[seed] = True
+    keep = core[local].any(axis=1)
+    kept, reverse = np.unique(local[keep].ravel(), return_inverse=True)
+    kept_vn = normals[kept]
+    kept_tu = tangent[kept]
     kept_tv = np.cross(kept_vn, kept_tu)
-    tv_len = np.linalg.norm(kept_tv, axis=1, keepdims=True)
-    kept_tv = np.where(tv_len > 1e-12, kept_tv / np.where(tv_len > 1e-12, tv_len, 1.0), kept_tv)
 
     return {
         "center": p0,
@@ -700,14 +392,14 @@ def compute_discrete_exp_map(
         "e1": e1,
         "e2": e2,
         "radius": r,
-        "roi_vert_ids": local_verts_global[keep_loc],
-        "uv": uv[keep_loc],
-        "geo_dist": dist[keep_loc],
+        "roi_vert_ids": ids[kept],
+        "uv": uv[kept],
+        "geo_dist": dist[kept],
         "t_u": kept_tu,
         "t_v": kept_tv,
         "normals": kept_vn,
-        "roi_face_ids": roi_face_ids,
-        "local_faces": local_faces,
+        "roi_face_ids": cand[keep],
+        "local_faces": reverse.reshape(-1, 3),
     }
 
 
@@ -715,11 +407,29 @@ def compute_discrete_exp_map(
 # Zero-Shrinkage Implicit-Taubin / Biharmonic Curved Baseline
 # --------------------------------------------------------------------------- #
 
+def _pcg_columns(matrix, rhs, initial, preconditioner):
+    """Warm-start each coordinate, checking convergence before accepting it."""
+    result = np.empty_like(rhs)
+    for k in range(rhs.shape[1]):
+        # SciPy 1.10 and 1.11 accept tol, newer releases use rtol.
+        try:
+            x, info = cg(matrix, rhs[:, k], x0=initial[:, k], M=preconditioner,
+                         rtol=1e-9, atol=0., maxiter=300)
+        except TypeError:
+            x, info = cg(matrix, rhs[:, k], x0=initial[:, k], M=preconditioner,
+                         tol=1e-9, atol=0., maxiter=300)
+        if info or not np.isfinite(x).all():
+            return splu(matrix.tocsc(), options={"SymmetricMode": True}).solve(rhs)
+        result[:, k] = x
+    return result
+
+
 def _taubin_baseline_residual(
     roi_verts: np.ndarray,
     local_faces: np.ndarray,
     radius_m: float,
-    median_abs_H: float,
+    median_abs_H: float | None = None,
+    *, geometry: CotangentMesh | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute zero-shrinkage curved baseline surface & signed normal residual ``dh`` (m).
 
@@ -734,74 +444,17 @@ def _taubin_baseline_residual(
         _, _, vn = _face_and_vertex_normals(roi_verts, local_faces)
         return np.zeros(n_v, dtype=np.float64), roi_verts.copy(), vn
 
-    # Detect ROI patch boundary vertices
-    edges = np.concatenate([
-        local_faces[:, [0, 1]], local_faces[:, [1, 2]], local_faces[:, [2, 0]]
-    ], axis=0)
-    lo = np.minimum(edges[:, 0], edges[:, 1])
-    hi = np.maximum(edges[:, 0], edges[:, 1])
-    key = lo * max(1, n_v) + hi
-    _, inv, counts = np.unique(key, return_inverse=True, return_counts=True)
-    bnd_e = edges[counts[inv] == 1]
-    is_bnd = np.zeros(n_v, dtype=bool)
-    if len(bnd_e):
-        is_bnd[bnd_e[:, 0]] = True
-        is_bnd[bnd_e[:, 1]] = True
+    geometry = geometry or CotangentMesh(roi_verts, local_faces)
+    is_bnd = geometry.boundary
+    interior_ids = np.flatnonzero(~is_bnd)
+    if len(interior_ids) == 0:
+        return np.zeros(n_v), roi_verts.copy(), geometry.vn
 
-    interior_ids = np.nonzero(~is_bnd)[0]
-    if len(interior_ids) < 3:
-        # Very coarse patch (e.g., box face): explicit boundary-pinned Taubin fallback
-        v_sm = roi_verts.copy()
-        adj: list[list[int]] = [[] for _ in range(n_v)]
-        for f in local_faces:
-            a, b, c = int(f[0]), int(f[1]), int(f[2])
-            adj[a].extend([b, c])
-            adj[b].extend([a, c])
-            adj[c].extend([a, b])
-        adj = [list(set(nb)) for nb in adj]
-        for _ in range(12):
-            for lam in (0.5, -0.53):
-                nxt = v_sm.copy()
-                for vi in interior_ids.tolist():
-                    nb = adj[vi]
-                    if nb:
-                        nxt[vi] = v_sm[vi] + lam * (v_sm[nb].mean(axis=0) - v_sm[vi])
-                v_sm = nxt
-        _, _, n_sm = _face_and_vertex_normals(v_sm, local_faces)
-        dh = np.einsum("ij,ij->i", roi_verts - v_sm, n_sm)
-        return dh, v_sm, n_sm
-
-    # Build positive-weight cotangent stiffness C and barycentric dual area M
-    i0, i1, i2 = local_faces[:, 0], local_faces[:, 1], local_faces[:, 2]
-    v0, v1, v2 = roi_verts[i0], roi_verts[i1], roi_verts[i2]
-    e01, e02, e12 = v1 - v0, v2 - v0, v2 - v1
-    areas = 0.5 * np.linalg.norm(np.cross(e01, e02), axis=1)
-
-    def _safe_cot(u: np.ndarray, v: np.ndarray) -> np.ndarray:
-        nu = np.linalg.norm(u, axis=1)
-        nv_l = np.linalg.norm(v, axis=1)
-        cos_a = np.clip(np.einsum("ij,ij->i", u, v) / np.maximum(nu * nv_l, 1e-18), -1.0, 1.0)
-        sin_a = np.maximum(np.sqrt(np.maximum(1.0 - cos_a * cos_a, 0.0)), 1e-4)
-        # Positive clamped cotangent guarantees SPSD stiffness even on sliver triangles
-        return np.clip(cos_a / sin_a, 0.05, 30.0)
-
-    cot0 = _safe_cot(e01, e02)
-    cot1 = _safe_cot(-e01, e12)
-    cot2 = _safe_cot(-e02, -e12)
-
-    dual_area = np.zeros(n_v, dtype=np.float64)
-    third_a = np.maximum(areas, 1e-18) / 3.0
-    np.add.at(dual_area, i0, third_a)
-    np.add.at(dual_area, i1, third_a)
-    np.add.at(dual_area, i2, third_a)
-    dual_area = np.maximum(dual_area, 1e-18)
-
-    rows = np.concatenate([i0, i1, i1, i2, i2, i0])
-    cols = np.concatenate([i1, i0, i2, i1, i0, i2])
-    vals = -0.5 * np.concatenate([cot2, cot2, cot0, cot0, cot1, cot1])
-    C = sparse.coo_matrix((vals, (rows, cols)), shape=(n_v, n_v)).tocsr()
-    diag_c = -np.asarray(C.sum(axis=1)).ravel()
-    C = C + sparse.diags(diag_c, format="csr")
+    # Fit in local coordinates to avoid cancellation in the biharmonic RHS.
+    origin = roi_verts.mean(axis=0)
+    roi_verts = roi_verts - origin
+    C = geometry.L
+    dual_area = np.maximum(geometry.mass, 1e-18)
 
     # Biharmonic energy ONLY on interior rows (no open-boundary Laplacian leak).
     # Subtracting the robust macro mean-curvature normal g = 2*A*H_bar*n_macro
@@ -812,7 +465,7 @@ def _taubin_baseline_residual(
     B = (C_int.T @ M_int_inv @ C_int).tocsc()
 
     # Estimate robust macro mean curvature H_bar using the exact same C operator
-    _, _, vn_init = _face_and_vertex_normals(roi_verts, local_faces)
+    vn_init = geometry.vn
     cv_init = C @ roi_verts
     h_int = np.einsum("ij,ij->i", cv_init[interior_ids], vn_init[interior_ids]) / (
         2.0 * dual_area[interior_ids]
@@ -821,7 +474,8 @@ def _taubin_baseline_residual(
 
     # Smooth macro normal field across the ROI (eliminates sideways tilt inside steep grooves)
     n_smooth_sys = (sparse.diags(dual_area, format="csc") + ((0.18 * float(radius_m)) ** 2) * C.tocsc())
-    n_macro = spsolve(n_smooth_sys, dual_area[:, None] * vn_init)
+    jacobi = sparse.diags(1.0 / n_smooth_sys.diagonal())
+    n_macro = _pcg_columns(n_smooth_sys, dual_area[:, None] * vn_init, vn_init, jacobi)
     nm_len = np.linalg.norm(n_macro, axis=1, keepdims=True)
     n_macro = np.where(nm_len > 1e-12, n_macro / np.where(nm_len > 1e-12, nm_len, 1.0), vn_init)
 
@@ -832,6 +486,9 @@ def _taubin_baseline_residual(
     # Initial uniform weights (strong anchor on ROI outer boundary)
     w = np.where(is_bnd, 12.0, 1.0)
     v_sm = roi_verts.copy()
+    # Only the data diagonal changes. Its first factor is a strong SPD
+    # preconditioner for the subsequent IRLS systems, even on slivers.
+    preconditioner = None
 
     # 3 passes: curvature-preserving implicit Taubin + 2 Huber/Tukey IRLS passes
     for it in range(3):
@@ -841,10 +498,12 @@ def _taubin_baseline_residual(
         W_mat = sparse.diags(w * dual_area, format="csc")
         A_sys = W_mat + beta * B
         rhs = (w * dual_area)[:, None] * roi_verts + rhs_curv
-        v_sm = spsolve(A_sys, rhs)
-        if not np.isfinite(v_sm).all():
-            v_sm = roi_verts.copy()
-            break
+        if preconditioner is None:
+            factor = splu(A_sys, permc_spec="MMD_AT_PLUS_A", options={"SymmetricMode": True})
+            preconditioner = LinearOperator(A_sys.shape, matvec=factor.solve, dtype=float)
+            v_sm = factor.solve(rhs)
+        else:
+            v_sm = _pcg_columns(A_sys, rhs, v_sm, preconditioner)
         _, _, n_tmp = _face_and_vertex_normals(v_sm, local_faces)
         n_macro = n_tmp
         if it < 2:
@@ -858,14 +517,13 @@ def _taubin_baseline_residual(
             # Refine macro curvature estimate on inlier surround vertices
             inliers = interior_ids[robust[interior_ids] > 0.5]
             if len(inliers) >= 6:
-                h_in = np.einsum("ij,ij->i", (C @ roi_verts)[inliers], n_macro[inliers]) / (
+                h_in = np.einsum("ij,ij->i", cv_init[inliers], n_macro[inliers]) / (
                     2.0 * dual_area[inliers]
                 )
                 h_macro = float(np.median(h_in))
 
-    _, _, n_sm = _face_and_vertex_normals(v_sm, local_faces)
-    dh = np.einsum("ij,ij->i", roi_verts - v_sm, n_sm)
-    return dh, v_sm, n_sm
+    dh = np.einsum("ij,ij->i", roi_verts - v_sm, n_macro)
+    return dh, v_sm + origin, n_macro
 
 
 # --------------------------------------------------------------------------- #
@@ -925,51 +583,35 @@ def _rasterize_uv_attributes(
     r0_a, c0_a = r0[active], c0[active]
 
     chunk_pairs = 800_000
-    n_act = len(active)
-    start_t = 0
-    while start_t < n_act:
-        cum = np.cumsum(counts[start_t:])
-        cut = int(np.searchsorted(cum, chunk_pairs, side="right"))
-        end_t = start_t + max(1, cut)
+    for i, offset in expanded_indices(counts, chunk_pairs):
+        rr = r0_a[i] + offset // nc[i]
+        cc = c0_a[i] + offset % nc[i]
+        tri_ids = active[i]
+        gu = px_u[cc]
+        gv = px_v[rr]
 
-        c_sub = counts[start_t:end_t]
-        total = int(c_sub.sum())
-        if total > 0:
-            c_cum = np.cumsum(c_sub)
-            c_starts = c_cum - c_sub
-            t_local = np.repeat(np.arange(end_t - start_t, dtype=np.int64), c_sub)
-            local_idx = np.arange(total, dtype=np.int64) - np.repeat(c_starts, c_sub)
-            nc_rep = np.repeat(nc[start_t:end_t], c_sub)
-            rr = np.repeat(r0_a[start_t:end_t], c_sub) + (local_idx // nc_rep)
-            cc = np.repeat(c0_a[start_t:end_t], c_sub) + (local_idx % nc_rep)
+        inv_d = 1.0 / denom[tri_ids]
+        l0 = ((by[tri_ids] - cy[tri_ids]) * (gu - cx[tri_ids])
+              + (cx[tri_ids] - bx[tri_ids]) * (gv - cy[tri_ids])) * inv_d
+        l1 = ((cy[tri_ids] - ay[tri_ids]) * (gu - cx[tri_ids])
+              + (ax[tri_ids] - cx[tri_ids]) * (gv - cy[tri_ids])) * inv_d
+        l2 = 1.0 - l0 - l1
 
-            tri_ids = active[start_t + t_local]
-            gu = px_u[cc]
-            gv = px_v[rr]
-
-            inv_d = 1.0 / denom[tri_ids]
-            l0 = ((by[tri_ids] - cy[tri_ids]) * (gu - cx[tri_ids])
-                  + (cx[tri_ids] - bx[tri_ids]) * (gv - cy[tri_ids])) * inv_d
-            l1 = ((cy[tri_ids] - ay[tri_ids]) * (gu - cx[tri_ids])
-                  + (ax[tri_ids] - cx[tri_ids]) * (gv - cy[tri_ids])) * inv_d
-            l2 = 1.0 - l0 - l1
-
-            inside = (l0 >= -1e-7) & (l1 >= -1e-7) & (l2 >= -1e-7)
-            if inside.any():
-                r_in = rr[inside]
-                c_in = cc[inside]
-                ti_in = tri_ids[inside]
-                w0, w1, w2 = l0[inside], l1[inside], l2[inside]
-                f_in = local_faces[ti_in]
-                cov[r_in, c_in] = True
-                for g_arr, a_src in zip(grids, attr_list):
-                    vals = (
-                        w0 * a_src[f_in[:, 0]]
-                        + w1 * a_src[f_in[:, 1]]
-                        + w2 * a_src[f_in[:, 2]]
-                    )
-                    g_arr[r_in, c_in] = vals
-        start_t = end_t
+        inside = (l0 >= -1e-7) & (l1 >= -1e-7) & (l2 >= -1e-7)
+        if inside.any():
+            r_in = rr[inside]
+            c_in = cc[inside]
+            ti_in = tri_ids[inside]
+            w0, w1, w2 = l0[inside], l1[inside], l2[inside]
+            f_in = local_faces[ti_in]
+            cov[r_in, c_in] = True
+            for g_arr, a_src in zip(grids, attr_list):
+                vals = (
+                    w0 * a_src[f_in[:, 0]]
+                    + w1 * a_src[f_in[:, 1]]
+                    + w2 * a_src[f_in[:, 2]]
+                )
+                g_arr[r_in, c_in] = vals
 
     # Mask outside circular STM stage
     uu, vv = np.meshgrid(px_u, px_v)
@@ -1007,27 +649,7 @@ def _diverging_rgb(norm: np.ndarray) -> np.ndarray:
 
 
 def _render_braille_mask(bits_map: np.ndarray) -> list[str]:
-    h, w = bits_map.shape
-    out_h = (h + 3) // 4
-    out_w = (w + 1) // 2
-    lines: list[str] = []
-    for by in range(out_h):
-        row_c = []
-        for bx in range(out_w):
-            code = 0
-            for dy in range(4):
-                yy = by * 4 + dy
-                if yy >= h:
-                    continue
-                for dx in range(2):
-                    xx = bx * 2 + dx
-                    if xx >= w:
-                        continue
-                    if bits_map[yy, xx]:
-                        code |= _BRAILLE_BITS[dy][dx]
-            row_c.append(chr(0x2800 + code) if code else " ")
-        lines.append("".join(row_c))
-    return lines
+    return pxray._braille_lines(bits_map)
 
 
 def _draw_scale_bar(draw: ImageDraw.ImageDraw, width: int, height: int,
@@ -1117,10 +739,9 @@ def stm_scan(
     r_m = float(dem["radius"])
     r_mm = r_m * 1000.0
 
-    # Curvature on the ROI submesh (fast!)
-    curv_full = compute_discrete_curvatures(mesh)
-    roi_H = curv_full["H"][roi_vids]
-    roi_K = curv_full["K"][roi_vids]
+    geometry = CotangentMesh(roi_verts, local_faces)
+    curvature = geometry.curvatures()
+    roi_H, roi_K = curvature["H"], curvature["K"]
 
     # Residual relief height dh (metres)
     if reference_mesh is not None:
@@ -1129,8 +750,7 @@ def stm_scan(
         dh_m = cl["signed_distances"]
         baseline_mode = "reference_mesh"
     else:
-        med_abs_H = float(np.median(np.abs(roi_H))) if len(roi_H) else 0.0
-        dh_m, _, _ = _taubin_baseline_residual(roi_verts, local_faces, r_m, med_abs_H)
+        dh_m, _, _ = _taubin_baseline_residual(roi_verts, local_faces, r_m, geometry=geometry)
         baseline_mode = "taubin_biharmonic"
 
     dh_mm_verts = dh_m * 1000.0
@@ -1193,18 +813,10 @@ def stm_scan(
     sub_cov = cov[np.ix_(r_idx, c_idx)]
 
     span_abs = max(abs(min_rel), abs(max_rel), 1e-4)
-    ascii_lines: list[str] = []
-    n_ramp = len(_DIV_RAMP)
-    for ri in range(ascii_rows):
-        row_chars = []
-        for ci in range(ascii_cols):
-            if not sub_cov[ri, ci] or not math.isfinite(sub_h[ri, ci]):
-                row_chars.append(" ")
-            else:
-                norm = max(-1.0, min(1.0, float(sub_h[ri, ci]) / span_abs))
-                idx = int(round((norm * 0.5 + 0.5) * (n_ramp - 1)))
-                row_chars.append(_DIV_RAMP[idx])
-        ascii_lines.append("".join(row_chars))
+    valid = sub_cov & np.isfinite(sub_h)
+    value = np.clip(np.where(valid, sub_h / span_abs, 0.), -1., 1.)
+    index = np.rint((value + 1) * 0.5 * (len(_DIV_RAMP) - 1)).astype(int)
+    ascii_lines = pxray._ramp_lines(" " + _DIV_RAMP, np.where(valid, index + 1, 0))
 
     # 2x4 Unicode Braille contour map (highlights relief iso-contours & steep steps)
     filled = np.where(cov, h_grid_mm, 0.0)
@@ -1307,47 +919,14 @@ def stm_scan(
 # --------------------------------------------------------------------------- #
 
 def _chain_segments_2d(p0: np.ndarray, p1: np.ndarray,
-                       snap_tol: float) -> list[tuple[np.ndarray, bool]]:
-    """Chain oriented 2D segments into ordered polylines ``[(pts[K, 2], is_closed)]``."""
+                       edge_ids: np.ndarray) -> list[tuple[np.ndarray, bool]]:
+    """Each crossed mesh edge is one node, independent of coordinate scale."""
     if len(p0) == 0:
         return []
-    inv_tol = 1.0 / max(float(snap_tol), 1e-12)
-    q0 = np.round(p0 * inv_tol).astype(np.int64)
-    q1 = np.round(p1 * inv_tol).astype(np.int64)
-
-    # Deduplicate quantized points to node IDs
-    node_map: dict[tuple[int, int], int] = {}
-    node_sum: list[np.ndarray] = []
-    node_cnt: list[int] = []
-    directed_edges: list[tuple[int, int]] = []
-
-    def _get_node(q_xy: tuple[int, int], pt: np.ndarray) -> int:
-        nid = node_map.get(q_xy)
-        if nid is None:
-            nid = len(node_sum)
-            node_map[q_xy] = nid
-            node_sum.append(pt.copy())
-            node_cnt.append(1)
-        else:
-            node_sum[nid] += pt
-            node_cnt[nid] += 1
-        return nid
-
-    for i in range(len(p0)):
-        k0 = (int(q0[i, 0]), int(q0[i, 1]))
-        k1 = (int(q1[i, 0]), int(q1[i, 1]))
-        if k0 == k1:
-            continue
-        u = _get_node(k0, p0[i])
-        v = _get_node(k1, p1[i])
-        if u != v:
-            directed_edges.append((u, v))
-
-    if not directed_edges:
-        return []
-
-    n_nodes = len(node_sum)
-    node_pos = np.array([s / c for s, c in zip(node_sum, node_cnt)], dtype=np.float64)
+    _, first, inverse = np.unique(edge_ids.ravel(), return_index=True, return_inverse=True)
+    node_pos = np.stack((p0, p1), axis=1).reshape(-1, 2)[first]
+    directed_edges = inverse.reshape(-1, 2).tolist()
+    n_nodes = len(first)
 
     # Undirected adjacency with edge indices so both closed & open chains trace cleanly
     adj: list[list[tuple[int, int]]] = [[] for _ in range(n_nodes)]
@@ -1641,7 +1220,6 @@ def laser_profile(
     n_below = below.sum(axis=1)
     hit_f = (n_below == 1) | (n_below == 2)
 
-    fn, _, _ = _face_and_vertex_normals(verts, faces)
     if not hit_f.any():
         return {
             "ok": True,
@@ -1661,41 +1239,16 @@ def laser_profile(
         }
 
     f_sub = faces[hit_f]
-    fn_sub = fn[hit_f]
-    df_sub = df[hit_f]
-    b_sub = below[hit_f]
-
-    pts0_3d = np.empty((len(f_sub), 3), dtype=np.float64)
-    pts1_3d = np.empty((len(f_sub), 3), dtype=np.float64)
-    filled = np.zeros(len(f_sub), dtype=np.int32)
-
-    for ia, ib in ((0, 1), (1, 2), (2, 0)):
-        cross_e = b_sub[:, ia] != b_sub[:, ib]
-        if not cross_e.any():
-            continue
-        idxs = np.nonzero(cross_e)[0]
-        da = df_sub[idxs, ia]
-        db = df_sub[idxs, ib]
-        t_val = -da / np.where(np.abs(db - da) > 1e-18, db - da, 1e-18)
-        va = verts[f_sub[idxs, ia]]
-        vb = verts[f_sub[idxs, ib]]
-        p_int = va + t_val[:, None] * (vb - va)
-
-        first = filled[idxs] == 0
-        if first.any():
-            i0 = idxs[first]
-            pts0_3d[i0] = p_int[first]
-            filled[i0] = 1
-        second = ~first
-        if second.any():
-            i1 = idxs[second]
-            pts1_3d[i1] = p_int[second]
-            filled[i1] = 2
-
-    ok = filled == 2
-    p0_3d = pts0_3d[ok]
-    p1_3d = pts1_3d[ok]
-    fn_ok = fn_sub[ok]
+    va, vb, vc = verts[f_sub.T]
+    fn_ok = np.cross(vb - va, vc - va)
+    below_sub = below[hit_f]
+    fi, corner = np.nonzero(below_sub != below_sub[:, [1, 2, 0]])
+    a, b_id = f_sub[fi, corner], f_sub[fi, (corner + 1) % 3]
+    lo, hi = np.minimum(a, b_id), np.maximum(a, b_id)
+    edge_ids = (lo * len(verts) + hi).reshape(-1, 2)
+    t = d_v[lo] / (d_v[lo] - d_v[hi])
+    points = verts[lo] + t[:, None] * (verts[hi] - verts[lo])
+    p0_3d, p1_3d = points[::2], points[1::2]
 
     # Optional spherical ROI clip
     if roi_center is not None and roi_radius is not None:
@@ -1713,6 +1266,7 @@ def laser_profile(
         p0_3d = p0_3d[in_roi]
         p1_3d = p1_3d[in_roi]
         fn_ok = fn_ok[in_roi]
+        edge_ids = edge_ids[in_roi]
 
     # Project to 2D section plane (u, v) in metres
     rel0 = p0_3d - orig
@@ -1730,10 +1284,10 @@ def laser_profile(
         tmp = p0_2d[flip].copy()
         p0_2d[flip] = p1_2d[flip]
         p1_2d[flip] = tmp
+        edge_ids[flip] = edge_ids[flip, ::-1]
 
     diag = max(float(b["diag"]), 1e-6)
-    snap_tol = max(1e-7, 1e-5 * diag)
-    raw_polys = _chain_segments_2d(p0_2d, p1_2d, snap_tol=snap_tol)
+    raw_polys = _chain_segments_2d(p0_2d, p1_2d, edge_ids)
 
     min_seg_m = max(1e-6, 1e-4 * diag)
     polylines_mm: list[tuple[np.ndarray, bool]] = []
@@ -2087,52 +1641,35 @@ def _rasterize_gbuffer(
     counts = nr * nc
 
     chunk_pairs = 600_000
-    n_act = len(active)
-    start_t = 0
-    while start_t < n_act:
-        cum = np.cumsum(counts[start_t:])
-        cut = int(np.searchsorted(cum, chunk_pairs, side="right"))
-        end_t = start_t + max(1, cut)
+    keys = np.zeros(n_pix, dtype=np.uint64)
+    z_center = 0.5 * (pw.min() + pw.max())
+    for i, offset in expanded_indices(counts, chunk_pairs):
+        rr = r0[i] + offset // nc[i]
+        cc = c0[i] + offset % nc[i]
+        tri_ids = active[i]
+        gu = px_u[cc]
+        gv = px_v[rr]
 
-        c_sub = counts[start_t:end_t]
-        total = int(c_sub.sum())
-        if total > 0:
-            c_cum = np.cumsum(c_sub)
-            c_starts = c_cum - c_sub
-            t_local = np.repeat(np.arange(end_t - start_t, dtype=np.int64), c_sub)
-            local_idx = np.arange(total, dtype=np.int64) - np.repeat(c_starts, c_sub)
-            nc_rep = np.repeat(nc[start_t:end_t], c_sub)
-            rr = np.repeat(r0[start_t:end_t], c_sub) + (local_idx // nc_rep)
-            cc = np.repeat(c0[start_t:end_t], c_sub) + (local_idx % nc_rep)
+        inv_d = 1.0 / denom[tri_ids]
+        l0 = ((by[tri_ids] - cy[tri_ids]) * (gu - cx[tri_ids])
+              + (cx[tri_ids] - bx[tri_ids]) * (gv - cy[tri_ids])) * inv_d
+        l1 = ((cy[tri_ids] - ay[tri_ids]) * (gu - cx[tri_ids])
+              + (ax[tri_ids] - cx[tri_ids]) * (gv - cy[tri_ids])) * inv_d
+        l2 = 1.0 - l0 - l1
 
-            tri_ids = active[start_t + t_local]
-            gu = px_u[cc]
-            gv = px_v[rr]
-
-            inv_d = 1.0 / denom[tri_ids]
-            l0 = ((by[tri_ids] - cy[tri_ids]) * (gu - cx[tri_ids])
-                  + (cx[tri_ids] - bx[tri_ids]) * (gv - cy[tri_ids])) * inv_d
-            l1 = ((cy[tri_ids] - ay[tri_ids]) * (gu - cx[tri_ids])
-                  + (ax[tri_ids] - cx[tri_ids]) * (gv - cy[tri_ids])) * inv_d
-            l2 = 1.0 - l0 - l1
-
-            inside = (l0 >= -1e-7) & (l1 >= -1e-7) & (l2 >= -1e-7)
-            if inside.any():
-                pix = rr[inside] * w + cc[inside]
-                ti_in = tri_ids[inside]
-                w0, w1, w2 = l0[inside], l1[inside], l2[inside]
-                depth = w0 * tw[ti_in, 0] + w1 * tw[ti_in, 1] + w2 * tw[ti_in, 2]
-
-                # O(N) vectorized C-speed z-buffer resolution via np.minimum.at
-                np.minimum.at(z_buf, pix, depth)
-                win = depth <= (z_buf[pix] + 1e-13)
-                if win.any():
-                    p_win = pix[win]
-                    tri_buf[p_win] = ti_in[win].astype(np.int32)
-                    bary_buf[p_win, 0] = w0[win].astype(np.float32)
-                    bary_buf[p_win, 1] = w1[win].astype(np.float32)
-                    bary_buf[p_win, 2] = w2[win].astype(np.float32)
-        start_t = end_t
+        inside = (l0 >= -1e-7) & (l1 >= -1e-7) & (l2 >= -1e-7)
+        if inside.any():
+            pix = rr[inside] * w + cc[inside]
+            ti_in = tri_ids[inside]
+            w0, w1, w2 = l0[inside], l1[inside], l2[inside]
+            depth = (tw[ti_in, 0] + w1 * (tw[ti_in, 1] - tw[ti_in, 0])
+                     + w2 * (tw[ti_in, 2] - tw[ti_in, 0]))
+            # The scanner looks down +d, so nearer depths have larger -z.
+            win = depth_winners(keys, pix, z_center - depth)
+            dst = pix[win]
+            z_buf[dst] = depth[win]
+            tri_buf[dst] = ti_in[win]
+            bary_buf[dst] = np.column_stack((w0[win], w1[win], w2[win]))
 
     hit = tri_buf.reshape(h, w) >= 0
     return {
@@ -2360,8 +1897,7 @@ def optical_scan(
     out_dir = Path(outdir) if outdir is not None else Path(tempfile.mkdtemp(prefix="atta_optical_"))
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    fn, _, _ = _face_and_vertex_normals(verts, faces)
-    corner_normals = _compute_corner_normals(verts, faces, crease_angle_deg=crease_angle_deg)
+    fn, _, corner_normals = face_and_corner_normals(verts, faces, crease_angle_deg)
 
     # Check if mesh is closed to enable fast backface culling safely
     topo = M.topology(mesh)

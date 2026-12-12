@@ -18,6 +18,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from .. import mesh as mesh_mod
+from .._raster import depth_winners, expanded_indices, face_and_corner_normals
 from ..errors import AttaError
 
 __all__ = ["PREVIEW_MODES", "render_preview"]
@@ -78,7 +79,13 @@ def _collect_scene(mesh: mesh_mod.Mesh | None, parts) -> dict:
         offset += len(v)
         sv, _ = mesh_mod._signed_volume_and_centroid(pm)
         total_vol_m3 += abs(sv)
-        all_pos = all_pos and (sv > 0.0)
+        # Signed volume alone can be positive for an open or mixed shell.
+        if all_pos:
+            a, b = f.ravel(), f[:, [1, 2, 0]].ravel()
+            key = np.minimum(a, b) * len(v) + np.maximum(a, b)
+            _, inv, count = np.unique(key, return_inverse=True, return_counts=True)
+            balance = np.bincount(inv, weights=np.sign(a - b))
+            all_pos = bool(sv > 0 and np.all(count == 2) and not balance.any())
 
     verts, faces = np.vstack(verts_all), np.vstack(faces_all)
     lo, hi = verts.min(axis=0), verts.max(axis=0)
@@ -114,42 +121,7 @@ def _interior_edge_pairs(faces: np.ndarray, nv: int, *, manifold_only: bool = Fa
 def _face_and_corner_normals(verts: np.ndarray, faces: np.ndarray,
                              crease_angle_deg: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute unit face normals, raw cross vectors, and exact crease-split corner normals."""
-    fn_raw = np.cross(verts[faces[:, 1]] - verts[faces[:, 0]], verts[faces[:, 2]] - verts[faces[:, 0]])
-    fn_len = np.linalg.norm(fn_raw, axis=1)
-    fn = np.where((fn_len > 1e-18)[:, None], fn_raw / np.where(fn_len > 1e-18, fn_len, 1.0)[:, None], (0.0, 0.0, 1.0))
-
-    nv, nf = len(verts), len(faces)
-    if crease_angle_deg <= 0.0:
-        return fn, fn_raw, np.broadcast_to(fn[:, None, :], (nf, 3, 3)).astype(np.float32).copy()
-
-    vn = np.zeros((nv, 3), dtype=np.float64)
-    for k in range(3):
-        np.add.at(vn, faces[:, k], fn_raw)
-    corners = _unit(vn)[faces].astype(np.float32)
-    if crease_angle_deg >= 180.0 or nf <= 1:
-        return fn, fn_raw, corners
-
-    cos_t = math.cos(math.radians(float(crease_angle_deg)))
-    u, v, f0, f1 = _interior_edge_pairs(faces, nv)
-    sharp = (np.einsum("ij,ij->i", fn[f0], fn[f1]) < cos_t) if len(u) else np.empty(0, dtype=bool)
-    if not sharp.any():
-        return fn, fn_raw, corners
-
-    is_crease = np.zeros(nv, dtype=bool)
-    is_crease[np.unique(np.concatenate([u[sharp], v[sharp]]))] = True
-    c_vert = faces.ravel()
-    c_idx = np.nonzero(is_crease[c_vert])[0]
-    cv, cf, cc = c_vert[c_idx], c_idx // 3, c_idx % 3
-    ord_c = np.argsort(cv, kind="mergesort")
-    cv_s, cf_s, cc_s = cv[ord_c], cf[ord_c], cc[ord_c]
-    _, starts, counts = np.unique(cv_s, return_index=True, return_counts=True)
-    for st, ct in zip(starts, counts):
-        f_sub, c_sub = cf_s[st:st + ct], cc_s[st:st + ct]
-        fn_sub = fn[f_sub]
-        acc = ((fn_sub @ fn_sub.T) >= cos_t).astype(np.float64) @ fn_raw[f_sub]
-        al = np.linalg.norm(acc, axis=1, keepdims=True)
-        corners[f_sub, c_sub] = np.where(al > 1e-18, acc / np.where(al > 1e-18, al, 1.0), fn_sub).astype(np.float32)
-    return fn, fn_raw, corners
+    return face_and_corner_normals(verts, faces, crease_angle_deg)
 
 
 def _vertex_mean_curvature(verts: np.ndarray, faces: np.ndarray,
@@ -223,56 +195,52 @@ def _rasterize_view(
     valid = (bw > 0) & (bh > 0)
     small_idx, large_idx = np.nonzero(valid & (npix <= 64))[0], np.nonzero(valid & (npix > 64))[0]
 
-    # Tier 1: batched vectorized scatter for small triangles (<= 64 px bbox).
-    if len(small_idx):
-        zf, tf, b0f, b1f = zbuf.ravel(), tribuf.ravel(), b0buf.ravel(), b1buf.ravel()
-        for start in range(0, len(small_idx), 8192):
-            sel = small_idx[start:start + 8192]
-            counts = npix[sel]
-            total = int(counts.sum())
-            if not total:
-                continue
-            rep = np.repeat(sel, counts)
-            off = np.arange(total, dtype=np.int32) - np.repeat(np.cumsum(counts, dtype=np.int32) - counts, counts)
-            iy, ix = miny[rep] + (off // bw[rep]), minx[rep] + (off % bw[rep])
-            dx, dy, ia = (ix + 0.5) - x0[rep], (iy + 0.5) - y0[rep], inv_a[rep]
-            w1, w2 = (dx * e02y[rep] - dy * e02x[rep]) * ia, (e01x[rep] * dy - e01y[rep] * dx) * ia
-            w0 = 1.0 - w1 - w2
-            inside = (w0 >= -1e-5) & (w1 >= -1e-5) & (w2 >= -1e-5)
-            if not inside.any():
-                continue
-            rep = rep[inside]
-            fidx = (iy[inside] * width + ix[inside]).astype(np.int64)
-            w0i, w1i = w0[inside].astype(np.float32), w1[inside].astype(np.float32)
-            zi = (w0i * z0[rep] + w1i * z1[rep] + w2[inside].astype(np.float32) * z2[rep]).astype(np.float32)
-            closer = zi > zf[fidx]
-            if not closer.any():
-                continue
-            fidx, zi, rep, w0i, w1i = fidx[closer], zi[closer], rep[closer], w0i[closer], w1i[closer]
-            ord_z = np.lexsort((zi, fidx))
-            fidx = fidx[ord_z]
-            last = np.r_[fidx[:-1] != fidx[1:], True]
-            win, wf = ord_z[last], fidx[last]
-            zf[wf], tf[wf], b0f[wf], b1f[wf] = zi[win], tri_ids[rep[win]], w0i[win], w1i[win]
+    keys = np.zeros(width * height, dtype=np.uint64)
+    eps = 1e-5
 
-    # Tier 2: direct slice rasterization for large triangles (> 64 px bbox).
-    for i in large_idx:
-        ix0, ix1, iy0, iy1 = int(minx[i]), int(maxx[i]), int(miny[i]), int(maxy[i])
-        xs = np.arange(ix0, ix1, dtype=np.float64)[None, :] + 0.5 - x0[i]
-        ys = np.arange(iy0, iy1, dtype=np.float64)[:, None] + 0.5 - y0[i]
-        w1, w2 = (xs * e02y[i] - ys * e02x[i]) * inv_a[i], (e01x[i] * ys - e01y[i] * xs) * inv_a[i]
+    def scatter(rep, ix, iy):
+        dx, dy = ix + 0.5 - x0[rep], iy + 0.5 - y0[rep]
+        w1 = (dx * e02y[rep] - dy * e02x[rep]) * inv_a[rep]
+        w2 = (e01x[rep] * dy - e01y[rep] * dx) * inv_a[rep]
         w0 = 1.0 - w1 - w2
-        inside = (w0 >= -1e-5) & (w1 >= -1e-5) & (w2 >= -1e-5)
-        if not inside.any():
-            continue
-        z_tri = (w0 * z0[i] + w1 * z1[i] + w2 * z2[i]).astype(np.float32)
-        z_sl = zbuf[iy0:iy1, ix0:ix1]
-        upd = inside & (z_tri > z_sl)
-        if upd.any():
-            z_sl[upd] = z_tri[upd]
-            tribuf[iy0:iy1, ix0:ix1][upd] = tri_ids[i]
-            b0buf[iy0:iy1, ix0:ix1][upd] = w0[upd].astype(np.float32)
-            b1buf[iy0:iy1, ix0:ix1][upd] = w1[upd].astype(np.float32)
+        inside = np.flatnonzero((w0 >= -eps) & (w1 >= -eps) & (w2 >= -eps))
+        if not len(inside):
+            return
+        p = iy[inside] * width + ix[inside]
+        t = rep[inside]
+        depth = (z0[t] + w1[inside] * (z1[t] - z0[t])
+                 + w2[inside] * (z2[t] - z0[t])).astype(np.float32)
+        win = depth_winners(keys, p, depth)
+        dst = p[win]
+        zbuf.flat[dst] = depth[win]
+        tribuf.flat[dst] = tri_ids[t[win]]
+        b0buf.flat[dst] = w0[inside[win]]
+        b1buf.flat[dst] = w1[inside[win]]
+
+    # Tier 1 expands small bounding boxes directly.
+    for idx, off in expanded_indices(npix[small_idx], 262144):
+        rep = small_idx[idx]
+        scatter(rep, minx[rep] + off % bw[rep], miny[rep] + off // bw[rep])
+
+    # Tier 2 clips each scanline against the three barycentric half-spaces
+    # before expanding it into pixels, including either winding of open shells.
+    for idx, off in expanded_indices(bh[large_idx], 65536):
+        t = large_idx[idx]
+        row = miny[t] + off
+        dy = row + 0.5 - y0[t]
+        slope1, slope2 = e02y[t] * inv_a[t], -e01y[t] * inv_a[t]
+        c1, c2 = -dy * e02x[t] * inv_a[t], dy * e01x[t] * inv_a[t]
+        left, right = minx[t].astype(float), maxx[t].astype(float) - 1
+        for slope, intercept in ((slope1, c1), (slope2, c2), (-slope1 - slope2, 1 - c1 - c2)):
+            bound = x0[t] - 0.5 + np.divide(-eps - intercept, slope,
+                                            out=np.zeros_like(slope), where=slope != 0)
+            np.maximum(left, bound, out=left, where=slope > 0)
+            np.minimum(right, bound, out=right, where=slope < 0)
+            right[(slope == 0) & (intercept < -eps)] = -1
+        x_start = np.ceil(np.clip(left - 1e-9, 0, width)).astype(int)
+        count = np.maximum(0, np.floor(right + 1e-9).clip(-1, width - 1).astype(int) + 1 - x_start)
+        for line, dx in expanded_indices(count, 262144):
+            scatter(t[line], x_start[line] + dx, row[line])
 
     return {"zbuf": zbuf, "tribuf": tribuf, "b0": b0buf, "b1": b1buf, "scale": scale}
 
@@ -305,20 +273,19 @@ def _edge_darken_mask(hit: np.ndarray, zbuf: np.ndarray, ncam: np.ndarray) -> np
     edge = np.zeros((h, w), dtype=np.float32)
     if not hit.any():
         return edge
-    z_clean = np.where(hit, zbuf, 0.0).astype(np.float32)
     zv = zbuf[hit]
     dz_thresh = 0.045 * max(float(zv.max() - zv.min()), 1e-6)
-    for dy, dx in ((0, 1), (1, 0), (0, -1), (-1, 0)):
-        h_nb, z_nb, n_nb = np.zeros_like(hit), np.zeros_like(z_clean), np.zeros_like(ncam)
-        sy0, sy1, sx0, sx1 = max(0, -dy), h - max(0, dy), max(0, -dx), w - max(0, dx)
-        ty0, ty1, tx0, tx1 = max(0, dy), h - max(0, -dy), max(0, dx), w - max(0, -dx)
-        h_nb[ty0:ty1, tx0:tx1] = hit[sy0:sy1, sx0:sx1]
-        z_nb[ty0:ty1, tx0:tx1] = z_clean[sy0:sy1, sx0:sx1]
-        n_nb[ty0:ty1, tx0:tx1] = ncam[sy0:sy1, sx0:sx1]
-        both = hit & h_nb
-        edge = np.maximum(edge, np.where(hit & (~h_nb), 0.58, 0.0).astype(np.float32))
-        edge = np.maximum(edge, np.where(both & ((z_clean - z_nb) > dz_thresh), 0.42, 0.0).astype(np.float32))
-        edge = np.maximum(edge, np.where(both & (np.einsum("ijk,ijk->ij", ncam, n_nb) < 0.72), 0.24, 0.0).astype(np.float32))
+    edge[[0, -1], :] = 0.58 * hit[[0, -1], :]
+    edge[:, [0, -1]] = 0.58 * hit[:, [0, -1]]
+    # Each horizontal/vertical pair contributes to both endpoints.
+    for a, b in ((np.s_[:, :-1], np.s_[:, 1:]), (np.s_[:-1, :], np.s_[1:, :])):
+        both = hit[a] & hit[b]
+        dz = np.subtract(zbuf[a], zbuf[b], out=np.zeros_like(zbuf[a]), where=both)
+        crease = both & (np.einsum("ijk,ijk->ij", ncam[a], ncam[b]) < 0.72)
+        for src, dst, nearer in ((a, b, dz > dz_thresh), (b, a, dz < -dz_thresh)):
+            np.maximum(edge[src], 0.24, out=edge[src], where=crease)
+            np.maximum(edge[src], 0.42, out=edge[src], where=nearer)
+            edge[src][hit[src] & ~hit[dst]] = 0.58
     return edge
 
 
