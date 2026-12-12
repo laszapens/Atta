@@ -1,4 +1,4 @@
-# Atta 1.3.5beta (`gauss-core`) Python SDK Quick Reference
+# Atta 1.3.6beta (`gauss-core`) Python SDK Quick Reference
 
 > Designed for agent scripts and Python pipelines importing `atta` directly (e.g. complex multi-part assemblies, procedural sculpting, custom Blender/Cycles pipelines).
 

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Command line for Atta v1.3.5 ("gauss-core") — zero-Blender by default.
+"""Command line for Atta v1.3.6 ("gauss-core") — zero-Blender by default.
 
 Examples::
 

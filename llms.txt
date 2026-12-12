@@ -1,6 +1,6 @@
 # Atta
 
-> Atta `1.3.5beta` (`1.3.5b0`, `gauss-core`): zero-Blender, LLM-native parametric CAD & SDF sculpting kernel (`mm` + `deg`, `+Z` up, `z=0` base, blank-slate `recipes == []`).
+> Atta `1.3.6beta` (`1.3.6b0`, `gauss-core`): zero-Blender, LLM-native parametric CAD & SDF sculpting kernel (`mm` + `deg`, `+Z` up, `z=0` base, blank-slate `recipes == []`).
 
 ## Core Loop
 1. `atta_model`: Build/patch/validate Spec v3 (`kind: "graph" | "assembly"`).

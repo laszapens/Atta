@@ -46,7 +46,7 @@ from atta.agent import tools
 # ------------------------------------------------------------------ 1. Blank-Slate Invariant
 
 def test_blank_slate_kernel_invariants():
-    assert atta.__version__ == "1.3.5beta"
+    assert atta.__version__ == "1.3.6beta"
     assert len(recipes.all_recipes()) == 0
     assert len(conjure.ARCHETYPES) == 0
     assert len(conjure.STYLES) == 0
@@ -63,7 +63,7 @@ def test_blank_slate_kernel_invariants():
     assert doc["ok"] is True
     assert doc["smoke"]["closed"] is True
     cat = engine.catalog()
-    assert cat["version"] == "1.3.5beta"
+    assert cat["version"] == "1.3.6beta"
     assert cat["kernel_mode"] == "blank_slate"
     assert cat["recipes"] == []
     assert len(assembly.MATE_TYPES) == 20

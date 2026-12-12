@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Thin backwards-compatibility facade over Atta v1.3.5 (``gauss-core``).
+"""Thin backwards-compatibility facade over Atta v1.3.6 (``gauss-core``).
 
 All core geometry, verification, native export, and lightweight preview live in
 :mod:`atta.core.kernel`; all heavy capabilities live in lazy on-demand modules

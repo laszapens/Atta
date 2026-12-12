@@ -1,15 +1,15 @@
 {
   "name": "dev-atta-local",
-  "description": "Local development marketplace for the Atta 1.3.5beta (gauss-core) zero-Blender modular CAD & sculpting plugin.",
+  "description": "Local development marketplace for the Atta 1.3.6beta (gauss-core) zero-Blender modular CAD & sculpting plugin.",
   "plugins": [
     {
       "name": "atta",
       "source": "./atta",
-      "version": "1.3.5-beta.0",
-      "description": "Atta 1.3.5beta (gauss-core) zero-Blender modular parametric CAD & sculpting kernel: 4-tool progressive MCP, native GLB/3MF/STL/OBJ + analytic STEP/DXF/SVG export, zero-Blender native_numpy previews, B-Rep/SDF bevel discipline, 77 pure geometry ops, 20-mate SE(3) assembly, and 7 lazy Lego modules.",
-      "displayName": "Atta 1.3.5beta",
+      "version": "1.3.6-beta.0",
+      "description": "Atta 1.3.6beta (gauss-core) zero-Blender modular parametric CAD & sculpting kernel: 4-tool progressive MCP, native GLB/3MF/STL/OBJ + analytic STEP/DXF/SVG export, zero-Blender native_numpy previews, B-Rep/SDF bevel discipline, 77 pure geometry ops, 20-mate SE(3) assembly, and 7 lazy Lego modules.",
+      "displayName": "Atta 1.3.6beta",
       "displayName_i18n": {
-        "zh-CN": "Atta 1.3.5beta 零 Blender 模块化 CAD 内核"
+        "zh-CN": "Atta 1.3.6beta 零 Blender 模块化 CAD 内核"
       },
       "description_i18n": {
         "zh-CN": "面向 LLM 的零 Blender 模块化参数化 CAD 与雕刻内核：4 工具渐进式 MCP、原生 GLB/3MF/STL/OBJ 与 STEP/DXF/SVG 导出、原生预览渲染、B-Rep/SDF 倒角铁律与 7 个按需乐高模块。"

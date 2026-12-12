@@ -44,3 +44,9 @@ jobs:
           tests/test_agent_tools.py tests/test_agent_mcp.py
           tests/test_docs_sync.py tests/test_install.py
           tests/test_v135_gauss_core.py
+          tests/test_bvh_kernel.py tests/test_assembly_sketch_opt.py
+          tests/test_wp4_geometry.py tests/test_wp5_perception.py
+          tests/test_wp5_repair.py tests/test_solve_opt.py
+          tests/test_wp7_polish.py tests/test_wp8_interval_openvdb.py
+          tests/test_wp9_industrial_dfm.py tests/test_wp10_dag_brep.py
+          tests/test_design_stability.py

@@ -1,4 +1,4 @@
-# Atta 1.3.5beta (`gauss-core`) — Antigravity Plugin
+# Atta 1.3.6beta (`gauss-core`) — Antigravity Plugin
 
 This directory holds the Antigravity plugin manifest template (`plugin.json`).
 The installer materializes a full Antigravity plugin folder (by default

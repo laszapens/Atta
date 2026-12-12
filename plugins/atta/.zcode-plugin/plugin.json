@@ -1,7 +1,7 @@
 {
   "name": "atta",
-  "version": "1.3.5-beta.0",
-  "description": "Atta v1.3.5-beta.0 (gauss-core) — Modular zero-Blender parametric CAD & SDF sculpting kernel: 4-tool progressive MCP, native GLB/3MF/STL/OBJ + STEP/DXF/SVG export, native_numpy previews, 77 pure geometry ops, 20-mate SE(3) assembly & 7 lazy Lego modules.",
+  "version": "1.3.6-beta.0",
+  "description": "Atta v1.3.6-beta.0 (gauss-core) — Modular zero-Blender parametric CAD & SDF sculpting kernel: 4-tool progressive MCP, native GLB/3MF/STL/OBJ + STEP/DXF/SVG export, native_numpy previews, 77 pure geometry ops, 20-mate SE(3) assembly & 7 lazy Lego modules.",
   "author": {
     "name": "Atta"
   },

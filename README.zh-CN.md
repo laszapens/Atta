@@ -6,15 +6,14 @@
 
 Atta 是一个**零 Blender 依赖**、面向 LLM Agent 设计的参数化 CAD 与 SDF 雕刻内核。零件用一份声明式 JSON Spec v3 描述，Atta 在纯 Python（`numpy` / `scipy` / `manifold3d` / `trimesh`）中算出几何、做完测量与三态验收回执、原生渲染多视图诊断图，并直接导出 `.glb` / `.3mf` / `.stl` / `.obj` / `.step` / `.dxf` / `.svg_drawing` —— 全程**无需安装或启动 Blender**。
 
-**当前版本：atta-1.3.5beta（`gauss-core`）**（Python 侧 `1.3.5b0`，插件包 `1.3.5-beta.0`）。默认仅暴露 **4 个核心 MCP 工具**（`atta_model`、`atta_inspect`、`atta_deliver`、`atta_module`，约 1,000 schema token）+ **7 个按需懒加载乐高模块**（`assembly`、`solver`、`sculpt`、`perception`、`seeds`、`design`、`blender_studio`），0 个内核硬编码配方（纯白板内核），**随仓附带 52 个本地 `ATTA-SEED v1` 认证种子**，77 个纯几何算子、20 种工业装配副、21 种 2D 约束草图约束、53 种材质。**Blender 彻底降级为严格可选插件**（隔离在 `blender_studio` 懒加载模块中）。
+**当前版本：atta-1.3.6beta（`gauss-core`）**（Python 侧 `1.3.6b0`，插件包 `1.3.6-beta.0`）。默认仅暴露 **4 个核心 MCP 工具**（`atta_model`、`atta_inspect`、`atta_deliver`、`atta_module`，约 1,000 schema token）+ **7 个按需懒加载乐高模块**（`assembly`、`solver`、`sculpt`、`perception`、`seeds`、`design`、`blender_studio`），0 个内核硬编码配方（纯白板内核），**随仓附带 52 个本地 `ATTA-SEED v1` 认证种子**，77 个纯几何算子、20 种工业装配副、21 种 2D 约束草图约束、53 种材质、10 项 DFM/设计规则。**Blender 彻底降级为严格可选插件**（隔离在 `blender_studio` 懒加载模块中）。
 
-**1.3.5beta（`gauss-core`）核心升级**：
-- **零 Blender 原生导出与预览**：内置 `trimesh` 导出 `.glb`/`.stl`/`.obj` 与纯 Python `.3mf` 导出（叠加可选 `build123d` 解析式 `.step` 与 `.dxf`/`.svg_drawing` 工程图）；新增纯 NumPy + Pillow 软件光栅预览引擎（`quad` 四视图图纸、A 级 `zebra` 斑马纹、`curvature` 曲率热图、`normal`、`depth`、`matcap`，数十毫秒出图）。
-- **4 工具渐进式 MCP + 7 个按需懒加载乐高模块**：默认 `--profile core` 仅暴露 4 个工具（< 4,200 JSON 字符），冷启动零重模块泄漏，并在切换 profile（`core` | `mechanical` | `sculpt` | `studio` | `full`）或启用模块时实时推送 MCP `notifications/tools/list_changed`。
-- **禁用泛化三角网格倒角铁律（No-Mesh-Bevel）**：内核显式跳过 `finish.bevel_mm` 三角网格倒角以避免非流形破面；硬表面零件统一采用精确 B-Rep `fillet`/`chamfer`，有机/雕刻曲面采用连续 SDF 融合（`sdf_blend`、`smooth_union`、`sculpt_field`）。
-- **内核解耦与 Agent 友好发现**：将原 3,900 行 `engine.py` 单体拆分为模块化 `atta/core/` + `atta/modules/` + <300 行薄兼容门面 `engine.py`，并新增 [`llms.txt`](llms.txt)、[`SKILL.md`](SKILL.md) 及 [`atta/skills/`](atta/skills/) 下 8 份按需技能文档。
+**1.3.6beta（`gauss-core`）核心升级（WP1–WP10 底层算法全面重写）**：
+- **底层几何与求解器重构**：纯 NumPy 8-bin SAH `MeshBVH` + 二阶 Barill 快速环绕数；解析稀疏 CSR 李代数 SE(3) 雅可比与闭式运动学链（**371×**）+ 21 约束高斯-牛顿 2D 草图求解（**29×**）；Schaefer–Ju–Warren 256 构型流形 Dual Contouring（0 非流形边）+ `HalfspaceIntersection` 精确凸包偏置（**401×**）+ Schur-KKT TPMS（**17×**）；CSR 稀疏矩阵 SubD、可分离 NURBS 与 Piegl–Tiller Gordon 曲面（`9e-16 m`）；Vector Heat Method 测地线与 `uint64` 无锁零 SciPy 预览光栅器；QEM/Liepa 网格修复与解析梯度 RBF + 向量化 NSGA-II（**10.6×**）。
+- **`libfive`/`Fidget` 区间八叉树裁剪与 `OpenVDB` 窄带水平集算子（`_interval.py`、`fieldtree.py`、`sculpt.py`）**：保守区间算术两级分块裁剪（**8.57×**，裁剪 **93.99%–99.24%** 体素且网格逐字节哈希完全一致）+ Russo–Smereka 子像素 Eikonal 重初始化（梯度误差 `8.9824 -> 0.0291`）及 `morph_offset`/`open`/`close`/曲率平滑。
+- **BVH 工业级 DFM、Merkle 增量缓存与 B-Rep 工业选择器（`design.py`、`features.py`、`brep.py`）**：`printability` 悬空孤岛检测、`moldability` 双向 BVH 倒扣射线检测、`machinability` 有符号凹凸边 + 3/6 轴刀具可达性、第 10 项 `structural` 截面惯性矩/颈缩/长细比审计；`features.py` 线程安全 Merkle 增量 DAG 缓存（**5.85×–6.10×**）；`brep.py` $O(F)$ 拓扑追踪与 `concave`/`convex`/`not_on_face`/`length_min`/`length_max`/`exclude` 选择器。
 
-完整说明见 [RELEASE-1.3.5beta.md](docs/RELEASE-1.3.5beta.md)、[HANDOFF_ATTA_1.3.5BETA.md](HANDOFF_ATTA_1.3.5BETA.md) 与 [V1.3.5_ARCHITECTURE.md](docs/V1.3.5_ARCHITECTURE.md)。
+完整说明见 [RELEASE-1.3.6beta.md](docs/RELEASE-1.3.6beta.md)、[RELEASE-1.3.5beta.md](docs/RELEASE-1.3.5beta.md)、[HANDOFF_ATTA_1.3.5BETA.md](HANDOFF_ATTA_1.3.5BETA.md) 与 [V1.3.5_ARCHITECTURE.md](docs/V1.3.5_ARCHITECTURE.md)。
 
 ## 基本思路
 
@@ -174,7 +173,7 @@ python3 -m atta.agent.install zcode-plugin
 # 根据 .mcp.json.example 生成 plugins/atta/.mcp.json（本机专用，已加入 gitignore）
 ```
 
-在 ZCode 中：**插件市场 → 添加 → 添加插件市场**，粘贴本仓库的 `plugins/` 目录，再选 **个人 → dev-atta-local → Atta 1.3.5beta → 安装**。
+在 ZCode 中：**插件市场 → 添加 → 添加插件市场**，粘贴本仓库的 `plugins/` 目录，再选 **个人 → dev-atta-local → Atta 1.3.6beta → 安装**。
 
 ### HTTP 接口
 
@@ -209,7 +208,7 @@ Atta 仅在显式调用 `blender_studio` 时才会查找 `PATH` 或 `ATTA_BLENDE
 | 现象 | 原因与解决 |
 |---|---|
 | `blender_unavailable` / `blender_studio_unavailable` | 仅在显式要求 `.blend`、`studio_render=true` 或 Blender 侧 QuadriFlow 时出现。日常建模、原生预览与 `.glb`/`.3mf`/`.stl`/`.obj`/`.step`/`.dxf`/`.svg_drawing` 导出均不依赖 Blender。 |
-| `bevel_policy.action == "skipped_in_core"` | v1.3.5beta 禁用泛化三角网格 `finish.bevel_mm` 倒角。硬表面请用 B-Rep `fillet`/`chamfer`，有机形态请用 `sdf_blend`/`sculpt_field`。 |
+| `bevel_policy.action == "skipped_in_core"` | v1.3.5beta+ 禁用泛化三角网格 `finish.bevel_mm` 倒角。硬表面请用 B-Rep `fillet`/`chamfer`，有机形态请用 `sdf_blend`/`sculpt_field`。 |
 | `no_models` | 工作区里还没有模型，或 `ATTA_HOME` 指向其他目录。先执行 `atta_model`，或传入已有的 `model_id`。 |
 | `unknown_recipe` | Atta 1.3.x 白板内核的预期行为（`0` 内置配方）。请使用 `kind: "graph"`/`"assembly"`，或通过 `atta_module(action="call", module="seeds", op="sprout", args={"seed":"product.mug"})` 调用随仓 52 个认证本地种子。 |
 | `deliver` 返回 `status: "blocked"` | `verify` 未通过。按 `verify.issues` 第一条的 `fix` 修改后重建；`degraded` 需显式加 `allow_degraded=true`。 |
@@ -219,9 +218,9 @@ Atta 仅在显式调用 `blender_studio` 时才会查找 `PATH` 或 `ATTA_BLENDE
 ## 文档与历史版本
 
 - **Agent 入口**：[`llms.txt`](llms.txt) · [`SKILL.md`](SKILL.md) · [`atta/skills/`](atta/skills/)
-- **当前版本（`v1.3.5beta`）**：[`RELEASE-1.3.5beta.md`](docs/RELEASE-1.3.5beta.md) · [`HANDOFF_ATTA_1.3.5BETA.md`](HANDOFF_ATTA_1.3.5BETA.md) · [`V1.3.5_ARCHITECTURE.md`](docs/V1.3.5_ARCHITECTURE.md) · [`INSTALL_ANTIGRAVITY.md`](INSTALL_ANTIGRAVITY.md)
+- **当前版本（`v1.3.6beta`）**：[`RELEASE-1.3.6beta.md`](docs/RELEASE-1.3.6beta.md) · [`INSTALL_ANTIGRAVITY.md`](INSTALL_ANTIGRAVITY.md) · [`V1.3.5_ARCHITECTURE.md`](docs/V1.3.5_ARCHITECTURE.md)
 - **架构与规范**：[`ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`LLM_NATIVE.md`](docs/LLM_NATIVE.md) · [`INTERFACES.md`](docs/INTERFACES.md) · [`PYTHON_SDK.md`](docs/PYTHON_SDK.md) · [`SEEDS.md`](docs/SEEDS.md) · [`QUALITY.md`](docs/QUALITY.md) · [`ROADMAP.md`](docs/ROADMAP.md) · [`SHAPE_COVERAGE.md`](docs/SHAPE_COVERAGE.md)
-- **历史版本归档**：[`RELEASE-1.3.2beta.md`](docs/RELEASE-1.3.2beta.md)（[交接文档](HANDOFF_ATTA_1.3.2BETA.md)） · [`RELEASE-1.3.1beta.md`](docs/RELEASE-1.3.1beta.md)（[交接文档](HANDOFF_ATTA_1.3.1BETA.md)） · [`RELEASE-1.2.3beta.md`](docs/RELEASE-1.2.3beta.md) · [`RELEASE-1.2.2beta.md`](docs/RELEASE-1.2.2beta.md)
+- **历史版本归档**：[`RELEASE-1.3.5beta.md`](docs/RELEASE-1.3.5beta.md)（[交接文档](HANDOFF_ATTA_1.3.5BETA.md)） · [`RELEASE-1.3.2beta.md`](docs/RELEASE-1.3.2beta.md)（[交接文档](HANDOFF_ATTA_1.3.2BETA.md)） · [`RELEASE-1.3.1beta.md`](docs/RELEASE-1.3.1beta.md)（[交接文档](HANDOFF_ATTA_1.3.1BETA.md)） · [`RELEASE-1.2.3beta.md`](docs/RELEASE-1.2.3beta.md) · [`RELEASE-1.2.2beta.md`](docs/RELEASE-1.2.2beta.md)
 
 ## 目录结构
 
