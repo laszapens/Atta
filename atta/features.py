@@ -10,10 +10,15 @@ acyclic dependencies, known ops and allowed arguments.  Every failure raises
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping, MutableMapping
 import ast
+import copy
+import hashlib
 import importlib
+import json
 import math
+import sys
 import threading
 
 import numpy as np
@@ -28,6 +33,8 @@ from .mesh import Mesh
 __all__ = [
     "FEATURE_OPS",
     "evaluate",
+    "clear_dag_cache",
+    "dag_cache_stats",
     "register_op",
     "extra_ops",
     "ensure_op",
@@ -1104,6 +1111,106 @@ def _apply(op, p):
 
 # ---------------------------------------------------------------- evaluate
 
+def _canonical(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
+
+
+def _meta_content(value):
+    # A transform or concat preserves Python container types. Plain JSON
+    # would conflate tuples with lists and numeric keys with string keys.
+    if isinstance(value, dict):
+        return ["dict", [[k, _meta_content(v)] for k, v in sorted(value.items())]]
+    if isinstance(value, (list, tuple)):
+        return [type(value).__name__, [_meta_content(v) for v in value]]
+    return value
+
+
+def _mesh_digest(mesh):
+    # Mesh.hash() quantizes positions and ignores ordering. Downstream kernels
+    # can observe both, so hash exact contiguous buffers and all provenance.
+    digest = hashlib.sha256(_canonical([mesh.verts.shape, mesh.faces.shape, _meta_content(mesh.meta)]))
+    digest.update(mesh.verts)
+    digest.update(mesh.faces)
+    return digest.hexdigest()
+
+
+def _snapshot(mesh):
+    return Mesh(mesh.verts.copy(), mesh.faces.copy(), copy.deepcopy(mesh.meta))
+
+
+class _DagCache:
+    max_entries = 256
+    max_bytes = 128 * 1024 * 1024
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.entries = OrderedDict()
+        self.hits = self.misses = self.bytes = 0
+
+    def get(self, key):
+        with self.lock:
+            entry = self.entries.get(key)
+            if entry is None:
+                self.misses += 1
+                return None
+            self.entries.move_to_end(key)
+            self.hits += 1
+        # Entries are private and immutable. Copy outside the lock.
+        return _snapshot(entry[0]), entry[1]
+
+    def put(self, key, mesh, signature, providers):
+        size = mesh.verts.nbytes + mesh.faces.nbytes
+        if size > self.max_bytes:
+            return
+        snapshot = _snapshot(mesh)
+        with self.lock:
+            if key in self.entries:  # concurrent miss
+                return
+            # Keep callables alive so their ids cannot be recycled on reload.
+            self.entries[key] = snapshot, signature, providers, size
+            self.bytes += size
+            while len(self.entries) > self.max_entries or self.bytes > self.max_bytes:
+                self.bytes -= self.entries.popitem(last=False)[1][-1]
+
+
+_DAG_CACHE = _DagCache()
+
+
+def clear_dag_cache() -> None:
+    """Discard cached nodes and reset the counters."""
+    with _DAG_CACHE.lock:
+        _DAG_CACHE.entries.clear()
+        _DAG_CACHE.hits = _DAG_CACHE.misses = _DAG_CACHE.bytes = 0
+
+
+def dag_cache_stats() -> dict[str, int]:
+    """Report process-local reuse and retained vertex and triangle bytes."""
+    with _DAG_CACHE.lock:
+        return dict(hits=_DAG_CACHE.hits, misses=_DAG_CACHE.misses,
+                    entries=len(_DAG_CACHE.entries), bytes=_DAG_CACHE.bytes,
+                    max_entries=_DAG_CACHE.max_entries)
+
+
+def _providers(op):
+    """Track live dispatch targets without importing optional providers."""
+    common = (_prepare, _apply)
+    boolean = (_B.boolean, _B._run, _B.difference, _B.union)
+    if op.startswith("repeat:"):
+        return (_combine_meshes, sys.modules[Mesh.__module__].concat, *boolean)
+    if op in ("union", "difference", "intersection"):
+        return common + boolean
+    if op == "transform":
+        return common + (Mesh.transform, sys.modules[Mesh.__module__].transform)
+    if op in _LAZY_OP_PROVIDERS:
+        extra = _EXTRA_OPS.get(op)
+        module = sys.modules.get(_LAZY_OP_PROVIDERS[op][0])
+        return common + (_prepare_extra, module, extra, getattr(extra, "prepare", None),
+                         _P.cylinder, _P.box, _S.extrude, *boolean)
+    if op in ("extrude", "revolve", "sweep"):
+        return common + (getattr(_S, op), _C.eval_sketch_segments, *boolean)
+    return common + (getattr(_P, op, None), getattr(_S, op, None), getattr(_B, op, None))
+
+
 def _graph_closure(rows, index, output):
     """Validate the reachable DAG before dispatching an optional exact backend."""
     if output not in index:
@@ -1306,8 +1413,10 @@ def _combine_meshes(meshes: list[Mesh], mode: str, base_mesh: Mesh | None = None
 
 
 def evaluate(features, params=None, units="mm", output=None, *,
-             vars=None, macros=None, _prebound_meshes=None) -> Mesh:
+             vars=None, macros=None, _prebound_meshes=None, use_cache: bool = True) -> Mesh:
     """Evaluate a declarative feature DAG and return the output mesh in metres.
+
+    Set ``use_cache=False`` to bypass process-local node reuse, including macro bodies.
 
     Supports:
     * ``params`` — numeric/string/bool inputs referenced via ``{"$param": ...}`` or ``{"$expr": ...}``.
@@ -1362,6 +1471,35 @@ def evaluate(features, params=None, units="mm", output=None, *,
     memo: dict[str, Mesh | None] = dict(_prebound_meshes or {})
     state: dict[str, int] = {k: 2 for k in memo}
 
+    # Only this evaluation owns these mesh identities. Prebound meshes and
+    # macro outputs enter via their actual bytes, never a previous run's id.
+    signatures = {}
+
+    def signature(mesh):
+        if id(mesh) not in signatures:
+            signatures[id(mesh)] = _mesh_digest(mesh)
+        return signatures[id(mesh)]
+
+    def cached(op, args, inputs, compute):
+        providers = _providers(op)
+        try:
+            data = [op, scale, args, [signature(m) for m in inputs], list(map(id, providers))]
+            key = hashlib.sha256(_canonical(data)).digest()
+        except (TypeError, ValueError, OverflowError, RecursionError):
+            return compute()
+        hit = _DAG_CACHE.get(key)
+        if hit is not None:
+            result, digest = hit
+            signatures[id(result)] = digest
+            return result
+        result = compute()
+        if isinstance(result, Mesh):
+            try:
+                _DAG_CACHE.put(key, result, signature(result), providers)
+            except (TypeError, ValueError, OverflowError, RecursionError):
+                pass  # Opaque metadata must never prevent evaluation.
+        return result
+
     def _run_single(op: str, row: dict, idx: int, meshes: list, scope: dict) -> Mesh | None:
         if "when" in row and row["when"] is not None:
             if not _eval_when(row["when"], scope, "features[%d].when" % idx):
@@ -1413,7 +1551,7 @@ def evaluate(features, params=None, units="mm", output=None, *,
                 output=mdef.get("output"),
                 vars=mdef.get("vars"),
                 macros=sub_macros,
-                _prebound_meshes=prebound,
+                _prebound_meshes=prebound, use_cache=use_cache,
             )
 
         # Graceful handling of skipped (`None`) inputs in booleans & unary ops
@@ -1441,9 +1579,17 @@ def evaluate(features, params=None, units="mm", output=None, *,
         elif any(m is None for m in meshes):
             return None
 
-        try:
+        def compute():
             prepared = _prepare(op, resolved, meshes, scale, "features[%d]" % idx)
             return _apply(op, prepared)
+
+        try:
+            # Third-party registrations may be stateful. Only reuse known
+            # providers, whose random streams (if any) are seeded by args.
+            if use_cache and (op in _BUILTIN_OPS or op in _LAZY_OP_PROVIDERS):
+                return cached(op, resolved, meshes, compute)
+            signatures.clear()
+            return compute()
         except AttaError as exc:
             if exc.path and exc.path.startswith("features["):
                 raise
@@ -1545,7 +1691,15 @@ def evaluate(features, params=None, units="mm", output=None, *,
                     memo[f"{fid}[{k}]"] = item_mesh
                     if item_mesh is not None:
                         produced.append(item_mesh)
-                out = _combine_meshes(produced, combine, base_mesh=base_mesh)
+
+                def combine_items():
+                    return _combine_meshes(produced, combine, base_mesh=base_mesh)
+
+                if use_cache and produced and (base_mesh is not None or len(produced) > 1):
+                    operands = ([base_mesh] if base_mesh is not None else []) + produced
+                    out = cached("repeat:" + combine, {}, operands, combine_items)
+                else:
+                    out = combine_items()
         else:
             out = _run_single(op, row, i, meshes, base_scope)
 
@@ -1565,7 +1719,7 @@ def evaluate(features, params=None, units="mm", output=None, *,
         raise AttaError("empty_graph_output",
                         "output feature %r evaluated to empty (disabled by when/repeat)" % out_id,
                         path="output", fix="ensure output feature produces a non-empty mesh")
-    mesh = Mesh(mesh.verts.copy(), mesh.faces.copy(), dict(mesh.meta))
+    mesh = _snapshot(mesh)
     mesh.meta["features"] = list(index)
     mesh.meta["output"] = out_id
     return mesh

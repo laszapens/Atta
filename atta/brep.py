@@ -25,6 +25,7 @@ Unsupported/open ancestors and successors fail closed.
 
 from __future__ import annotations
 
+from itertools import product
 import math
 import os
 from collections.abc import Mapping
@@ -110,20 +111,10 @@ def get_face_tags(shape) -> dict | None:
     return getattr(shape, "_atta_face_tags", None)
 
 
-def _face_key(face):
-    from OCP.TopAbs import TopAbs_FORWARD
-    from OCP.TopoDS import TopoDS
-    cast_face = getattr(TopoDS, "Face_s", None) or TopoDS.Face
-    return face.wrapped.TShape(), hash(cast_face(face.wrapped.Oriented(TopAbs_FORWARD)))
-
-
 def _dedupe_faces(b, faces):
-    out, seen = [], set()
-    for f in faces:
-        ff = f if isinstance(f, b.Face) else b.Face(f)
-        if not any(ff.wrapped.IsSame(prev.wrapped) for prev in out):
-            out.append(ff)
-    return out
+    # build123d hashes the wrapped shape and compares via IsSame, including
+    # location but ignoring orientation. Dicts retain first occurrence order.
+    return list(dict.fromkeys(f if isinstance(f, b.Face) else b.Face(f) for f in faces))
 
 
 def _merged_tags(feat, path="tags"):
@@ -307,42 +298,33 @@ def _segments_wire(b, segments, plane=None):
 
 
 def _propagate_partner(b, old_shape, new_shape, tag_map, loc=None):
-    """Propagate tags across a rigid location change using OCCT IsPartner + transformed center."""
+    """Use the exact composed location, even for repeated instances of one TShape."""
     new_faces = list(new_shape.faces())
-    trsf = None
-    if loc is not None:
-        raw_loc = loc.location if hasattr(loc, "location") else loc
-        trsf = raw_loc.wrapped.Transformation()
-    from OCP.gp import gp_Pnt
     old_to_new = {}
-    for f_old in old_shape.faces():
-        partners = [f_new for f_new in new_faces if f_new.wrapped.IsPartner(f_old.wrapped)]
-        if trsf is not None and len(partners) > 1:
-            c0 = f_old.center()
-            ct = gp_Pnt(float(c0.X), float(c0.Y), float(c0.Z)).Transformed(trsf)
-            best = min(
-                partners,
-                key=lambda fn: (
-                    (float(fn.center().X) - ct.X()) ** 2
-                    + (float(fn.center().Y) - ct.Y()) ** 2
-                    + (float(fn.center().Z) - ct.Z()) ** 2
-                ),
-            )
-            old_to_new[f_old] = [best]
-        elif partners:
-            old_to_new[f_old] = partners
+    if loc is not None:
+        location = getattr(loc, "location", loc).wrapped
+        index = {face: face for face in new_faces}
+        for face in old_shape.faces():
+            match = index.get(b.Face(face.wrapped.Moved(location)))
+            if match is not None:
+                old_to_new[face] = [match]
+    else:
+        partners = _partner_index(new_faces)
+        for face in old_shape.faces():
+            old_to_new[face] = partners.get(face.wrapped.TShape(), ())
     return _remap_tag_map(b, old_shape, old_to_new, tag_map)
+
+
+def _partner_index(faces):
+    partners = {}
+    for face in faces:
+        partners.setdefault(face.wrapped.TShape(), []).append(face)
+    return partners
 
 
 def _remap_tag_map(b, old_shape, old_to_new, tag_map):
     def map_list(faces):
-        mapped = []
-        for f in faces:
-            for k_old, vals in old_to_new.items():
-                if f.wrapped.IsSame(k_old.wrapped):
-                    mapped.extend(vals)
-                    break
-        return _dedupe_faces(b, mapped)
+        return _dedupe_faces(b, (new for f in faces for new in old_to_new.get(f, ())))
 
     out_tags = {}
     for tname, flist in (tag_map.get("tags") or {}).items():
@@ -371,92 +353,103 @@ def _merge_tag_maps(b, maps):
     }
 
 
-def _propagate_history(b, inputs_with_tags, result_shape):
-    """Propagate face tags across OCCT boolean/fillet/chamfer using ShapeHistory."""
+class _FaceGrid:
+    """Lazy spatial index for rebuilt faces without an exact identity match."""
+
+    def __init__(self, faces, tolerance, bbox=False):
+        self.faces = faces
+        self.tolerance = tolerance
+        self.bbox = bbox
+        self.cells = None
+
+    def _cell(self, point):
+        return tuple(math.floor(x / self.tolerance) for x in point)
+
+    def matches(self, source, point, area, area_tol, normal=None, min_dot=0.98):
+        if self.cells is None:
+            self.cells = {}
+            for face in self.faces:
+                center = tuple(face.bounding_box().center() if self.bbox else face.center())
+                key = (face.geom_type, self._cell(center))
+                self.cells.setdefault(key, []).append((face, center))
+        # Look across cell boundaries, then apply the original tolerances.
+        cell = self._cell(point)
+        kind = source.geom_type
+        for neighbor in product(*(range(c - 1, c + 2) for c in cell)):
+            for face, center in self.cells.get((kind, neighbor), ()):
+                distance = math.dist(point, center)
+                if distance > self.tolerance or abs(face.area - area) > area_tol:
+                    continue
+                if normal is not None:
+                    dot = sum(a * b for a, b in zip(normal, face.normal_at()))
+                    if abs(dot) < min_dot:
+                        continue
+                yield distance, face
+
+
+def _propagate_history(b, inputs_with_tags, result_shape, generated_tag=None):
+    """Trace unchanged and modified faces separately from new finishing faces."""
     history = getattr(result_shape, "_history", None)
-    res_faces = list(result_shape.faces())
+    index = {f: f for f in result_shape.faces()}
+    grid = _FaceGrid(index, 1e-4)
     mapped_list = []
+    inherited = set()
     for in_shape, in_tags in inputs_with_tags:
         old_to_new = {}
-        for f_old in in_shape.faces():
-            surviving = [rf for rf in res_faces if rf.wrapped.IsSame(f_old.wrapped)]
-            if not surviving and history is not None:
-                mods = history.modified(f_old.wrapped)
-                if mods:
-                    surviving = [
-                        rf for rf in res_faces
-                        if any(rf.wrapped.IsSame(m) for m in mods)
-                    ]
-                elif not history.is_removed(f_old.wrapped):
-                    # Check geometric match if cleaned/rebuilt without explicit modified entry.
-                    c0 = tuple(f_old.center())
-                    n0 = tuple(f_old.normal_at())
-                    g0 = f_old.geom_type.name
-                    a0 = float(f_old.area)
-                    for rf in res_faces:
-                        if rf.geom_type.name == g0 and abs(float(rf.area) - a0) <= max(1e-4, 1e-3 * a0):
-                            c1 = tuple(rf.center())
-                            n1 = tuple(rf.normal_at())
-                            dist = math.sqrt(sum((a - c) ** 2 for a, c in zip(c0, c1)))
-                            dot = abs(n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2])
-                            if dist <= 1e-4 and dot > 0.999:
-                                surviving.append(rf)
+        for face in in_shape.faces():
+            if face in index:
+                surviving = [index[face]]
+            elif history is not None:
+                mods = history.modified(face.wrapped)
+                surviving = [index[m] for m in map(b.Face, mods) if m in index]
+                if not mods and not history.is_removed(face.wrapped):
+                    area = face.area
+                    surviving = [f for _, f in grid.matches(
+                        face, tuple(face.center()), area, max(1e-4, 1e-3 * area),
+                        tuple(face.normal_at()), 0.999)]
+            else:
+                continue
             if surviving:
-                old_to_new[f_old] = surviving
+                old_to_new[face] = surviving
+                inherited.update(surviving)
         mapped_list.append(_remap_tag_map(b, in_shape, old_to_new, in_tags))
-    return _merge_tag_maps(b, mapped_list)
+    result = _merge_tag_maps(b, mapped_list)
+    if generated_tag:
+        if history is None:
+            raise AttaError("brep_unsupported", "finishing history is unavailable",
+                            path="tags.generated", fix="use a backend with ShapeHistory")
+        # Includes corner patches generated from vertices as well as edge strips.
+        generated = [f for f in index if f not in inherited]
+        tags = result["tags"]
+        tags[generated_tag] = _dedupe_faces(b, tags.get(generated_tag, []) + generated)
+    return result
 
 
 def _propagate_transform(b, old_shape, new_shape, tag_map, pt_fn, dir_fn, scale=1.0):
-    """Propagate face tags across transform/mirror/pattern via IsPartner or geometry."""
     new_faces = list(new_shape.faces())
-    diag = max(float(new_shape.bounding_box().diagonal), 1.0)
-    tol = max(1e-3, 1e-3 * diag)
-    area_scale = float(scale) * float(scale)
+    tol = 1e-3 * max(float(new_shape.bounding_box().diagonal), 1.0)
+    area_scale = float(scale) ** 2
+    partners = _partner_index(new_faces) if abs(area_scale - 1.0) <= 1e-9 else {}
+    centers = _FaceGrid(new_faces, tol)
+    bounds = _FaceGrid(new_faces, tol, bbox=True)
     old_to_new = {}
-    for f_old in old_shape.faces():
-        if abs(area_scale - 1.0) <= 1e-9:
-            partners = [fn for fn in new_faces if fn.wrapped.IsPartner(f_old.wrapped)]
-            if len(partners) == 1:
-                old_to_new[f_old] = partners
-                continue
-        c_tgt = pt_fn(tuple(f_old.center()))
-        n_tgt = dir_fn(tuple(f_old.normal_at()))
-        g_old = f_old.geom_type.name
-        a_tgt = float(f_old.area) * area_scale
-        best, best_dist = None, float("inf")
-        for f_new in new_faces:
-            if f_new.geom_type.name != g_old:
-                continue
-            if abs(float(f_new.area) - a_tgt) > max(1e-3, 5e-3 * max(a_tgt, 1.0)):
-                continue
-            c1 = tuple(f_new.center())
-            n1 = tuple(f_new.normal_at())
-            dot = abs(n_tgt[0] * n1[0] + n_tgt[1] * n1[1] + n_tgt[2] * n1[2])
-            if dot < 0.98:
-                continue
-            dist = math.sqrt(sum((a - c) ** 2 for a, c in zip(c_tgt, c1)))
-            if dist <= tol and dist < best_dist:
-                best = f_new
-                best_dist = dist
+    for face in old_shape.faces():
+        same = partners.get(face.wrapped.TShape(), ())
+        if len(same) == 1:
+            old_to_new[face] = same
+            continue
+        area = face.area * area_scale
+        area_tol = 5e-3 * max(area, 1.0)
+        matches = centers.matches(face, pt_fn(tuple(face.center())), area, area_tol,
+                                  dir_fn(tuple(face.normal_at())))
+        best = min(matches, key=lambda pair: pair[0], default=None)
         if best is None:
-            # Fallback using transformed bounding box center for periodic seams (cylinder/torus).
-            bb_old = f_old.bounding_box()
-            bc_old = tuple(0.5 * (lo + hi) for lo, hi in zip(tuple(bb_old.min), tuple(bb_old.max)))
-            bc_tgt = pt_fn(bc_old)
-            for f_new in new_faces:
-                if f_new.geom_type.name != g_old:
-                    continue
-                if abs(float(f_new.area) - a_tgt) > max(1e-3, 5e-3 * max(a_tgt, 1.0)):
-                    continue
-                bb_new = f_new.bounding_box()
-                bc_new = tuple(0.5 * (lo + hi) for lo, hi in zip(tuple(bb_new.min), tuple(bb_new.max)))
-                dist = math.sqrt(sum((a - c) ** 2 for a, c in zip(bc_tgt, bc_new)))
-                if dist <= tol and dist < best_dist:
-                    best = f_new
-                    best_dist = dist
+            # A periodic seam can move the parametric center.
+            target = pt_fn(tuple(face.bounding_box().center()))
+            best = min(bounds.matches(face, target, area, area_tol),
+                       key=lambda pair: pair[0], default=None)
         if best is not None:
-            old_to_new[f_old] = [best]
+            old_to_new[face] = [best[1]]
     return _remap_tag_map(b, old_shape, old_to_new, tag_map)
 
 
@@ -607,8 +600,9 @@ def _extrude(b, args, tags_dict=None):
             prev_body = body
             body = body - (b.Pos(0, 0, -0.1 * height) * cutter)
             tag_map = _propagate_history(b, [(prev_body, tag_map)], body)
-    placed = plane * body
-    tag_map = _propagate_partner(b, body, placed, tag_map, loc=plane)
+    location = plane.location
+    placed = location * body
+    tag_map = _propagate_partner(b, body, placed, tag_map, loc=location)
     return placed, tag_map
 
 
@@ -709,11 +703,11 @@ def _pattern(b, shape, feat, in_tags=None):
                 copy_tags.append(_propagate_partner(b, shape, cshape, in_tags, loc=loc))
     out = copies[0]
     out_tags = copy_tags[0] if copy_tags else {"tags": {}, "features": {}}
-    for idx, copy in enumerate(copies[1:], start=1):
-        prev = out
-        out = out + copy
+    if len(copies) > 1:
+        # One OCCT operation and history traversal for the entire pattern.
+        out = out.fuse(*copies[1:])
         if in_tags is not None:
-            out_tags = _propagate_history(b, [(prev, out_tags), (copy, copy_tags[idx])], out)
+            out_tags = _propagate_history(b, zip(copies, copy_tags), out)
     if in_tags is not None:
         return out, out_tags
     return out
@@ -775,15 +769,22 @@ def _to_mm(op, args, factor):
         else:
             out[k] = v
     if op in CAD_OPS and isinstance(out.get("edges"), Mapping):
-        selector = dict(out["edges"])
-        if isinstance(selector.get("at"), Mapping):
-            at = dict(selector["at"])
-            if "value" in at and not isinstance(at["value"], str):
-                at["value"] = times(at["value"])
-            if "tolerance" in at:
-                at["tolerance"] = times(at["tolerance"])
-            selector["at"] = at
-        out["edges"] = selector
+        def scale_selector(raw):
+            selector = dict(raw)
+            for key in ("length_min", "length_max"):
+                if key in selector:
+                    selector[key] = _selector_number(selector[key], key) * factor
+            if isinstance(selector.get("at"), Mapping):
+                at = dict(selector["at"])
+                if "value" in at and not isinstance(at["value"], str):
+                    at["value"] = _selector_number(at["value"], "at.value", positive=False) * factor
+                if "tolerance" in at:
+                    at["tolerance"] = _selector_number(at["tolerance"], "at.tolerance") * factor
+                selector["at"] = at
+            if isinstance(selector.get("exclude"), Mapping):
+                selector["exclude"] = scale_selector(selector["exclude"])
+            return selector
+        out["edges"] = scale_selector(out["edges"])
     return out
 
 
@@ -848,13 +849,59 @@ def _resolve_faces_from_tags(b, face_tags, key, *, kind="tag"):
     return [f if isinstance(f, b.Face) else b.Face(f) for f in raw]
 
 
+def _selector_number(value, key, positive=True):
+    try:
+        if isinstance(value, (str, bool)):
+            raise ValueError
+        number = float(value)
+        if not math.isfinite(number) or (positive and number <= 0):
+            raise ValueError
+        return number
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise AttaError("bad_selector", "invalid selector dimension",
+                        path="args.edges." + key, fix="use a finite coordinate or positive length") from exc
+
+
+def _edge_adjacency(shape):
+    # Edge equality ignores orientation. Keep each face's own oriented use
+    # alongside it, including the orientation of the enclosing face and wire.
+    adjacent = {}
+    for face in shape.faces():
+        for edge in face.edges():
+            adjacent.setdefault(edge, []).append((face, edge))
+    return adjacent
+
+
+def _dihedral(b, uses):
+    """Return +1 for convex, -1 for concave, 0 for unclassified."""
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_REVERSED
+    if len(uses) != 2 or uses[0][0] == uses[1][0]:
+        return 0
+    (first, edge), (second, _) = uses
+    if BRep_Tool.Degenerated_s(edge.wrapped):
+        return 0
+    forward = _forward_edge_key(b, edge)
+    mid = forward.position_at(0.5)
+    tangent = forward.tangent_at(0.5)
+    if edge.wrapped.Orientation() == TopAbs_REVERSED:
+        tangent = -tangent
+    # N0 x T points into face 0. Its dot with N1 is negative at a
+    # convex corner, hence the reversed sign of the triple product below.
+    sine = tangent.dot(first.normal_at(mid).cross(second.normal_at(mid)))
+    if not math.isfinite(sine) or abs(sine) <= math.sin(1e-3):
+        return 0
+    return 1 if sine > 0 else -1
+
+
 def select_edges(shape, selector, face_tags=None):
     """Geometric and topological set selection in the current world frame; never edge indices."""
     import json
     b = _require()
     if face_tags is None:
         face_tags = get_face_tags(shape)
-    cond_keys = {"parallel", "kind", "at", "common_edge_of", "on_face", "from_feature"}
+    cond_keys = {"parallel", "kind", "at", "common_edge_of", "on_face", "from_feature",
+                 "concave", "convex", "length_min", "length_max", "not_on_face", "exclude"}
     allowed_keys = cond_keys | {"expect_count"}
     if selector == "all":
         options = {}
@@ -862,7 +909,7 @@ def select_edges(shape, selector, face_tags=None):
         options = dict(selector)
         unknown = set(options) - allowed_keys
         if unknown or not (set(options) & cond_keys):
-            raise AttaError("bad_selector", "selector needs parallel/kind/at/common_edge_of/on_face/from_feature, without unknown keys",
+            raise AttaError("bad_selector", "selector needs a known condition and no unknown keys",
                             path="args.edges", fix="use 'all' or {parallel:'z', expect_count:4}")
     else:
         raise AttaError("bad_selector", "edges must be 'all' or a geometric selector object",
@@ -872,6 +919,44 @@ def select_edges(shape, selector, face_tags=None):
             raise AttaError("bad_selector", "selector condition %s must not be null" % key,
                             path="args.edges." + key,
                             fix="remove the condition or supply its documented value; use 'all' explicitly")
+    for name in ("concave", "convex"):
+        if name in options and not isinstance(options[name], bool):
+            raise AttaError("bad_selector", name + " must be boolean", path="args.edges." + name,
+                            fix="use true or false")
+    concave, convex = options.get("concave"), options.get("convex")
+    if concave and convex:
+        raise AttaError("bad_selector", "conflicting dihedral conditions", path="args.edges",
+                        fix="select either convex or concave edges")
+    low = _selector_number(options["length_min"], "length_min") if "length_min" in options else 0
+    high = _selector_number(options["length_max"], "length_max") if "length_max" in options else math.inf
+    if low > high:
+        raise AttaError("bad_selector", "inverted length range", path="args.edges.length_min",
+                        fix="use length_min <= length_max")
+    excluded = set()
+    if "not_on_face" in options:
+        tags = options["not_on_face"]
+        if isinstance(tags, str):
+            tags = [tags]
+        if not isinstance(tags, list) or not tags or not all(isinstance(t, str) and t.strip() for t in tags):
+            raise AttaError("bad_selector", "invalid protected tags", path="args.edges.not_on_face",
+                            fix="supply one tag or a non-empty list of tags")
+        current_faces = set(shape.faces())
+        for tag in tags:
+            protected = _resolve_faces_from_tags(b, face_tags, tag)
+            if not protected or not current_faces.issuperset(protected):
+                raise AttaError("bad_selector", "unknown protected face %r" % tag,
+                                path="args.edges.not_on_face", fix="use an existing face tag")
+            excluded.update(_face_edge_keys(b, protected))
+    if "exclude" in options:
+        nested = options["exclude"]
+        if not isinstance(nested, Mapping) or not nested:
+            raise AttaError("bad_selector", "exclude needs a selector object",
+                            path="args.edges.exclude", fix="use a non-empty selector dict")
+        try:
+            excluded.update(select_edges(shape, nested, face_tags)[0])
+        except AttaError as exc:
+            raise AttaError("bad_selector", "invalid exclusion: " + exc.message,
+                            path="args.edges.exclude", fix=exc.fix) from exc
     parallel = options.get("parallel")
     kind = options.get("kind")
     if parallel is not None and parallel not in ("x", "y", "z"):
@@ -891,16 +976,8 @@ def select_edges(shape, selector, face_tags=None):
         if isinstance(value, str) and value in ("min", "max"):
             target = tuple(getattr(shape.bounding_box(), value))[axis]
         else:
-            try:
-                if isinstance(value, (bool, str)):
-                    raise ValueError()
-                target = float(value)
-                if not math.isfinite(target):
-                    raise ValueError()
-            except (ValueError, TypeError) as exc:
-                raise AttaError("bad_selector", "at.value must be finite or min/max",
-                                path="args.edges.at.value", fix="supply a coordinate in model units") from exc
-        tolerance = _positive(at.get("tolerance", 1e-6), "args.edges.at.tolerance")
+            target = _selector_number(value, "at.value", positive=False)
+        tolerance = _selector_number(at.get("tolerance", 1e-6), "at.tolerance")
 
     on_face_keys = None
     if "on_face" in options:
@@ -937,8 +1014,13 @@ def select_edges(shape, selector, face_tags=None):
                             path="args.edges.from_feature", fix="use from_feature='<feature_id>'")
         feat_keys = _face_edge_keys(b, _resolve_faces_from_tags(b, face_tags, fid, kind="feature"))
 
+    adjacent = _edge_adjacency(shape) if concave is not None or convex is not None else None
     selected = []
     for edge in shape.edges():
+        if edge in excluded:
+            continue
+        if (low or high != math.inf) and not low <= edge.length <= high:
+            continue
         edge_kind = edge.geom_type.name.lower()
         if kind is not None and kind != edge_kind:
             continue
@@ -960,6 +1042,11 @@ def select_edges(shape, selector, face_tags=None):
             if common_keys is not None and ek not in common_keys:
                 continue
             if feat_keys is not None and ek not in feat_keys:
+                continue
+        if adjacent is not None:
+            sign = _dihedral(b, adjacent.get(edge, ()))
+            if (not sign or (concave is not None and concave != (sign < 0))
+                    or (convex is not None and convex != (sign > 0))):
                 continue
         selected.append(edge)
     def order_key(edge):
@@ -1145,7 +1232,8 @@ def _build_graph(spec: Mapping) -> dict:
             settings.append(_mesh_settings(args))
             shape, selection = _finish_edges(inputs[0], op, args, face_tags=in_tags[0])
             selections.append({"feature": fid, **selection})
-            tag_map = _propagate_history(b, [(inputs[0], in_tags[0])], shape)
+            tag_map = _propagate_history(b, [(inputs[0], in_tags[0])], shape,
+                                         generated_tag=tags_dict.get("generated"))
         elif op == "transform":
             if not inputs:
                 raise AttaError("bad_feature", "transform needs one input",
