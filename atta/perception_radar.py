@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Omnidirectional Pulse Radar, Internal Cavity Sonar, and Adaptive Tomography.
 
-Pure NumPy/SciPy non-visual 3D perception without Blender or rtree:
+Pure NumPy non-visual 3D perception without Blender or rtree:
 
 1. **Event-Triggered Adaptive Tomography** (``adaptive_tomography``):
    Sweeps exact triangle-plane intersections along Z/X/Y to compute exact Green's
@@ -22,17 +22,14 @@ from __future__ import annotations
 
 import math
 import time
-from collections import OrderedDict
 from typing import Sequence
 
 import numpy as np
 
 from . import mesh as M
+from .bvh import MeshBVH, _BVH_CACHE, get_bvh as _get_bvh
 
 METHOD = "atta.perceive.radar/v1"
-_BVH_CACHE: "OrderedDict[tuple[str, int, int], _MeshBVH]" = OrderedDict()
-_BVH_CACHE_MAX = 8
-_BVH_LEAF_SIZE = 32
 _BVH_MIN_TRIS = 128
 
 
@@ -54,449 +51,72 @@ def _fibonacci_sphere(n: int) -> np.ndarray:
     return dirs
 
 
-def _prepare_triangles(mesh: M.Mesh):
-    verts = np.asarray(mesh.verts, dtype=np.float64)
-    faces = np.asarray(mesh.faces, dtype=np.int64)
-    if len(verts) == 0 or len(faces) == 0:
-        z3 = np.zeros((0, 3), dtype=np.float64)
-        return z3, z3, z3, z3
-    v0 = verts[faces[:, 0]]
-    v1 = verts[faces[:, 1]]
-    v2 = verts[faces[:, 2]]
-    e1 = v1 - v0
-    e2 = v2 - v0
-    fn = np.cross(e1, e2)
-    fn_len = np.linalg.norm(fn, axis=1, keepdims=True)
-    ok = fn_len[:, 0] > 1e-15
-    return v0[ok], e1[ok], e2[ok], fn[ok] / fn_len[ok]
-
-
-class _MeshBVH:
-    """Compact flat-array AABB BVH with vectorized packet traversal (pure NumPy)."""
-
-    __slots__ = ("v0", "e1", "e2", "fn", "bmin", "bmax", "left", "right",
-                 "tri_start", "tri_end", "n_tris")
-
-    def __init__(self, v0: np.ndarray, e1: np.ndarray, e2: np.ndarray, fn: np.ndarray,
-                 leaf_size: int = _BVH_LEAF_SIZE):
-        n = len(v0)
-        self.n_tris = n
-        if n == 0:
-            z3 = np.zeros((0, 3), dtype=np.float64)
-            zi = np.zeros(0, dtype=np.int32)
-            self.v0 = self.e1 = self.e2 = self.fn = z3
-            self.bmin = self.bmax = z3
-            self.left = self.right = self.tri_start = self.tri_end = zi
-            return
-
-        v1 = v0 + e1
-        v2 = v0 + e2
-        t_min = np.minimum(np.minimum(v0, v1), v2) - 1e-8
-        t_max = np.maximum(np.maximum(v0, v1), v2) + 1e-8
-        t_cent = (v0 + v1 + v2) * (1.0 / 3.0)
-
-        # Iterative top-down median-split build
-        order = np.arange(n, dtype=np.int32)
-        bmin_list: list[np.ndarray] = []
-        bmax_list: list[np.ndarray] = []
-        left_list: list[int] = []
-        right_list: list[int] = []
-        start_list: list[int] = []
-        end_list: list[int] = []
-
-        # Allocate root node 0
-        bmin_list.append(t_min.min(axis=0))
-        bmax_list.append(t_max.max(axis=0))
-        left_list.append(-1)
-        right_list.append(-1)
-        start_list.append(0)
-        end_list.append(n)
-
-        stack: list[tuple[int, int, int]] = [(0, 0, n)]
-        while stack:
-            nid, s, e = stack.pop()
-            count = e - s
-            if count <= leaf_size:
-                continue
-
-            sub = order[s:e]
-            c_sub = t_cent[sub]
-            ext = c_sub.max(axis=0) - c_sub.min(axis=0)
-            axis = int(np.argmax(ext))
-            if ext[axis] <= 1e-12:
-                # Coincident centroids: keep as leaf to avoid degenerate splits
-                continue
-
-            mid_rel = count // 2
-            part = np.argpartition(c_sub[:, axis], mid_rel)
-            order[s:e] = sub[part]
-            mid = s + mid_rel
-
-            l_sub = order[s:mid]
-            r_sub = order[mid:e]
-
-            l_id = len(bmin_list)
-            bmin_list.append(t_min[l_sub].min(axis=0))
-            bmax_list.append(t_max[l_sub].max(axis=0))
-            left_list.append(-1)
-            right_list.append(-1)
-            start_list.append(s)
-            end_list.append(mid)
-
-            r_id = len(bmin_list)
-            bmin_list.append(t_min[r_sub].min(axis=0))
-            bmax_list.append(t_max[r_sub].max(axis=0))
-            left_list.append(-1)
-            right_list.append(-1)
-            start_list.append(mid)
-            end_list.append(e)
-
-            left_list[nid] = l_id
-            right_list[nid] = r_id
-            stack.append((r_id, mid, e))
-            stack.append((l_id, s, mid))
-
-        # Reorder triangle arrays into leaf-contiguous layout for fast slicing
-        self.v0 = np.ascontiguousarray(v0[order])
-        self.e1 = np.ascontiguousarray(e1[order])
-        self.e2 = np.ascontiguousarray(e2[order])
-        self.fn = np.ascontiguousarray(fn[order])
-        self.bmin = np.asarray(bmin_list, dtype=np.float64)
-        self.bmax = np.asarray(bmax_list, dtype=np.float64)
-        self.left = np.asarray(left_list, dtype=np.int32)
-        self.right = np.asarray(right_list, dtype=np.int32)
-        self.tri_start = np.asarray(start_list, dtype=np.int32)
-        self.tri_end = np.asarray(end_list, dtype=np.int32)
-
-    def candidate_pairs(self, origins: np.ndarray, dirs: np.ndarray,
-                        t_min: float) -> tuple[np.ndarray, np.ndarray]:
-        """Wavefront level-by-level vectorized AABB traversal (pure NumPy, ~log2(N) steps)."""
-        n_rays = len(origins)
-        if n_rays == 0 or self.n_tris == 0:
-            z = np.zeros(0, dtype=np.int32)
-            return z, z
-
-        is_zero = np.abs(dirs) <= 1e-15
-        has_zero = bool(is_zero.any())
-        safe_d = np.where(is_zero, 1.0, dirs)
-        inv_d = np.where(is_zero, 0.0, 1.0 / safe_d)
-
-        bmin = self.bmin
-        bmax = self.bmax
-        left = self.left
-        right = self.right
-        tri_start = self.tri_start
-        tri_end = self.tri_end
-
-        def _filter_hits(nids: np.ndarray, rids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-            o = origins[rids]
-            id_ = inv_d[rids]
-            lo = bmin[nids]
-            hi = bmax[nids]
-            t1 = (lo - o) * id_
-            t2 = (hi - o) * id_
-            tmin_ax = np.minimum(t1, t2)
-            tmax_ax = np.maximum(t1, t2)
-            if has_zero:
-                iz = is_zero[rids]
-                inside_z = (o >= lo) & (o <= hi)
-                tmin_ax = np.where(iz, np.where(inside_z, -np.inf, np.inf), tmin_ax)
-                tmax_ax = np.where(iz, np.where(inside_z, np.inf, -np.inf), tmax_ax)
-            t_enter = np.max(tmin_ax, axis=1)
-            t_exit = np.min(tmax_ax, axis=1)
-            mask = t_exit >= np.maximum(t_enter, t_min)
-            return nids[mask], rids[mask]
-
-        cur_n = np.zeros(n_rays, dtype=np.int32)
-        cur_r = np.arange(n_rays, dtype=np.int32)
-        cur_n, cur_r = _filter_hits(cur_n, cur_r)
-
-        leaf_n_parts: list[np.ndarray] = []
-        leaf_r_parts: list[np.ndarray] = []
-
-        while len(cur_n):
-            l_children = left[cur_n]
-            is_leaf = l_children < 0
-            if is_leaf.any():
-                leaf_n_parts.append(cur_n[is_leaf])
-                leaf_r_parts.append(cur_r[is_leaf])
-            is_int = ~is_leaf
-            if not is_int.any():
-                break
-            int_n = cur_n[is_int]
-            int_r = cur_r[is_int]
-            next_n = np.concatenate([l_children[is_int], right[int_n]])
-            next_r = np.concatenate([int_r, int_r])
-            cur_n, cur_r = _filter_hits(next_n, next_r)
-
-        if not leaf_n_parts:
-            z = np.zeros(0, dtype=np.int32)
-            return z, z
-
-        leaf_n = np.concatenate(leaf_n_parts)
-        leaf_r = np.concatenate(leaf_r_parts)
-        starts = tri_start[leaf_n]
-        counts = tri_end[leaf_n] - starts
-        total = int(counts.sum())
-        if total == 0:
-            z = np.zeros(0, dtype=np.int32)
-            return z, z
-
-        # Vectorized expansion of variable-length [start, start + count) ranges
-        cand_r = np.repeat(leaf_r, counts)
-        cum = np.cumsum(counts, dtype=np.int32)
-        offsets = np.arange(total, dtype=np.int32) - np.repeat(cum - counts, counts)
-        cand_t = np.repeat(starts, counts) + offsets
-        return cand_r, cand_t
-
-
-def _get_bvh(mesh: M.Mesh) -> _MeshBVH:
-    key = (mesh.hash(), len(mesh.verts), len(mesh.faces))
-    cached = _BVH_CACHE.get(key)
-    if cached is not None:
-        _BVH_CACHE.move_to_end(key)
-        return cached
-    v0, e1, e2, fn = _prepare_triangles(mesh)
-    bvh = _MeshBVH(v0, e1, e2, fn)
-    _BVH_CACHE[key] = bvh
-    if len(_BVH_CACHE) > _BVH_CACHE_MAX:
-        _BVH_CACHE.popitem(last=False)
-    return bvh
-
-
-def _moller_trumbore_pairs(
-    origins: np.ndarray, dirs: np.ndarray,
-    v0: np.ndarray, e1: np.ndarray, e2: np.ndarray, fn: np.ndarray,
-    r_idx: np.ndarray, t_idx: np.ndarray,
-    t_min: float, results: list[list[tuple[float, float]]],
-    pair_chunk: int = 262144,
-) -> None:
-    """Exact vectorized Möller-Trumbore intersection on candidate ``(ray, tri)`` pairs."""
-    n_pairs = len(r_idx)
-    eps = 1e-10
-    for s in range(0, n_pairs, pair_chunk):
-        e = min(n_pairs, s + pair_chunk)
-        ri = r_idx[s:e]
-        ti = t_idx[s:e]
-
-        o_p = origins[ri]
-        d_p = dirs[ri]
-        v0_p = v0[ti]
-        e1_p = e1[ti]
-        e2_p = e2[ti]
-
-        h = np.cross(d_p, e2_p)
-        a = np.einsum("ij,ij->i", e1_p, h)
-        valid = np.abs(a) > eps
-        if not valid.any():
-            continue
-
-        ri, ti = ri[valid], ti[valid]
-        o_p, d_p = o_p[valid], d_p[valid]
-        v0_p, e1_p, e2_p = v0_p[valid], e1_p[valid], e2_p[valid]
-        h, a = h[valid], a[valid]
-
-        f = 1.0 / a
-        sv = o_p - v0_p
-        u = f * np.einsum("ij,ij->i", sv, h)
-        ok_u = (u >= -1e-7) & (u <= 1.0 + 1e-7)
-        if not ok_u.any():
-            continue
-
-        ri, ti = ri[ok_u], ti[ok_u]
-        d_p, e1_p, e2_p = d_p[ok_u], e1_p[ok_u], e2_p[ok_u]
-        sv, f, u = sv[ok_u], f[ok_u], u[ok_u]
-
-        q = np.cross(sv, e1_p)
-        v = f * np.einsum("ij,ij->i", d_p, q)
-        ok_v = (v >= -1e-7) & (u + v <= 1.0 + 1e-7)
-        if not ok_v.any():
-            continue
-
-        ri, ti = ri[ok_v], ti[ok_v]
-        d_p, e2_p, q, f = d_p[ok_v], e2_p[ok_v], q[ok_v], f[ok_v]
-
-        t = f * np.einsum("ij,ij->i", e2_p, q)
-        ok_t = t >= t_min
-        if not ok_t.any():
-            continue
-
-        ri = ri[ok_t]
-        ti = ti[ok_t]
-        t_hit = t[ok_t]
-        nd_hit = np.einsum("ij,ij->i", fn[ti], d_p[ok_t])
-
-        for r_val, tv_val, nd_val in zip(ri.tolist(), t_hit.tolist(), nd_hit.tolist()):
-            results[r_val].append((tv_val, nd_val))
-
-
 def raycast_multi_hits(mesh: M.Mesh, origins: np.ndarray, dirs: np.ndarray, *,
                        t_min: float = 1e-6, chunk_tris: int = 2048):
-    """Pure-NumPy BVH-accelerated Möller-Trumbore multi-hit raycaster.
-
-    Returns per-ray sorted lists of ``(t, nd)`` where ``nd = dot(face_normal, dir)``.
-    """
-    origins = np.asarray(origins, dtype=np.float64)
-    dirs = np.asarray(dirs, dtype=np.float64)
-    n_rays = len(origins)
-    results: list[list[tuple[float, float]]] = [[] for _ in range(n_rays)]
-    if n_rays == 0 or len(mesh.verts) == 0 or len(mesh.faces) == 0:
-        return results
-
-    if len(mesh.faces) >= _BVH_MIN_TRIS:
-        bvh = _get_bvh(mesh)
-        if bvh.n_tris == 0:
-            return results
-        r_idx, t_idx = bvh.candidate_pairs(origins, dirs, t_min)
-        if len(r_idx):
-            _moller_trumbore_pairs(
-                origins, dirs, bvh.v0, bvh.e1, bvh.e2, bvh.fn,
-                r_idx, t_idx, t_min, results,
-            )
+    """Sorted (t, normal dot direction) echoes, grouped by ray."""
+    # A single leaf keeps the small-mesh/reference path exhaustive. The
+    # kernel chunks its Cartesian product just like other leaf packets.
+    if len(mesh.faces) < _BVH_MIN_TRIS:
+        tree = MeshBVH(mesh, leaf_size=max(1, len(mesh.faces)))
     else:
-        v0, e1, e2, fn = _prepare_triangles(mesh)
-        n_tris = len(v0)
-        if n_tris == 0:
-            return results
-        t_v1 = v0 + e1
-        t_v2 = v0 + e2
-        t_min_bb = np.minimum(np.minimum(v0, t_v1), t_v2)
-        t_max_bb = np.maximum(np.maximum(v0, t_v1), t_v2)
-        t_center = 0.5 * (t_min_bb + t_max_bb)
-        t_rad2 = np.sum((t_max_bb - t_center) ** 2, axis=1) + 1e-12
-        for s in range(0, n_tris, chunk_tris):
-            e = min(n_tris, s + chunk_tris)
-            oc = t_center[None, s:e, :] - origins[:, None, :]
-            proj = np.einsum("ijk,ik->ij", oc, dirs)
-            proj_clamped = np.maximum(proj, 0.0)
-            d2 = np.sum(oc * oc, axis=2) - proj_clamped * proj_clamped
-            r_idx, t_rel = np.nonzero(d2 <= t_rad2[None, s:e])
-            if len(r_idx):
-                _moller_trumbore_pairs(
-                    origins, dirs, v0, e1, e2, fn,
-                    r_idx.astype(np.int32), (t_rel + s).astype(np.int32),
-                    t_min, results,
-                )
-
-    # Sort & deduplicate grazing edge ties per ray
-    eps_t = 1e-6
-    for i in range(n_rays):
-        hits = results[i]
-        if not hits:
-            continue
-        hits.sort(key=lambda x: x[0])
-        cleaned = []
-        for h in hits:
-            if cleaned and abs(h[0] - cleaned[-1][0]) < eps_t and (h[1] * cleaned[-1][1] > 0):
-                continue
-            cleaned.append(h)
-        results[i] = cleaned
-    return results
+        tree = _get_bvh(mesh)
+    ids, t, nd = tree.raycast_all(origins, dirs, t_min, dedup_tol=1e-6)
+    offsets = np.cumsum(np.bincount(ids, minlength=len(origins)))
+    hits = list(zip(t.tolist(), nd.tolist()))
+    return [hits[a:b] for a, b in zip(np.r_[0, offsets[:-1]], offsets)]
 
 
 # ------------------------------------------------------ 1. Adaptive Tomography
 
-def _slice_area_and_loops(verts: np.ndarray, faces: np.ndarray, fn: np.ndarray,
+def _slice_area_and_loops(verts: np.ndarray, faces: np.ndarray, fn: np.ndarray | None,
                           axis_idx: int, coord: float) -> tuple[float, int]:
-    """Exact cross-section area (m^2) via Green's theorem + closed loop count."""
-    u_idx, v_idx = [i for i in range(3) if i != axis_idx]
+    """Signed Green integral and topological loops on a half-open plane cut.
+
+    Each oriented triangle has exactly one rising and one falling crossing.
+    This determines segment orientation directly from winding, including the
+    reversed walls of a cavity. The fn argument is retained for callers.
+    """
+    if not len(faces):
+        return 0.0, 0
     z = verts[:, axis_idx]
-    zf = z[faces]  # (F, 3)
-    below = zf < coord
-    n_below = below.sum(axis=1)
-    # Intersecting triangles have 1 or 2 vertices strictly below plane
-    mask = (n_below == 1) | (n_below == 2)
-    if not mask.any():
+    below = z[faces] < coord
+    nxt = below[:, [1, 2, 0]]
+    rows, up = np.nonzero(below & ~nxt)
+    if not len(rows):
         return 0.0, 0
+    _, down = np.nonzero(~below & nxt)
+    # Always interpolate in vertex ID order. A point on a shared edge has
+    # identical coordinates in both incident faces, including at a vertex.
+    cols = np.column_stack((up, down))
+    a = faces[rows[:, None], cols]
+    b = faces[rows[:, None], (cols + 1) % 3]
+    lo, hi = np.minimum(a, b), np.maximum(a, b)
+    edge_ids = lo * len(verts) + hi
+    t = (coord - z[lo]) / (z[hi] - z[lo])
+    u, v = [i for i in range(3) if i != axis_idx]
+    origin = verts[lo[0, 0]]
+    xy = []
+    for axis in (u, v):
+        start = verts[lo, axis]
+        xy.append((start - origin[axis]) + t * (verts[hi, axis] - start))
+    x, y = xy
+    cross = x[:, 0] * y[:, 1] - x[:, 1] * y[:, 0]
 
-    f_sub = faces[mask]
-    fn_sub = fn[mask]
-    zf_sub = zf[mask]
-    b_sub = below[mask]
-
-    # Collect the 2 intersection points per triangle
-    # Edges: (0,1), (1,2), (2,0)
-    e_pairs = ((0, 1), (1, 2), (2, 0))
-    pts0 = np.empty((len(f_sub), 2), dtype=np.float64)
-    pts1 = np.empty((len(f_sub), 2), dtype=np.float64)
-    filled = np.zeros(len(f_sub), dtype=np.int32)
-
-    for ia, ib in e_pairs:
-        cross_e = b_sub[:, ia] != b_sub[:, ib]
-        if not cross_e.any():
-            continue
-        idxs = np.nonzero(cross_e)[0]
-        za = zf_sub[idxs, ia]
-        zb = zf_sub[idxs, ib]
-        t = (coord - za) / np.where(np.abs(zb - za) > 1e-15, zb - za, 1e-15)
-        va = verts[f_sub[idxs, ia]]
-        vb = verts[f_sub[idxs, ib]]
-        p = va + t[:, None] * (vb - va)
-        p2 = np.column_stack([p[:, u_idx], p[:, v_idx]])
-
-        first = filled[idxs] == 0
-        if first.any():
-            i0 = idxs[first]
-            pts0[i0] = p2[first]
-            filled[i0] = 1
-        second = ~first
-        if second.any():
-            i1 = idxs[second]
-            pts1[i1] = p2[second]
-            filled[i1] = 2
-
-    ok = filled == 2
-    if not ok.any():
-        return 0.0, 0
-
-    p0 = pts0[ok]
-    p1 = pts1[ok]
-    n_sub = fn_sub[ok]
-
-    # Orient each segment consistently using outward face normal projected to slice plane:
-    # Tangent for CCW outer loop (CW inner hole) is (+n_v, -n_u) or (-n_v, +n_u)
-    seg = p1 - p0
-    # 2D cross product between segment and outward normal in (u, v):
-    # orient so that seg x n_2d > 0 => consistent winding for Green's theorem
-    orient = seg[:, 0] * n_sub[:, v_idx] - seg[:, 1] * n_sub[:, u_idx]
-    flip = orient < 0
-    if flip.any():
-        tmp = p0[flip].copy()
-        p0[flip] = p1[flip]
-        p1[flip] = tmp
-
-    # Signed area = 0.5 * sum(x0*y1 - x1*y0)
-    signed_area = 0.5 * float(np.sum(p0[:, 0] * p1[:, 1] - p1[:, 0] * p0[:, 1]))
-    area_m2 = abs(signed_area)
-
-    # Count connected loops via quantized endpoint Union-Find
-    scale = 1e4  # 0.1 mm vertex snap tolerance
-    q0 = np.round(p0 * scale).astype(np.int64)
-    q1 = np.round(p1 * scale).astype(np.int64)
-
-    parent: dict[tuple[int, int], tuple[int, int]] = {}
-
-    def find(x):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    for (x0, y0), (x1, y1) in zip(q0.tolist(), q1.tolist()):
-        k0 = (x0, y0)
-        k1 = (x1, y1)
-        if k0 == k1:
-            continue
-        if k0 not in parent:
-            parent[k0] = k0
-        if k1 not in parent:
-            parent[k1] = k1
-        r0, r1 = find(k0), find(k1)
-        if r0 != r1:
-            parent[r1] = r0
-
-    roots = {find(k) for k in parent}
-    return area_m2, len(roots)
+    # Each cut mesh edge is an endpoint ID. Follow the directed segments,
+    # including zero-length connectors at on-plane vertices. Open chains
+    # contribute neither a closed contour nor a spurious area.
+    links = dict(zip(edge_ids[:, 0].tolist(), zip(edge_ids[:, 1].tolist(), cross.tolist())))
+    loops = 0
+    area2 = 0.0
+    while links:
+        start, (end, total) = links.popitem()
+        while end in links:
+            end, term = links.pop(end)
+            total += term
+        if end == start and total != 0:
+            loops += 1
+            area2 += total
+    return 0.5 * abs(area2), loops
 
 
 def adaptive_tomography(mesh: M.Mesh, *, axis: str = "z", n_slices: int = 48,
@@ -515,12 +135,11 @@ def adaptive_tomography(mesh: M.Mesh, *, axis: str = "z", n_slices: int = 48,
         return {"axis": axis_key, "transitions": [], "max_area_mm2": 0.0,
                 "max_loops": 0, "ms": _ms(t0)}
 
-    v0 = verts[faces[:, 0]]
-    fn = np.cross(verts[faces[:, 1]] - v0, verts[faces[:, 2]] - v0)
-    fn_len = np.linalg.norm(fn, axis=1, keepdims=True)
-    ok = fn_len[:, 0] > 1e-15
-    faces = faces[ok]
-    fn = fn[ok] / fn_len[ok]
+    # Sort once. At a plane c the active faces satisfy min(z) < c <= max(z).
+    # Each expired face is removed once, all other work visits only active cuts.
+    heights = verts[:, axis_idx][faces]
+    low, high = heights.min(axis=1), heights.max(axis=1)
+    order = np.lexsort((high, low))
 
     c_lo = float(verts[:, axis_idx].min())
     c_hi = float(verts[:, axis_idx].max())
@@ -533,8 +152,13 @@ def adaptive_tomography(mesh: M.Mesh, *, axis: str = "z", n_slices: int = 48,
 
     areas_mm2 = []
     loops = []
-    for c in coords:
-        a_m2, n_l = _slice_area_and_loops(verts, faces, fn, axis_idx, float(c))
+    active = np.empty(0, dtype=np.intp)
+    first = 0
+    for c, last in zip(coords, np.searchsorted(low[order], coords, side="left")):
+        active = np.concatenate((active, order[first:last]))
+        active = active[high[active] >= c]
+        first = last
+        a_m2, n_l = _slice_area_and_loops(verts, faces[active], None, axis_idx, float(c))
         areas_mm2.append(a_m2 * 1e6)
         loops.append(n_l)
 
@@ -721,10 +345,9 @@ def internal_sonar(mesh: M.Mesh, *, n_rays: int = 192,
     sector_names = ("E(+X)", "NE", "N(+Y)", "NW", "W(-X)", "SW", "S(-Y)", "SE")
     eq_angles = np.linspace(0.0, 2.0 * math.pi, 8, endpoint=False)
     eq_dirs = np.column_stack([np.cos(eq_angles), np.sin(eq_angles), np.zeros(8)])
-    eq_hits = raycast_multi_hits(mesh, np.tile(best_seed, (8, 1)), eq_dirs)
-    sectors = {}
-    for sname, eh in zip(sector_names, eq_hits):
-        sectors[sname] = round(eh[0][0] * 1000.0, 2) if eh else None
+    eq_hits = _get_bvh(mesh).raycast_first(np.tile(best_seed, (8, 1)), eq_dirs, t_min=1e-6)
+    sectors = {name: round(float(t) * 1000.0, 2) if np.isfinite(t) else None
+               for name, t in zip(sector_names, eq_hits)}
 
     return {
         "found_cavity": kind != "exterior_open",
@@ -764,25 +387,13 @@ def angular_spectrum(mesh: M.Mesh, *, n_angles: int = 96) -> dict:
     angles = np.linspace(0.0, 2.0 * math.pi, n_angles, endpoint=False)
     z_fracs = (0.25, 0.50, 0.75)
 
-    origins = []
-    dirs = []
-    for zf in z_fracs:
-        zc = lo[2] + zf * size[2]
-        for a in angles:
-            ca, sa = math.cos(a), math.sin(a)
-            origins.append([center[0] + r_outer * ca, center[1] + r_outer * sa, zc])
-            dirs.append([-ca, -sa, 0.0])
-
-    hits = raycast_multi_hits(mesh, np.asarray(origins), np.asarray(dirs))
-
-    # Build radial outer profile r(phi) averaged over elevation rings that hit
-    ring_radii = np.full((len(z_fracs), n_angles), np.nan, dtype=np.float64)
-    for ri in range(len(z_fracs)):
-        for ai in range(n_angles):
-            h = hits[ri * n_angles + ai]
-            if h:
-                rad = max(0.0, r_outer - h[0][0]) * 1000.0
-                ring_radii[ri, ai] = rad
+    ring = np.column_stack((-np.cos(angles), -np.sin(angles), np.zeros(n_angles)))
+    dirs = np.tile(ring, (len(z_fracs), 1))
+    origins = center - r_outer * dirs
+    origins[:, 2] = np.repeat(lo[2] + np.asarray(z_fracs) * size[2], n_angles)
+    hits = _get_bvh(mesh).raycast_first(origins, dirs, t_min=1e-6)
+    radii = np.where(np.isfinite(hits), np.maximum(0, r_outer - hits) * 1000.0, np.nan)
+    ring_radii = radii.reshape(len(z_fracs), n_angles)
 
     valid_cols = np.any(~np.isnan(ring_radii), axis=0)
     if not valid_cols.any():

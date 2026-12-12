@@ -47,10 +47,10 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from scipy import sparse
 from scipy.sparse.linalg import spsolve
-from scipy.spatial import cKDTree
 
 from . import mesh as M
 from . import perception_xray as pxray
+from .bvh import _closest_point_on_triangles_vec, get_bvh
 from .errors import AttaError
 
 __all__ = [
@@ -247,108 +247,8 @@ def _compute_corner_normals(verts: np.ndarray, faces: np.ndarray,
 # Exact Vectorized Point-to-Triangle Closest Points
 # --------------------------------------------------------------------------- #
 
-def _closest_point_on_triangles_vec(p: np.ndarray, a: np.ndarray,
-                                    b: np.ndarray, c: np.ndarray):
-    """Exact Ericson point-to-triangle closest point on paired arrays ``(M, 3)``.
-
-    Returns ``(closest[M, 3], dist2[M], bary[M, 3])``.
-    """
-    ab = b - a
-    ac = c - a
-    ap = p - a
-
-    d1 = np.einsum("ij,ij->i", ab, ap)
-    d2 = np.einsum("ij,ij->i", ac, ap)
-
-    bp = p - b
-    d3 = np.einsum("ij,ij->i", ab, bp)
-    d4 = np.einsum("ij,ij->i", ac, bp)
-
-    cp = p - c
-    d5 = np.einsum("ij,ij->i", ab, cp)
-    d6 = np.einsum("ij,ij->i", ac, cp)
-
-    vc = d1 * d4 - d3 * d2
-    vb = d5 * d2 - d1 * d6
-    va = d3 * d6 - d5 * d4
-
-    # Default: inside face region
-    denom_f = va + vb + vc
-    safe_df = np.where(np.abs(denom_f) > 1e-24, denom_f, 1.0)
-    v_f = vb / safe_df
-    w_f = vc / safe_df
-    u_f = 1.0 - v_f - w_f
-
-    b0 = u_f.copy()
-    b1 = v_f.copy()
-    b2 = w_f.copy()
-
-    # Region 6: Edge BC
-    m_bc = (va <= 0.0) & ((d4 - d3) >= 0.0) & ((d5 - d6) >= 0.0)
-    if m_bc.any():
-        den = (d4[m_bc] - d3[m_bc]) + (d5[m_bc] - d6[m_bc])
-        w = np.where(den > 1e-24, (d4[m_bc] - d3[m_bc]) / np.where(den > 1e-24, den, 1.0), 0.5)
-        w = np.clip(w, 0.0, 1.0)
-        b0[m_bc] = 0.0
-        b1[m_bc] = 1.0 - w
-        b2[m_bc] = w
-
-    # Region 5: Edge AC
-    m_ac = (vb <= 0.0) & (d2 >= 0.0) & (d6 <= 0.0)
-    if m_ac.any():
-        den = d2[m_ac] - d6[m_ac]
-        w = np.where(den > 1e-24, d2[m_ac] / np.where(den > 1e-24, den, 1.0), 0.5)
-        w = np.clip(w, 0.0, 1.0)
-        b0[m_ac] = 1.0 - w
-        b1[m_ac] = 0.0
-        b2[m_ac] = w
-
-    # Region 4: Edge AB
-    m_ab = (vc <= 0.0) & (d1 >= 0.0) & (d3 <= 0.0)
-    if m_ab.any():
-        den = d1[m_ab] - d3[m_ab]
-        v = np.where(den > 1e-24, d1[m_ab] / np.where(den > 1e-24, den, 1.0), 0.5)
-        v = np.clip(v, 0.0, 1.0)
-        b0[m_ab] = 1.0 - v
-        b1[m_ab] = v
-        b2[m_ab] = 0.0
-
-    # Region 3: Vertex C
-    m_c = (d6 >= 0.0) & (d5 <= d6)
-    if m_c.any():
-        b0[m_c] = 0.0
-        b1[m_c] = 0.0
-        b2[m_c] = 1.0
-
-    # Region 2: Vertex B
-    m_b = (d3 >= 0.0) & (d4 <= d3)
-    if m_b.any():
-        b0[m_b] = 0.0
-        b1[m_b] = 1.0
-        b2[m_b] = 0.0
-
-    # Region 1: Vertex A
-    m_a = (d1 <= 0.0) & (d2 <= 0.0)
-    if m_a.any():
-        b0[m_a] = 1.0
-        b1[m_a] = 0.0
-        b2[m_a] = 0.0
-
-    closest = b0[:, None] * a + b1[:, None] * b + b2[:, None] * c
-    diff = p - closest
-    dist2 = np.einsum("ij,ij->i", diff, diff)
-    bary = np.column_stack([b0, b1, b2])
-    return closest, dist2, bary
-
-
 def closest_points_on_mesh(points: np.ndarray, mesh: M.Mesh) -> dict:
-    """Exact closest surface point, signed distance, face index & normal (metres).
-
-    Uses exact brute-force Ericson evaluation when ``M * F <= 400_000`` and a
-    7-point-per-triangle ``cKDTree`` candidate shortlist (vertices + edge
-    midpoints + centroids) for large meshes so elongated triangles are never
-    missed.
-    """
+    """Exact BVH surface projection, signed distance, face index & normal (metres)."""
     verts, faces = _validate_mesh(mesh)
     pts = np.asarray(points, dtype=np.float64)
     single = pts.ndim == 1
@@ -356,51 +256,8 @@ def closest_points_on_mesh(points: np.ndarray, mesh: M.Mesh) -> dict:
         pts = pts.reshape(1, 3)
 
     fn, _, vn = _face_and_vertex_normals(verts, faces)
-    m = len(pts)
-    nf = len(faces)
-
-    a_all = verts[faces[:, 0]]
-    b_all = verts[faces[:, 1]]
-    c_all = verts[faces[:, 2]]
-
-    if m * nf <= 400_000:
-        p_rep = np.repeat(pts, nf, axis=0)
-        a_rep = np.tile(a_all, (m, 1))
-        b_rep = np.tile(b_all, (m, 1))
-        c_rep = np.tile(c_all, (m, 1))
-        cl, d2, ba = _closest_point_on_triangles_vec(p_rep, a_rep, b_rep, c_rep)
-        d2_2d = d2.reshape(m, nf)
-        best_j = np.argmin(d2_2d, axis=1)
-        flat_idx = np.arange(m, dtype=np.int64) * nf + best_j
-        best_cl = cl[flat_idx]
-        best_d = np.sqrt(np.maximum(d2[flat_idx], 0.0))
-        best_bary = ba[flat_idx]
-        best_tri = best_j.astype(np.int64)
-    else:
-        cent = (a_all + b_all + c_all) * (1.0 / 3.0)
-        m01 = 0.5 * (a_all + b_all)
-        m12 = 0.5 * (b_all + c_all)
-        m20 = 0.5 * (c_all + a_all)
-        samples = np.vstack([cent, m01, m12, m20, a_all, b_all, c_all])
-        tree = cKDTree(samples)
-        k = min(32, len(samples))
-        _, idx = tree.query(pts, k=k)
-        if k == 1:
-            idx = idx[:, None]
-        cand_tri = (idx % nf).astype(np.int64)  # (m, k)
-
-        p_rep = np.repeat(pts, k, axis=0)
-        t_flat = cand_tri.ravel()
-        cl, d2, ba = _closest_point_on_triangles_vec(
-            p_rep, a_all[t_flat], b_all[t_flat], c_all[t_flat]
-        )
-        d2_2d = d2.reshape(m, k)
-        best_slot = np.argmin(d2_2d, axis=1)
-        flat_idx = np.arange(m, dtype=np.int64) * k + best_slot
-        best_cl = cl[flat_idx]
-        best_d = np.sqrt(np.maximum(d2[flat_idx], 0.0))
-        best_bary = ba[flat_idx]
-        best_tri = cand_tri[np.arange(m), best_slot]
+    best_d, best_cl, best_tri, best_bary = get_bvh(mesh).closest_points(
+        pts, return_barycentrics=True)
 
     # Interpolate outward normal: use exact face normal when strictly interior,
     # smooth vertex normal blend when on an edge/vertex.

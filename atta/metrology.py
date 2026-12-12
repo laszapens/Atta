@@ -12,16 +12,12 @@ from __future__ import annotations
 import numpy as np
 
 from . import mesh as M
+from .bvh import MeshBVH, get_bvh
 
 EPS = 1e-12
 _DET_EPS = 1e-14
 _RAY_RAYS = 32
-#: Triangles per ray-block.  Measured on a 25 482-triangle mug (wall_thickness,
-#: best of 3): 4096 -> 856 ms, 512 -> 763 ms (~1.1x), with min/p05/p95 and the
-#: hit count bit-identical.  512 keeps the (rays x triangles) working set in
-#: cache.  Do not shrink it further without measuring: per-block overhead starts
-#: to dominate, and this number is not a guess.
-_RAY_TRIS = 512
+_RAY_TRIS = 64
 
 
 # ---------------------------------------------------------------- helpers
@@ -67,7 +63,8 @@ def _edge_table(v: np.ndarray, f: np.ndarray):
         np.maximum(e[:, 0], e[:, 1]).astype(np.int64)
     order = np.argsort(key, kind="stable")
     ks = key[order]
-    uniq, starts, counts = np.unique(ks, return_index=True, return_counts=True)
+    starts = np.flatnonzero(np.r_[True, ks[1:] != ks[:-1]]) if len(ks) else order
+    counts = np.diff(starts, append=len(ks))
     reps = e[order[starts]]
     return reps, counts, order, starts, face_ids
 
@@ -91,7 +88,7 @@ def _ray_block(o, d, a, e1, e2, t_min):
 
 
 def _ray_reduce(origins, dirs, a, e1, e2, mode="min", t_min=1e-7,
-                normals=None, min_dot=None):
+                normals=None, min_dot=None, *, mesh=None):
     """Reduce ray/triangle hits per ray: ``min`` distance or ``count``.
 
     ``normals`` + ``min_dot`` filter hits whose surface faces away from the
@@ -106,22 +103,22 @@ def _ray_reduce(origins, dirs, a, e1, e2, mode="min", t_min=1e-7,
            else np.zeros(n, dtype=np.int64))
     if n == 0 or len(a) == 0:
         return out
+    if len(a) > _RAY_TRIS:
+        tree = get_bvh(mesh) if mesh is not None else MeshBVH.from_edges(a, e1, e2)
+        threshold = np.nextafter(float(t_min), np.inf)  # _ray_block uses strict >
+        if mode == "min":
+            return tree.raycast_first(origins, dirs, threshold, normals=normals, min_dot=min_dot)
+        return tree.raycast_count(origins, dirs, threshold)
     for s in range(0, n, _RAY_RAYS):
         o = origins[s:s + _RAY_RAYS]
         d = dirs[s:s + _RAY_RAYS]
-        for k in range(0, len(a), _RAY_TRIS):
-            t, hit = _ray_block(o, d, a[k:k + _RAY_TRIS],
-                                e1[k:k + _RAY_TRIS], e2[k:k + _RAY_TRIS], t_min)
-            if mode == "min":
-                if normals is not None and min_dot is not None:
-                    align = np.einsum("tj,rj->rt", normals[k:k + _RAY_TRIS],
-                                      d)
-                    hit = hit & (align > float(min_dot))
-                tt = np.where(hit, t, np.inf)
-                out[s:s + len(o)] = np.minimum(out[s:s + len(o)],
-                                               tt.min(axis=1))
-            else:
-                out[s:s + len(o)] += hit.sum(axis=1)
+        t, hit = _ray_block(o, d, a, e1, e2, t_min)
+        if mode == "min":
+            if normals is not None and min_dot is not None:
+                hit &= np.einsum("tj,rj->rt", normals, d) > float(min_dot)
+            out[s:s + len(o)] = np.where(hit, t, np.inf).min(axis=1)
+        else:
+            out[s:s + len(o)] = hit.sum(axis=1)
     return out
 
 
@@ -253,9 +250,8 @@ def wall_thickness(mesh: M.Mesh, max_samples: int = 600,
     off = max(1e-7, diag * 1e-6)
     origins = centroids[idx] + inward[idx] * off
     dirs = inward[idx]
-    a3, e1, e2 = _tri_edges(v, f)
-    t = _ray_reduce(origins, dirs, a3, e1, e2, mode="min", t_min=off * 0.5,
-                    normals=fn, min_dot=0.8)
+    t = _ray_reduce(origins, dirs, a, b - a, c - a, mode="min", t_min=off * 0.5,
+                    normals=fn, min_dot=0.8, mesh=mesh)
     good = np.isfinite(t) & (t > 0.0)
     d = t[good] * 1000.0
     if len(d) == 0:
@@ -408,268 +404,176 @@ def flux_enclosure_error(mesh: M.Mesh) -> float:
     return float(max(vec_residual, orient_residual))
 
 
-def _morton_3d(pts_norm: np.ndarray) -> np.ndarray:
-    """Quantise normalised [0, 1]^3 coordinates into 30-bit Morton codes."""
-    q = np.clip((pts_norm * 1023.0).astype(np.uint32), 0, 1023)
+def _exact_overlap(a, b):
+    """Exact dyadic orientation predicates for uncertain triangle pairs.
 
-    def _expand(x: np.ndarray) -> np.ndarray:
-        x = (x | (x << 16)) & np.uint32(0x030000FF)
-        x = (x | (x << 8)) & np.uint32(0x0300F00F)
-        x = (x | (x << 4)) & np.uint32(0x030C30C3)
-        x = (x | (x << 2)) & np.uint32(0x09249249)
-        return x
+    Scale the six binary64 vertices by a common power of two. All cross
+    products and plane signs are then Python integers. Positive-length
+    intersections count, isolated contacts and zero-area faces do not.
+    """
+    from fractions import Fraction
 
-    return _expand(q[:, 0]) | (_expand(q[:, 1]) << 1) | (_expand(q[:, 2]) << 2)
+    ratios = [float(x).as_integer_ratio() for tri in (a, b) for x in tri.flat]
+    scale = max(d for _, d in ratios)
+    xyz = [n * (scale // d) for n, d in ratios]
+    vertices = list(zip(xyz[::3], xyz[1::3], xyz[2::3]))
+    a, b = vertices[:3], vertices[3:]
+
+    def sub(p, q):
+        return p[0] - q[0], p[1] - q[1], p[2] - q[2]
+
+    def cross(p, q):
+        return (p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2],
+                p[0] * q[1] - p[1] * q[0])
+
+    def dot(p, q):
+        return p[0] * q[0] + p[1] * q[1] + p[2] * q[2]
+
+    def normal(p):
+        return cross(sub(p[1], p[0]), sub(p[2], p[0]))
+
+    na, nb = normal(a), normal(b)
+    if not any(na) or not any(nb):
+        return False
+    db = [dot(na, sub(x, a[0])) for x in b]
+    da = [dot(nb, sub(x, b[0])) for x in a]
+    if min(db) > 0 or max(db) < 0 or min(da) > 0 or max(da) < 0:
+        return False
+    line = cross(na, nb)
+    if not any(line):
+        # Coplanar SAT. A separating supporting line also rejects shared
+        # geometric edges whose endpoints have different vertex indices.
+        for tri, other, n in ((a, b, na), (b, a, nb)):
+            for i in range(3):
+                inward = cross(n, sub(tri[i], tri[i - 1]))
+                if all(dot(inward, sub(p, tri[i])) <= 0 for p in other):
+                    return False
+        return True
+
+    # Unwelded seams can have different vertex IDs on either side. If
+    # both plane cuts are boundary edges, there is no interior crossing.
+    if da.count(0) == 2 and db.count(0) == 2:
+        return False
+    axis = max(range(3), key=lambda i: abs(line[i]))
+
+    def interval(tri, side):
+        x = [p[axis] for p in tri]
+        cuts = [p for p, d in zip(x, side) if d == 0]
+        for i in range(3):
+            j = i - 1
+            if side[i] * side[j] < 0:
+                cuts.append(Fraction(side[i] * x[j] - side[j] * x[i], side[i] - side[j]))
+        return min(cuts), max(cuts)
+
+    alo, ahi = interval(a, da)
+    blo, bhi = interval(b, db)
+    return min(ahi, bhi) > max(alo, blo)
 
 
-def _coplanar_sat_vec(A0: np.ndarray, A1: np.ndarray, A2: np.ndarray,
-                      B0: np.ndarray, B1: np.ndarray, B2: np.ndarray,
-                      nA: np.ndarray, scale: np.ndarray) -> np.ndarray:
-    """Vectorised 2D Separating Axis Theorem for positive-area coplanar overlap."""
-    m = len(A0)
-    if m == 0:
-        return np.zeros(0, dtype=bool)
-    least = np.argmin(np.abs(nA), axis=1)
-    ref = np.zeros_like(nA)
-    ref[np.arange(m), least] = 1.0
-    u = np.cross(nA, ref)
-    un = np.linalg.norm(u, axis=1, keepdims=True)
-    u = np.divide(u, np.where(un > 0, un, 1.0))
-    w = np.cross(nA, u)
-
-    pa_3d = np.stack([A0, A1, A2], axis=1)
-    pb_3d = np.stack([B0, B1, B2], axis=1)
-    pa = np.stack([np.einsum("mij,mj->mi", pa_3d, u),
-                   np.einsum("mij,mj->mi", pa_3d, w)], axis=2)
-    pb = np.stack([np.einsum("mij,mj->mi", pb_3d, u),
-                   np.einsum("mij,mj->mi", pb_3d, w)], axis=2)
-
-    def _ensure_ccw(p: np.ndarray):
-        area2 = ((p[:, 1, 0] - p[:, 0, 0]) * (p[:, 2, 1] - p[:, 0, 1]) -
-                 (p[:, 1, 1] - p[:, 0, 1]) * (p[:, 2, 0] - p[:, 0, 0]))
-        flip = area2 < 0.0
-        if flip.any():
-            p = p.copy()
-            p[flip] = p[flip][:, [0, 2, 1], :]
-        return p, np.abs(area2) > 1e-24
-
-    pa, ok_a = _ensure_ccw(pa)
-    pb, ok_b = _ensure_ccw(pb)
-    eps2 = np.maximum(1e-20, 1e-8 * (scale ** 2))
-
-    def _separated(t_edge: np.ndarray, t_other: np.ndarray) -> np.ndarray:
-        sep_any = np.zeros(m, dtype=bool)
-        for e in range(3):
-            p0 = t_edge[:, e, :]
-            p1 = t_edge[:, (e + 1) % 3, :]
-            edge = p1 - p0
-            rel = t_other - p0[:, None, :]
-            cr = edge[:, None, 0] * rel[:, :, 1] - edge[:, None, 1] * rel[:, :, 0]
-            sep_any |= (cr <= eps2[:, None]).all(axis=1)
-        return sep_any
-
-    sep = _separated(pa, pb) | _separated(pb, pa)
-    return ok_a & ok_b & (~sep)
-
-
-def _tri_tri_intersect_batch(v: np.ndarray, f: np.ndarray,
-                             ca: np.ndarray, cb: np.ndarray) -> np.ndarray:
-    """Vectorised Moller/SAT triangle-triangle intersection for candidate pairs."""
-    if len(ca) == 0:
-        return np.zeros(0, dtype=bool)
-    A0, A1, A2 = v[f[ca, 0]], v[f[ca, 1]], v[f[ca, 2]]
-    B0, B1, B2 = v[f[cb, 0]], v[f[cb, 1]], v[f[cb, 2]]
-    nA = np.cross(A1 - A0, A2 - A0)
-    nB = np.cross(B1 - B0, B2 - B0)
-    lenA = np.linalg.norm(nA, axis=1)
-    lenB = np.linalg.norm(nB, axis=1)
+def _tri_tri_intersect_batch(v, f, ca, cb, spans=None):
+    """Filter orientation signs in local coordinates, then resolve uncertain signs."""
     hit = np.zeros(len(ca), dtype=bool)
-    valid = (lenA > 1e-24) & (lenB > 1e-24)
-    if not valid.any():
+    if not len(ca):
         return hit
+    a, b = v[f[ca]], v[f[cb]]
+    # The boxes overlap, so twice the largest triangle extent bounds every
+    # coordinate difference. This is a roundoff filter, never a contact gap.
+    if spans is None:
+        spans = np.ptp(v[f], axis=1).max(axis=1)
+    span = np.maximum(spans[ca], spans[cb])
+    tol = (64 * np.finfo(float).eps * (2 * span) ** 3)[:, None]
 
-    idx = np.where(valid)[0]
-    A0, A1, A2 = A0[idx], A1[idx], A2[idx]
-    B0, B1, B2 = B0[idx], B1[idx], B2[idx]
-    nA = nA[idx] / lenA[idx, None]
-    nB = nB[idx] / lenB[idx, None]
-    scale = np.maximum(np.sqrt(lenA[idx]), np.sqrt(lenB[idx]))
-    peps = np.maximum(1e-14, 1e-9 * scale)
+    def plane(tri, other):
+        normal = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        return np.einsum("ij,ikj->ik", normal, other - tri[:, :1])
 
-    db = np.stack([((B0 - A0) * nA).sum(1),
-                   ((B1 - A0) * nA).sum(1),
-                   ((B2 - A0) * nA).sum(1)], axis=1)
-    db[np.abs(db) <= peps[:, None]] = 0.0
-    one_side_b = (((db >= 0).all(1) & ((db > 0).sum(1) >= 2)) |
-                  ((db <= 0).all(1) & ((db < 0).sum(1) >= 2)))
+    def separated(side, eps):
+        return (side > eps).all(axis=1) | (side < -eps).all(axis=1)
 
-    da = np.stack([((A0 - B0) * nB).sum(1),
-                   ((A1 - B0) * nB).sum(1),
-                   ((A2 - B0) * nB).sum(1)], axis=1)
-    da[np.abs(da) <= peps[:, None]] = 0.0
-    one_side_a = (((da >= 0).all(1) & ((da > 0).sum(1) >= 2)) |
-                  ((da <= 0).all(1) & ((da < 0).sum(1) >= 2)))
-
-    keep = ~(one_side_a | one_side_b)
-    if not keep.any():
+    db = plane(a, b)
+    idx = np.flatnonzero(~separated(db, tol))
+    if not len(idx):
         return hit
+    da = plane(b[idx], a[idx])
+    keep = ~separated(da, tol[idx])
+    idx, da = idx[keep], da[keep]
+    if not len(idx):
+        return hit
+    db, eps = db[idx], tol[idx]
+    uncertain = ((np.abs(da) <= eps) | (np.abs(db) <= eps)).any(axis=1)
 
-    idx = idx[keep]
-    A0, A1, A2 = A0[keep], A1[keep], A2[keep]
-    B0, B1, B2 = B0[keep], B1[keep], B2[keep]
-    nA, nB = nA[keep], nB[keep]
-    da, db = da[keep], db[keep]
-    peps, scale = peps[keep], scale[keep]
+    # For strict plane crossings an endpoint of one cut interval must lie
+    # inside the other triangle. Three oriented volumes test each such edge
+    # without dividing by a nearly parallel plane/line denominator.
+    clear = np.flatnonzero(~uncertain)
+    if len(clear):
+        rows = idx[clear]
+        for p, q, side in ((a[rows], b[rows], da[clear]), (b[rows], a[rows], db[clear])):
+            for i in range(3):
+                crossing = (side[:, i] > 0) != (side[:, i - 1] > 0)
+                if not crossing.any():
+                    continue
+                origin = p[crossing, i - 1]
+                edge = p[crossing, i] - origin
+                rel = q[crossing] - origin[:, None]
+                orient = np.einsum("ij,ikj->ik", edge, np.cross(rel, rel[:, [1, 2, 0]]))
+                bound = eps[clear[crossing]]
+                hit[rows[crossing]] |= separated(orient, bound)
+                uncertain[clear[crossing]] |= (np.abs(orient) <= bound).any(axis=1)
 
-    cross_n = np.cross(nA, nB)
-    cross_len = np.linalg.norm(cross_n, axis=1)
-    coplanar = (cross_len <= 1e-6) & (np.abs(db).max(1) <= peps)
-    noncop = cross_len > 1e-6
-
-    if noncop.any():
-        i_nc = np.where(noncop)[0]
-        D = cross_n[i_nc] / cross_len[i_nc, None]
-
-        def _interval_on_line(P0, P1, P2, d):
-            P = np.stack([P0, P1, P2], axis=1)
-            proj = np.einsum("mij,mj->mi", P, D)
-            lo = np.full(len(P0), np.inf)
-            hi = np.full(len(P0), -np.inf)
-            for k in range(3):
-                on = d[:, k] == 0.0
-                lo = np.where(on, np.minimum(lo, proj[:, k]), lo)
-                hi = np.where(on, np.maximum(hi, proj[:, k]), hi)
-            for i0, i1 in ((0, 1), (1, 2), (2, 0)):
-                cr = (d[:, i0] * d[:, i1]) < 0.0
-                if cr.any():
-                    den = d[cr, i0] - d[cr, i1]
-                    t = d[cr, i0] / den
-                    pt = P[cr, i0] + t[:, None] * (P[cr, i1] - P[cr, i0])
-                    pv = (pt * D[cr]).sum(1)
-                    lo[cr] = np.minimum(lo[cr], pv)
-                    hi[cr] = np.maximum(hi[cr], pv)
-            return lo, hi
-
-        ta_lo, ta_hi = _interval_on_line(A0[i_nc], A1[i_nc], A2[i_nc], da[i_nc])
-        tb_lo, tb_hi = _interval_on_line(B0[i_nc], B1[i_nc], B2[i_nc], db[i_nc])
-        coord_max = np.maximum(
-            np.maximum(np.abs(A0[i_nc]).max(1), np.abs(A1[i_nc]).max(1)),
-            np.maximum(np.abs(B0[i_nc]).max(1), np.abs(B1[i_nc]).max(1)),
-        )
-        leps = np.maximum(1e-14, np.maximum(1e-8 * scale[i_nc], 5e-7 * coord_max))
-        hit[idx[i_nc]] = np.minimum(ta_hi, tb_hi) > np.maximum(ta_lo, tb_lo) + leps
-
-    if coplanar.any():
-        i_cp = np.where(coplanar)[0]
-        hit[idx[i_cp]] = _coplanar_sat_vec(
-            A0[i_cp], A1[i_cp], A2[i_cp],
-            B0[i_cp], B1[i_cp], B2[i_cp],
-            nA[i_cp], scale[i_cp],
-        )
+    # Nearly coplanar patches often separate along an in-plane edge normal.
+    # A strict separating axis is conclusive even when plane signs are not.
+    pending = idx[uncertain]
+    if len(pending):
+        tri = a[pending]
+        normal = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        inward = np.cross(normal[:, None], tri - tri[:, [2, 0, 1]])
+        rel = b[pending, None] - tri[:, :, None]
+        proj = np.einsum("nij,nikj->nik", inward, rel)
+        margin = 16 * span[pending, None] * tol[pending]
+        pending = pending[~(proj.max(axis=2) < -margin).any(axis=1)]
+    for i in pending:
+        hit[i] = _exact_overlap(a[i], b[i])
     return hit
 
 
 def self_intersection(mesh: M.Mesh, max_pairs: int = 200000) -> dict:
-    """Detect non-adjacent triangle-triangle self-intersections via Morton BVH."""
+    """Check non-adjacent pairs, stopping only at the caller's narrow-phase budget."""
     v = np.asarray(mesh.verts, dtype=np.float64)
     f = np.asarray(mesh.faces, dtype=np.int64)
-    n = len(f)
     max_pairs = max(0, int(max_pairs))
-    if n < 2 or len(v) == 0 or not np.isfinite(v).all():
-        return {
-            "intersecting_pairs": 0,
-            "checked_pairs": 0,
-            "self_intersection_ratio": 0.0,
-            "truncated": False,
-            "exact": True,
-        }
-
-    tris = v[f]
-    diag = float(np.linalg.norm(v.max(axis=0) - v.min(axis=0)))
-    eps = max(1e-14, diag * 1e-9)
-    tmin = tris.min(axis=1) - eps
-    tmax = tris.max(axis=1) + eps
-    cent = (tmin + tmax) * 0.5
-    cmin = cent.min(axis=0)
-    span = np.maximum(cent.max(axis=0) - cmin, 1e-12)
-    idx = np.argsort(_morton_3d((cent - cmin) / span), kind="stable")
-    tmin, tmax, f_ord = tmin[idx], tmax[idx], f[idx]
-
-    levels_min = [tmin]
-    levels_max = [tmax]
-    cur_min, cur_max = tmin, tmax
-    while len(cur_min) > 1:
-        mc = len(cur_min)
-        pairs = mc // 2
-        nxt_min = np.minimum(cur_min[:2 * pairs:2], cur_min[1:2 * pairs:2])
-        nxt_max = np.maximum(cur_max[:2 * pairs:2], cur_max[1:2 * pairs:2])
-        if mc % 2 == 1:
-            nxt_min = np.vstack([nxt_min, cur_min[-1:]])
-            nxt_max = np.vstack([nxt_max, cur_max[-1:]])
-        levels_min.append(nxt_min)
-        levels_max.append(nxt_max)
-        cur_min, cur_max = nxt_min, nxt_max
-
-    pa = np.array([0], dtype=np.int64)
-    pb = np.array([0], dtype=np.int64)
+    checked = intersections = 0
+    bad = np.zeros(len(f), dtype=bool)
     truncated = False
-    cap = max(2_000_000, max_pairs * 16)
-    for lvl in range(len(levels_min) - 1, 0, -1):
-        n_child = len(levels_min[lvl - 1])
-        cmin, cmax = levels_min[lvl - 1], levels_max[lvl - 1]
-        same = pa == pb
-        ps = pa[same]
-        c0, c1 = 2 * ps, 2 * ps + 1
-        has1 = c1 < n_child
-        same_a = np.concatenate([c0, c1[has1], c0[has1]])
-        same_b = np.concatenate([c0, c1[has1], c1[has1]])
-        pd_a, pd_b = pa[~same], pb[~same]
-        a0, a1 = 2 * pd_a, 2 * pd_a + 1
-        b0, b1 = 2 * pd_b, 2 * pd_b + 1
-        ha1, hb1 = a1 < n_child, b1 < n_child
-        ha1b1 = ha1 & hb1
-        diff_a = np.concatenate([a0, a0[hb1], a1[ha1], a1[ha1b1]])
-        diff_b = np.concatenate([b0, b1[hb1], b0[ha1], b1[ha1b1]])
-        pa_all = np.concatenate([same_a, diff_a])
-        pb_all = np.concatenate([same_b, diff_b])
-        ok = (
-            (cmax[pa_all, 0] >= cmin[pb_all, 0]) & (cmax[pb_all, 0] >= cmin[pa_all, 0]) &
-            (cmax[pa_all, 1] >= cmin[pb_all, 1]) & (cmax[pb_all, 1] >= cmin[pa_all, 1]) &
-            (cmax[pa_all, 2] >= cmin[pb_all, 2]) & (cmax[pb_all, 2] >= cmin[pa_all, 2])
-        )
-        pa, pb = pa_all[ok], pb_all[ok]
-        if len(pa) > cap:
-            pa, pb = pa[:cap], pb[:cap]
-            truncated = True
-
-    diff = pa < pb
-    pa, pb = pa[diff], pb[diff]
-    fa, fb = f_ord[pa], f_ord[pb]
-    a0, a1, a2 = fa[:, 0], fa[:, 1], fa[:, 2]
-    b0, b1, b2 = fb[:, 0], fb[:, 1], fb[:, 2]
-    adj = (
-        (a0 == b0) | (a0 == b1) | (a0 == b2) |
-        (a1 == b0) | (a1 == b1) | (a1 == b2) |
-        (a2 == b0) | (a2 == b1) | (a2 == b2)
-    )
-    ca, cb = idx[pa[~adj]], idx[pb[~adj]]
-    if len(ca) > max_pairs:
-        ca, cb = ca[:max_pairs], cb[:max_pairs]
-        truncated = True
-
-    hits = _tri_tri_intersect_batch(v, f, ca, cb)
-    n_inter = int(hits.sum())
-    if n_inter > 0:
-        bad_tris = np.unique(np.concatenate([ca[hits], cb[hits]]))
-        sir = round(float(len(bad_tris)) / float(n), 8)
-    else:
-        sir = 0.0
+    if len(f) >= 2 and len(v) and np.isfinite(v).all():
+        lo, hi = v.min(axis=0), v.max(axis=0)
+        local = v - (lo + (hi - lo) * 0.5)
+        tree = MeshBVH(local, f)
+        spans = np.empty(len(f))
+        spans[tree.faces_orig_idx] = (tree.tmax - tree.tmin).max(axis=1)
+        for ca, cb in tree.overlapping_pairs():
+            a0, a1, a2 = f[ca].T
+            b0, b1, b2 = f[cb].T
+            adjacent = ((a0 == b0) | (a0 == b1) | (a0 == b2) |
+                        (a1 == b0) | (a1 == b1) | (a1 == b2) |
+                        (a2 == b0) | (a2 == b1) | (a2 == b2))
+            ca, cb = ca[~adjacent], cb[~adjacent]
+            remaining = max_pairs - checked
+            if len(ca) > remaining:
+                ca, cb = ca[:remaining], cb[:remaining]
+                truncated = True
+            hits = _tri_tri_intersect_batch(local, f, ca, cb, spans)
+            checked += len(ca)
+            intersections += int(hits.sum())
+            bad[ca[hits]] = bad[cb[hits]] = True
+            if truncated:
+                break
     return {
-        "intersecting_pairs": n_inter,
-        "checked_pairs": int(len(ca)),
-        "self_intersection_ratio": sir,
-        "truncated": bool(truncated),
-        "exact": not bool(truncated),
+        "intersecting_pairs": intersections,
+        "checked_pairs": checked,
+        "self_intersection_ratio": round(float(bad.mean()), 8) if len(f) else 0.0,
+        "truncated": truncated,
+        "exact": not truncated,
     }
 
 
