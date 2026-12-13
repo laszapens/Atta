@@ -1,6 +1,6 @@
 # @atta/dsh-atta
 
-Atta 1.3.6beta (`gauss-core`) 的 DSH 插件（零 Blender 模块化内核）。插件本身不包含几何内核，只是把 Atta 的工具接口
+Atta 1.4.0beta (`forma-hands`) 的 DSH 插件（通用 3D 建模双手与零 Blender CAD/SDF 内核）。插件本身不包含几何内核，只是把 Atta 的工具接口
 包装成 DSH 工具（`atta_*`），所有几何计算都交给 Atta 引擎：
 
 - Spec v3 的 `graph` 或 `assembly` 建模。内核没有内置配方，可通过 `seeds` 搜索 52 个本地种子。原生导出和诊断图无需 Blender。

@@ -8,5 +8,5 @@ SCHEMA_DELIVER = "atta.deliver/v3"
 SCHEMA_PREVIEW = "atta.preview/v3"
 SCHEMA_TOOLS = "atta.tools/v3"
 
-VERSION = "1.3.6beta"
-CODENAME = "gauss-core"
+VERSION = "1.4.0beta"
+CODENAME = "forma-hands"

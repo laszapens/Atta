@@ -554,7 +554,7 @@ if (!python) {
   if (process.env.ATTA_PYTHON) check('the explicitly pinned engine is available', false, resolved.error)
   else skip('engine round trip', resolved.error)
 } else {
-  check('the engine reports the expected version', resolved.version === '1.3.6beta', resolved.version)
+  check('the engine reports the expected version', resolved.version === '1.4.0beta', resolved.version)
   const schemas = JSON.parse(execFileSync(python.cmd, [...python.args, '-c',
     'import json; from atta.agent.tools import CORE_TOOLS; print(json.dumps(CORE_TOOLS))'], {
     env: I.buildPythonEnv({ root }), timeout: 20000, windowsHide: true, encoding: 'utf8',
@@ -808,7 +808,7 @@ describe('8c. coexistence with the reference blender plugin (one shared profile)
 // ── 9. package manifest contract ─────────────────────────────────────────────
 describe('9. package manifest (what the DSH plugin manager actually reads)')
 
-check('version is 1.3.6-beta.0', PKG.version === '1.3.6-beta.0' && I.VERSION === PKG.version, String(PKG.version) + ' / ' + String(I.VERSION))
+check('version is 1.4.0-beta.0', PKG.version === '1.4.0-beta.0' && I.VERSION === PKG.version, String(PKG.version) + ' / ' + String(I.VERSION))
 check('package is ESM ("type": "module")', PKG.type === 'module', String(PKG.type))
 check('main points at the shipped entry', PKG.main === './lib/index.js', String(PKG.main))
 check('declares dsh.bundle.patch', Boolean(PKG.dsh && PKG.dsh.bundle && PKG.dsh.bundle.patch))

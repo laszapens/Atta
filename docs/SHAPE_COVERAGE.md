@@ -1,6 +1,6 @@
-# Shape coverage in Atta v1.3.6beta (`gauss-core`)
+# Shape coverage in Atta v1.4.0beta (`forma-hands`)
 
-The blank-slate kernel has **77** graph operations and **zero built-in recipes**.
+The blank-slate kernel has **84** graph operations (77 core/engineering/SDF ops + 4 declarative Quad/SubD modeling ops + 3 spatial layout/scattering ops) and **zero built-in recipes**.
 The [local seed hub](../seeds/) supplies **52** declarative `ATTA-SEED v1`
 objects. The 46 part seeds preserve the designs in the historical tables.
 There are also four reusable macros and two assemblies.

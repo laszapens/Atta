@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Atta v1.3.6 ("gauss-core") ultra-compact 4-tool MCP & agent surface.
+"""Atta v1.4.0 ("forma-hands") ultra-compact 4-tool MCP & agent surface.
 
 Default ``core`` profile exposes exactly 4 tools (< 4,200 JSON chars total):
 ``atta_model``, ``atta_inspect``, ``atta_deliver``, ``atta_module``.
@@ -108,7 +108,7 @@ CORE_TOOLS: list[dict[str, Any]] = [
             "curvature": _BOOL,
             "probe": {"description": "Probe name, object, or array"},
             "preview": {**_BOOL, "default": False},
-            "preview_modes": {**_STR_ARR, "description": "quad|zebra|curvature|normal|depth|matcap"},
+            "preview_modes": {**_STR_ARR, "description": "quad|lit|zebra|curvature|normal|depth|matcap"},
             "views": _STR_ARR,
             "res": {**_INT, "default": 512},
             "outdir": _STR,

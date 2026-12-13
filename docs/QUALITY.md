@@ -1,6 +1,6 @@
-# Atta v1.3.6beta（`gauss-core`）交付质量清单
+# Atta v1.4.0beta（`forma-hands`）交付质量清单
 
-每次交付都应能从 Spec v3 重建模型，并用同一 `model_id` 追溯尺寸、几何判决和产物。截图适合讨论外观，验收依据是 `atta_inspect` 的测量结果和校验回执。
+每次交付都应能从 Spec v3 重建模型，并用同一 `model_id` 追溯尺寸、几何判决和产物。支持按 `intent`（`manufacture` | `asset` | `scene` | `concept`）分级验收，截图适合讨论外观，验收依据是 `atta_inspect` 的测量结果和校验回执。
 
 ## 1. 准备可重建的模型
 

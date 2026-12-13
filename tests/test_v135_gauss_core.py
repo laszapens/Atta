@@ -65,8 +65,8 @@ print(json.dumps({
         capture_output=True, text=True, env=env, check=True,
     )
     info = json.loads(proc.stdout.strip())
-    assert info["version"] == "1.3.6beta"
-    assert info["codename"] == "gauss-core"
+    assert info["version"] == "1.4.0beta"
+    assert info["codename"] == "forma-hands"
     assert info["leaked"] == [], f"Leaked heavy modules: {info['leaked']}"
     assert info["tool_names"] == ["atta_model", "atta_inspect", "atta_deliver", "atta_module"]
     assert info["schema_chars"] < 4200, f"Schema too large: {info['schema_chars']} chars"
@@ -302,7 +302,7 @@ def _zero_engine_coupling_and_thin_facade():
             sys.executable,
             "-c",
             "from atta import engine; d = engine.doctor(); s = engine.seed(op='stats'); "
-            "assert d['ok'] and d['version'] == '1.3.6beta' and s['total'] == 52; "
+            "assert d['ok'] and d['version'] == '1.4.0beta' and s['total'] == 52; "
             "print(d['version'], s['total'])",
         ],
         capture_output=True, text=True, env=env, check=True,
@@ -349,10 +349,10 @@ def _workspace_plugin_mcp_launch():
     en_res = json.loads(by_id[4]["result"]["content"][0]["text"])
     t_after = by_id[5]["result"]["tools"]
 
-    assert srv["version"] == "1.3.6beta", f"Wrong version loaded: {srv}"
+    assert srv["version"] == "1.4.0beta", f"Wrong version loaded: {srv}"
     assert caps["tools"]["listChanged"] is True
     assert [t["name"] for t in t_init] == ["atta_model", "atta_inspect", "atta_deliver", "atta_module"]
-    assert doc_res["ok"] and doc_res["data"]["version"] == "1.3.6beta"
+    assert doc_res["ok"] and doc_res["data"]["version"] == "1.4.0beta"
     assert en_res["ok"] and en_res["data"]["tool"] == "atta_sculpt"
     assert any(n.get("method") == "notifications/tools/list_changed" for n in notifs)
     assert len(t_after) == 5

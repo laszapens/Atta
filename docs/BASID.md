@@ -1,4 +1,4 @@
-# Geometry and basid in Atta v1.3.6beta (`gauss-core`)
+# Geometry and basid in Atta v1.4.0beta (`forma-hands`)
 
 Atta builds geometry, checks dimensions and exports files. **basid** is a separate
 package and MCP server for texture sets, planned cameras, measured framing,

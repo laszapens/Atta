@@ -157,7 +157,7 @@ def test_core_prompts_and_templates(home):
         "atta://models/{model_id}/manifest", "atta://models/{model_id}/preview/{filename}",
     }
     prompts = _rpc("prompts/list")["result"]["prompts"]
-    assert {p["name"] for p in prompts} == {"cad_hard_surface", "organic_sculpt", "se3_assembly", "dfm_review"}
+    assert {p["name"] for p in prompts} == {"universal_asset", "scene_composition", "cad_hard_surface", "organic_sculpt", "se3_assembly", "dfm_review"}
     for prompt in prompts:
         assert all(a["type"] == "string" and "required" in a for a in prompt["arguments"])
         key = prompt["arguments"][0]["name"]

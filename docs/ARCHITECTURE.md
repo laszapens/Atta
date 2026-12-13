@@ -1,6 +1,6 @@
 # Architecture
 
-> **Atta v1.3.6beta (`gauss-core`)** builds, measures, previews and exports geometry without Blender. See the [release notes](RELEASE-1.3.6beta.md) for kernel changes and the [original module design](V1.3.5_ARCHITECTURE.md) for historical context.
+> **Atta v1.4.0beta (`forma-hands`)** builds, measures, previews and exports universal 3D assets, scenes, and CAD geometry without Blender. See the [1.4.0beta release notes](RELEASE-1.4.0beta.md), [1.3.6beta release notes](RELEASE-1.3.6beta.md), and the [original module design](V1.3.5_ARCHITECTURE.md) for context.
 
 ## 1. The product decision
 

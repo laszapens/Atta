@@ -1,11 +1,13 @@
-# Roadmap — from foundation to `gauss-core` (`v1.3.6beta`)
+# Roadmap — from foundation to `forma-hands` (`v1.4.0beta`)
 
-Atta evolved from the v1.2 public foundation into a zero-Blender, modular
-parametric CAD, SE(3) assembly, local seed hub, and sparse SDF sculpting kernel.
+Atta evolved from the v1.2 public foundation and v1.3 `gauss-core` into zero-Blender,
+universal LLM 3D modeling hands (`forma-hands`) supporting `intent`-graded verification,
+declarative Quad/SubD authoring, expressive Form-to-SDF sculpting, spatial layout,
+multi-material appearance, SE(3) assembly, and local seed reuse.
 The phases below record what is done and what is explicitly next, so a reader can
 tell shipped capability from aspiration.
 
-## Current baseline (`v1.3.6beta` — `gauss-core`)
+## Current baseline (`v1.4.0beta` — `forma-hands`)
 
 | Dimension | State | Evidence |
 |---|---|---|

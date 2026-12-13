@@ -57,7 +57,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url)) // .../plugin/lib
 const NL = String.fromCharCode(10)
-const VERSION = '1.3.6-beta.0'
+const VERSION = '1.4.0-beta.0'
 const PLUGIN_NAME = '@atta/dsh-atta'
 const DIAGNOSTIC_TOOL = 'atta_plugin_status'
 
@@ -980,7 +980,7 @@ function toolSpecs() {
         curvature: { type: 'boolean' },
         probe: { description: 'Probe name, object, or array' },
         preview: { type: 'boolean', default: false },
-        preview_modes: { type: 'array', items: { type: 'string' }, description: 'quad|zebra|curvature|normal|depth|matcap' },
+        preview_modes: { type: 'array', items: { type: 'string' }, description: 'quad|lit|zebra|curvature|normal|depth|matcap' },
         views: { type: 'array', items: { type: 'string' } },
         res: { type: 'integer', default: 512 },
         outdir: { type: 'string' },

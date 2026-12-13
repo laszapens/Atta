@@ -1,9 +1,9 @@
 ---
 name: atta
-description: Atta 1.3.6beta (gauss-core) for Spec v3 CAD, assemblies and SDF sculpting. Use four core tools to build, inspect, export and discover optional modules without starting Blender.
+description: Atta 1.4.0beta (forma-hands) for universal 3D modeling (intent-graded Quad/SubD, Form-to-SDF, spatial layout, multi-material) and Spec v3 CAD/assemblies. Use four core tools to build, inspect, export and discover optional modules without starting Blender.
 ---
 
-# Atta 1.3.6beta (`gauss-core`)
+# Atta 1.4.0beta (`forma-hands`)
 
 Use millimetres and degrees by default, with +Z up. The blank-slate kernel has no built-in recipes. Start from a `graph` or `assembly`, or inspect a local seed. Use the model ID from the latest accepted revision.
 

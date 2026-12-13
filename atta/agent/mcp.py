@@ -235,6 +235,28 @@ def _read_resource(uri: str) -> dict:
 
 
 _PROMPTS = {
+    "universal_asset": (
+        "Create a multi-zone 3D prop, character or concept asset.",
+        {"brief": "Subject, silhouette and style", "materials": "Semantic tags and materials/colors"},
+        "Build with quad_box/quad_cylinder/quad_edit (extrude_face, inset_face, quad_bevel, "
+        "crease_edges, subdivide_levels) or expressive skeleton/silhouette. Set intent='asset', "
+        "material_map and bake_ao=true, then inspect with preview_modes=['lit','quad'] and deliver "
+        "GLB or interactive viewer_html.",
+    ),
+    "scene_composition": (
+        "Compose and ground a multi-object 3D scene.",
+        {"brief": "Objects, layout relationships and environment", "bounds": "Scene footprint in mm"},
+        "Author or sprout scene parts, position them cleanly with place_on, scatter_on or "
+        "distribute_along_curve, set intent='scene' and material_map, then verify grounding, "
+        "inspect with lit/quad previews and deliver GLB or viewer_html.",
+    ),
+    "organic_sculpt": (
+        "Develop an organic character or sculptural form.",
+        {"brief": "Shape, pose and silhouette", "constraints": "Optional frozen ports or symmetry"},
+        "Start from skeleton (backend='sparse_dc', pose, profile_scale, tags) or smooth silhouette, "
+        "then refine with sculpt_field (reuse_sdf=true, mirror_x=true, paint_tag). Set intent='asset' "
+        "(or 'manufacture' with freeze_ports), check lit/curvature previews and export GLB or 3MF.",
+    ),
     "cad_hard_surface": (
         "Build and verify a dimensioned hard-surface part.",
         {"brief": "Part and function", "dimensions": "Critical dimensions and fits in mm"},
@@ -242,13 +264,6 @@ _PROMPTS = {
         "Use B-Rep fillet or chamfer on analytic edges. Inspect hole clearance, wall thickness "
         "and zebra previews. Use the solver module for constrained fits. Request STEP only "
         "when the graph supports exact export.",
-    ),
-    "organic_sculpt": (
-        "Develop an organic shape with protected interfaces.",
-        {"brief": "Shape and silhouette", "constraints": "Frozen ports and minimum wall in mm"},
-        "Build an sdf_blend base with atta_model. Enable sculpt and use atta_sculpt with "
-        "freeze_ports for the interfaces. Record voxel size, compare the new model to its "
-        "parent, and check curvature, wall thickness and silhouette before GLB or 3MF export.",
     ),
     "se3_assembly": (
         "Constrain an SE(3) assembly and check its motion.",

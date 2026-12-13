@@ -40,12 +40,12 @@ def _semver_from_pep440(py_ver: str) -> str:
 
 
 def test_package_and_plugin_versions_match():
-    assert version.VERSION == "1.3.6beta"
-    assert version.CODENAME == "gauss-core"
+    assert version.VERSION == "1.4.0beta"
+    assert version.CODENAME == "forma-hands"
     pep_ver = _pyproject_version()
-    assert pep_ver == "1.3.6b0"
+    assert pep_ver == "1.4.0b0"
     js_ver = _semver_from_pep440(pep_ver)
-    assert js_ver == "1.3.6-beta.0"
+    assert js_ver == "1.4.0-beta.0"
 
     root_pkg = json.loads(_read("package.json"))
     plugin_pkg = json.loads(_read("plugin/package.json"))
@@ -72,26 +72,26 @@ def test_live_engine_counts():
     assert set(MODULES) == {
         "assembly", "solver", "sculpt", "perception", "seeds", "design", "blender_studio",
     }
-    assert cat["version"] == "1.3.6beta"
-    assert cat["codename"] == "gauss-core"
+    assert cat["version"] == "1.4.0beta"
+    assert cat["codename"] == "forma-hands"
     assert cat["kernel_mode"] == "blank_slate"
     assert len(cat["recipes"]) == 0
     assert len(cat["materials"]) == 53
-    assert len(cat["features"]) >= 77
+    assert len(cat["features"]) >= 84
     assert len(assembly.MATE_TYPES) == 20
 
 
 def test_install_and_handoff_guides_match_current():
     install_md = _read("INSTALL_ANTIGRAVITY.md")
     handoff_md = _read("HANDOFF_ATTA_1.3.5BETA.md")
-    release_md = _read("docs/RELEASE-1.3.6beta.md")
+    release_md = _read("docs/RELEASE-1.4.0beta.md")
     readme_md = _read("README.md")
     readme_zh = _read("README.zh-CN.md")
     llms_txt = _read("llms.txt")
     skill_md = _read("SKILL.md")
     for text in (install_md, release_md, readme_md, readme_zh, llms_txt, skill_md):
-        assert "1.3.6beta" in text
-        assert "gauss-core" in text
+        assert "1.4.0beta" in text
+        assert "forma-hands" in text
         assert "atta_module" in text
     assert "1.3.5beta" in handoff_md and "gauss-core" in handoff_md
     for text in (install_md, handoff_md, release_md):
