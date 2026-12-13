@@ -672,7 +672,7 @@ def verify(mesh: M.Mesh, *, constraints=None, expected_genus=None,
            assumptions=None, reference_mesh: M.Mesh | None = None,
            kernel_mesh: M.Mesh | None = None, intent: str = "manufacture") -> dict:
     """Grade a mesh by its intended use. Explicit budgets apply at every level."""
-    intent = intent.strip().lower() if isinstance(intent, str) else ""
+    intent = "manufacture" if intent is None else (intent.strip().lower() if isinstance(intent, str) else "")
     if intent not in INTENTS:
         raise AttaError("bad_intent", "unknown verification intent", path="intent",
                         fix="choose one of %s" % ", ".join(INTENTS))

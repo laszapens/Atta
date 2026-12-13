@@ -339,8 +339,9 @@ def test_kernel_inspection_delivery_share_spec_and_adapt_verify(tmp_path, monkey
     monkeypatch.setenv("ATTA_HOME", str(tmp_path))
     cage = QuadMesh.box_cage([80., 60., 40.])
     spec = {
+        "schema": "atta.spec/v3",
         "name": "Two zones", "material_map": {"top": "#0000FF", "*": "#FF0000"},
-        "bake_ao": True, "intent": {"category": "prop"},
+        "bake_ao": True, "intent": "asset",
         "model": {"kind": "graph", "features": [
             {"id": "shell", "op": "subd_cage", "args": {
                 "verts": cage.verts.tolist(), "faces": [list(f) for f in cage.faces],
@@ -362,7 +363,7 @@ def test_kernel_inspection_delivery_share_spec_and_adapt_verify(tmp_path, monkey
 
     def with_intent(mesh, *, intent=None, **kwargs):
         intents.append(intent)
-        return original_verify(mesh, **kwargs)
+        return original_verify(mesh, intent=intent, **kwargs)
 
     monkeypatch.setattr(appearance, "bake_vertex_ao", trace_ao)
     monkeypatch.setattr(verify, "verify", legacy)

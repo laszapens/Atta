@@ -1017,7 +1017,9 @@ def _run_verify(
     try:
         sig = _py_inspect.signature(verifymod.verify)
         if "intent" in sig.parameters:
-            kwargs["intent"] = (rec.get("spec") or {}).get("intent")
+            intent_val = (rec.get("spec") or {}).get("intent")
+            if intent_val is not None:
+                kwargs["intent"] = intent_val
         if "reference_mesh" in sig.parameters or any(
             p.kind == _py_inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
         ):

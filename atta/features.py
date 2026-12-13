@@ -234,6 +234,10 @@ _LAZY_OP_PROVIDERS: dict[str, tuple[str, str | None]] = {
     # Form / silhouette / skeleton ops
     "silhouette": ("atta.families.form_ops", None),
     "skeleton": ("atta.families.form_ops", None),
+    # Spatial layout & procedural scattering ops
+    **{op: ("atta.families.layout_ops", None) for op in (
+        "place_on", "scatter_on", "distribute_along_curve",
+    )},
     # Generic mesh & generative ops
     **{op: ("atta.families.generic_ops", None) for op in (
         "deform", "heightmap", "hull", "minkowski", "morph",
