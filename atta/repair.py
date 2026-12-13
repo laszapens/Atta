@@ -638,8 +638,9 @@ def quadric_decimate(mesh: Mesh, target_faces: int, *, max_error=None,
     The default Manifold backend uses 0.2% of the bounding-box diagonal
     unless an explicit surface tolerance is supplied. ``method="qem"``
     enables Garland-Heckbert contractions on open or closed meshes. QEM
-    is uncapped by default. An explicit budget bounds cumulative vertex
-    motion conservatively, independently of the plane metric used for ranking.
+    is uncapped by default. An explicit budget bounds cumulative surface
+    displacement independently of the plane metric used for ranking. When
+    Manifold cannot reduce a closed mesh, try bounded QEM at the same budget.
 
     The target is best effort: topology and error take priority over face
     count. Unsupported inputs and rejected results are returned unchanged
@@ -673,8 +674,7 @@ def quadric_decimate(mesh: Mesh, target_faces: int, *, max_error=None,
 
     if method == "qem":
         report.update(max_error=None if max_error is None else error,
-                      error_bound_kind="cumulative_vertex_motion",
-                      contractions=0)
+                      error_bound_kind="cumulative_surface_displacement", contractions=0)
 
     def finish(result, reason, tolerance=0.0):
         result = result.copy()
@@ -690,21 +690,27 @@ def quadric_decimate(mesh: Mesh, target_faces: int, *, max_error=None,
     if error == 0 and (method != "qem" or max_error is not None):
         return finish(mesh, "zero_error_budget")
     before = mesh.topology()
-    if method == "qem":
-        if before["non_manifold_edges"] or before["degenerate_faces"]:
-            return finish(mesh, "input_not_manifold")
-        roundoff = float(np.max(np.abs(np.spacing(mesh.verts)))) * 2.0
-        budget = None if max_error is None else error - roundoff
+    roundoff = float(np.max(np.abs(np.spacing(mesh.verts)))) * 2.0
+
+    def bounded_qem(budget):
         result, reason, contractions, bound = qem_simplify(mesh, target, budget)
+        if not contractions:
+            return finish(mesh, reason if method == "qem" else "no_reduction_within_budget")
         after = result.topology()
         if (after["non_manifold_edges"] or after["degenerate_faces"]
                 or (before["closed"] and (not after["closed"]
                     or after["genus"] != before["genus"]
                     or after["n_components"] != before["n_components"]))):
             return finish(mesh, "topology_guard")
-        report.update(contractions=contractions,
-                      surface_error_bound=bound + roundoff if contractions else 0.)
+        report.update(contractions=contractions, topology_preserved=True,
+                      error_bound_kind="cumulative_surface_displacement",
+                      surface_error_bound=bound + roundoff)
         return finish(result, reason)
+
+    if method == "qem":
+        if before["non_manifold_edges"] or before["degenerate_faces"]:
+            return finish(mesh, "input_not_manifold")
+        return bounded_qem(None if max_error is None else error - roundoff)
 
     if not before["closed"] or before["degenerate_faces"]:
         return finish(mesh, "input_not_closed_manifold")
@@ -735,7 +741,6 @@ def quadric_decimate(mesh: Mesh, target_faces: int, *, max_error=None,
         else:
             scale = float(np.max(np.abs(verts))) if verts.size else 1.0
             import_error = max(1e-12 * max(scale, 1.0), float(np.finfo(np.float64).eps) * 8.0)
-        roundoff = float(np.max(np.abs(np.spacing(mesh.verts)))) * 2.0
         available = float(np.nextafter(error - import_error - roundoff, 0.0))
         if available <= import_error:
             return finish(mesh, "below_backend_precision")
@@ -762,8 +767,8 @@ def quadric_decimate(mesh: Mesh, target_faces: int, *, max_error=None,
                 else:
                     low = mid
         if best[1] >= len(mesh.faces):
-            report["surface_error_bound"] = 0.0
-            return finish(mesh, "no_reduction_within_budget")
+            report["fallback"] = "qem"
+            return bounded_qem(available)
         raw = best[0].to_mesh64()
         result = Mesh(np.asarray(raw.vert_properties)[:, :3] + origin,
                       np.asarray(raw.tri_verts, dtype=np.int64), dict(mesh.meta))

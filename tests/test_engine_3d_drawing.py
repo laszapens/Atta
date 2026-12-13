@@ -261,7 +261,7 @@ def test_engine_deliver_dxf_and_svg_drawing_graph_and_mesh_fallback(home, monkey
     assert deliv["status"] == "ok", deliv
     by_fmt = {f["format"]: f for f in deliv["files"]}
     assert set(by_fmt) == {"dxf", "svg_drawing"}
-    for fmt, row in by_fmt.items():
+    for row in by_fmt.values():
         assert row["ok"] is True
         p = Path(row["path"])
         assert p.is_file() and p.stat().st_size > 0

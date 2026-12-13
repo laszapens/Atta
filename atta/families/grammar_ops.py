@@ -296,8 +296,8 @@ def _parse_cf_string(text, path):
                    "for a centre or mirror angle")
     try:
         n = float(parts[1])
-    except ValueError:
-        raise _err("bad_arg", "symmetry order must be an integer", path, "use e.g. 'CF::Dihedral, 6'")
+    except ValueError as exc:
+        raise _err("bad_arg", "symmetry order must be an integer", path, "use e.g. 'CF::Dihedral, 6'") from exc
     return {"type": kinds[head], "n": n}
 
 
@@ -441,6 +441,20 @@ def _union(protos, instances, scale_m, max_triangles, max_components, path, kind
         raise _err("grammar_triangle_budget", "%s output has %d triangles > max_triangles=%d"
                    % (kind, solid.num_tri(), max_triangles), path + ".args.max_triangles",
                    "lower segments/instances or raise max_triangles")
+    if kind == "lsystem" and len(parts) > 1:
+        # Tangent cylinder caps, joints and leaf tips leave slivers at the
+        # boolean seams. Collapse them in the solid, before triangulation,
+        # at most one ppm of the span and 0.1% of the thinnest feature.
+        bounds = np.asarray(solid.bounding_box()).reshape(2, 3)
+        smallest = min(np.linalg.norm(m[:3, :3], axis=0).min() for _, m in instances)
+        tolerance = float(min(np.ptp(bounds, axis=0).max() * 1e-6,
+                              smallest * scale_m * 1e-3))
+        cleaned = solid.simplify(tolerance)
+        if (cleaned.status() == mf.Error.NoError and not cleaned.is_empty()
+                and sorted(p.genus() for p in cleaned.decompose())
+                == sorted(p.genus() for p in solid.decompose())):
+            solid = cleaned
+            meta["seam_tolerance_m"] = tolerance
     raw = solid.to_mesh64() if hasattr(solid, "to_mesh64") else solid.to_mesh()
     verts = np.asarray(raw.vert_properties, dtype=np.float64)[:, :3]
     faces = np.asarray(raw.tri_verts, dtype=np.int64)
@@ -1041,10 +1055,11 @@ def expand_lsystem(g):
                 else:
                     x = rng.random() * sum(c[0].weight for c in cands)
                     acc = 0.0
-                    for p, scope in cands:
-                        acc += p.weight
+                    for candidate in cands:
+                        acc += candidate[0].weight
                         if x < acc:
                             break
+                    p, scope = candidate
                 for s, exprs in p.succ:
                     nxt.append((s, [_eval_num(e, scope, p.path + ".succ") for e in exprs]))
             if len(nxt) > g["max_symbols"]:

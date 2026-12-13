@@ -2,8 +2,7 @@
 
 QuadMesh / DeRose semi-sharp SubD, spline/NURBS freeform surfaces, Scheme 4 sparse narrow-band SDF sculpting with Hermite QEF Dual Contouring, 2.5D surface canvas, micro-scan instruments, and `QuadAsset` pipeline. Included in profiles: `sculpt`, `full`.
 
-## Organic Fillet / Blend Rule
-Use SDF smooth transitions (`smooth_union`, `sdf_blend`, `sculpt_field`) — **never** triangle-mesh beveling.
+Use SDF blends for organic transitions. Never bevel a triangle mesh.
 
 ## Operations (`op`)
 - `sculpt`: Scheme 4 local ROI sparse SDF sculpting. Params: `model_id`, `ops` (list of brushes), `voxel_size_mm`, `roi_bbox_mm`, `freeze_ports` (`[{id, origin, axis, radius, height, falloff}]`), `freeze_boxes`, `base_tag`, `post_smooth_iters` (`2`), `qef_lambda` (`0.05`), `sharp_angle_deg` (`35.0`), `commit` (`bool`), `optical` (`bool`).
@@ -13,12 +12,17 @@ Use SDF smooth transitions (`smooth_union`, `sdf_blend`, `sculpt_field`) — **n
 - `micro_scan`: Scientific inspection (`channels`: `"stm"` contact DEM microscope, `"laser"` 3D curvature comb + G1/G2 `fairness_score`, `"optical"` 50ms MatCap/Zebra/curvature, or `"all"`).
 - `quad_asset`: Build unified `QuadAsset` (`backend="auto"|"native"|"blender"`, `refine`, `freeze_ports`) with BVH semantic `weights` transfer and roundtrip Hausdorff/Chamfer/IoU + port-drift verify.
 
+## WP8 OpenVDB-style SDF operations
+
+Add these to `ops` inside `op="sculpt"` or a `sculpt_field` graph. They run on the native sparse grid, respect freeze masks and need no Blender.
+
+- `reinitialize` restores signed distances near the interface (`iterations=6`, `cfl=0.45`, capped at 0.5).
+- `morph_offset` expands (+) or erodes (−). **`distance` passes through in metres** even in the mm adapter. For +0.5 mm use `{"op":"morph_offset","distance":0.0005}`. Reinitializes by default.
+- `morph_open` erodes then dilates to remove thin projections. `morph_close` dilates then erodes to fill gaps. Both take a nonnegative `radius` in model units (mm by default).
+- `curvature_smooth` applies mean curvature flow (`iterations=4`, `dt=0.12`, capped at 0.2). Recheck wall thickness and genus.
+
 ## Call Examples
-Direct tool:
-```json
-{"tool": "atta_sculpt", "args": {"op": "sculpt", "model_id": "mdl_org1", "voxel_size_mm": 0.5, "base_tag": "body", "commit": true, "ops": [{"op": "smooth_union", "blend": 2.5, "tag": "horn", "target": {"primitive": "cone", "center": [0, 0, 22], "r_bottom": 4, "r_top": 0.8, "height": 12}}]}}
-```
-Via `atta_module`:
+Use `atta_sculpt` directly when enabled, or call through the core.
 ```json
 {"tool": "atta_module", "args": {"action": "call", "module": "sculpt", "op": "micro_scan", "args": {"model_id": "mdl_org1", "channels": "all"}}}
 ```

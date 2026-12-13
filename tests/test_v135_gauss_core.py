@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""End-to-end verification suite for Atta v1.3.5 ("gauss-core").
+"""End-to-end verification suite for Atta v1.3.6beta ("gauss-core").
 
 Covers:
 1. Cold-start import speed, zero leaked heavy modules, and 4-tool MCP schema token budget.
@@ -20,10 +20,12 @@ import tempfile
 import time
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[1]
 
 
-def test_cold_start_and_token_budget():
+def _cold_start_and_token_budget():
     script = r"""
 import json, sys, time
 t0 = time.perf_counter()
@@ -71,19 +73,9 @@ print(json.dumps({
     return info
 
 
-def test_blender_free_hard_surface_and_organic_workflows(out_dir: Path | None = None):
-    os.environ["ATTA_BLENDER"] = str(REPO / "__nonexistent_blender__")
-    work = out_dir or Path(tempfile.mkdtemp(prefix="atta_v135_e2e_"))
-    os.environ["ATTA_HOME"] = str(work / ".atta")
-
-    if str(REPO) not in sys.path:
-        sys.path.insert(0, str(REPO))
+def _hard_surface(work: Path):
     from atta.agent import tools
-    from atta.core.registry import REGISTRY
     import trimesh
-
-    REGISTRY.reset()
-    results = {}
 
     # 1. Hard-surface industrial B-Rep fillet (zero generic mesh bevel!)
     bracket_spec = {
@@ -140,7 +132,7 @@ def test_blender_free_hard_surface_and_organic_workflows(out_dir: Path | None = 
     with zipfile.ZipFile(files_by_fmt["3mf"]["path"], "r") as zf:
         assert "3D/3dmodel.model" in zf.namelist()
         assert b"<triangle" in zf.read("3D/3dmodel.model")
-    results["hard_surface"] = {
+    return {
         "model_id": mid1,
         "volume_mm3": r_mod["data"]["facts"]["volume_mm3"],
         "verdict": r_insp["data"]["verify"]["verdict"],
@@ -149,6 +141,12 @@ def test_blender_free_hard_surface_and_organic_workflows(out_dir: Path | None = 
         "deliver_files": {k: v["bytes"] for k, v in files_by_fmt.items()},
     }
 
+def _organic_and_modules(work: Path):
+    from atta.agent import tools
+    from atta.core.registry import REGISTRY
+
+    REGISTRY.reset()
+    results = {}
     # 2. Organic SDF smooth transition (no mesh bevel needed!)
     organic_spec = {
         "schema": "atta.spec/v3",
@@ -267,7 +265,7 @@ def test_blender_free_hard_surface_and_organic_workflows(out_dir: Path | None = 
     return results
 
 
-def test_zero_engine_coupling_and_thin_facade():
+def _zero_engine_coupling_and_thin_facade():
     import ast
 
     engine_importers = []
@@ -316,13 +314,15 @@ def test_zero_engine_coupling_and_thin_facade():
     }
 
 
-def test_workspace_plugin_mcp_launch():
+def _workspace_plugin_mcp_launch():
     cfg_path = REPO.parent / ".agents" / "plugins" / "atta" / "mcp_config.json"
     if not cfg_path.is_file():
-        return {"skipped": True}
+        cfg_path = REPO / "plugins" / "atta" / ".mcp.json.example"
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))["mcpServers"]["atta"]
+    assert cfg["args"][:2] == ["-m", "atta.agent.mcp"]
     env = dict(os.environ)
-    env.update(cfg["env"])
+    env.update(cfg.get("env", {}))
+    env.update(PYTHONPATH=str(REPO), ATTA_ROOT=str(REPO), ATTA_PROFILE="core")
     env["ATTA_HOME"] = str(Path(tempfile.mkdtemp(prefix="atta_ws_mcp_")))
 
     reqs = "\n".join([
@@ -335,7 +335,7 @@ def test_workspace_plugin_mcp_launch():
     ]) + "\n"
 
     proc = subprocess.run(
-        [cfg["command"], *cfg["args"]],
+        [sys.executable, *cfg["args"]], cwd=REPO,
         input=reqs, capture_output=True, text=True, env=env, check=True, timeout=30,
     )
     msgs = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
@@ -353,6 +353,7 @@ def test_workspace_plugin_mcp_launch():
     assert caps["tools"]["listChanged"] is True
     assert [t["name"] for t in t_init] == ["atta_model", "atta_inspect", "atta_deliver", "atta_module"]
     assert doc_res["ok"] and doc_res["data"]["version"] == "1.3.6beta"
+    assert en_res["ok"] and en_res["data"]["tool"] == "atta_sculpt"
     assert any(n.get("method") == "notifications/tools/list_changed" for n in notifs)
     assert len(t_after) == 5
     return {
@@ -366,13 +367,49 @@ def test_workspace_plugin_mcp_launch():
     }
 
 
+def test_cold_start_and_token_budget():
+    _cold_start_and_token_budget()
+
+
+@pytest.fixture
+def blender_free_workspace(tmp_path, monkeypatch):
+    from atta.core.registry import REGISTRY
+
+    monkeypatch.setenv("ATTA_HOME", str(tmp_path / ".atta"))
+    monkeypatch.setenv("ATTA_BLENDER", str(REPO / "__nonexistent_blender__"))
+    REGISTRY.reset()
+    try:
+        yield tmp_path
+    finally:
+        REGISTRY.reset()
+
+
+def test_blender_free_hard_surface_and_organic_workflows(blender_free_workspace):
+    _organic_and_modules(blender_free_workspace)
+
+
+def test_blender_free_exact_cad_workflow(blender_free_workspace):
+    pytest.importorskip("build123d")
+    _hard_surface(blender_free_workspace)
+
+
+def test_zero_engine_coupling_and_thin_facade():
+    _zero_engine_coupling_and_thin_facade()
+
+
+def test_workspace_plugin_mcp_launch():
+    _workspace_plugin_mcp_launch()
+
+
 if __name__ == "__main__":
-    cold = test_cold_start_and_token_budget()
-    decouple = test_zero_engine_coupling_and_thin_facade()
-    ws_mcp = test_workspace_plugin_mcp_launch()
+    cold = _cold_start_and_token_budget()
+    decouple = _zero_engine_coupling_and_thin_facade()
+    ws_mcp = _workspace_plugin_mcp_launch()
     out_dir = REPO / "_e2e_verify"
     out_dir.mkdir(parents=True, exist_ok=True)
-    e2e = test_blender_free_hard_surface_and_organic_workflows(out_dir=out_dir)
+    os.environ["ATTA_HOME"] = str(out_dir / ".atta")
+    os.environ["ATTA_BLENDER"] = str(REPO / "__nonexistent_blender__")
+    e2e = {"hard_surface": _hard_surface(out_dir), **_organic_and_modules(out_dir)}
     print(json.dumps({
         "cold_start": cold,
         "decoupling": decouple,

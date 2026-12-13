@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 
 from atta.errors import AttaError
+from atta.bvh import get_bvh
 from atta.mesh import Mesh, concat
 from atta.primitives import box, sphere, torus
 from atta.repair import laplacian_smooth, quadric_decimate
@@ -56,7 +57,29 @@ def test_thin_torus_preserves_handle():
     assert result.topology()["genus"] == 1
     assert result.topology()["n_components"] == 1
     assert len(result.faces) < len(source.faces)
-    assert result.meta["decimation"]["surface_error_bound"] <= 0.00002
+    bound = result.meta["decimation"]["surface_error_bound"]
+    assert bound <= 0.00002
+    # Check the reported bound independently, including triangle interiors.
+    for mesh, reference in ((source, result), (result, source)):
+        tri = mesh.verts[mesh.faces]
+        samples = np.vstack([mesh.verts, tri.mean(axis=1),
+                             (tri[:, 0] + tri[:, 1]) / 2,
+                             (tri[:, 1] + tri[:, 2]) / 2,
+                             (tri[:, 2] + tri[:, 0]) / 2])
+        assert get_bvh(reference).closest_points(samples)[0].max() <= bound
+
+
+def test_bounded_qem_can_move_tangentially_but_preserves_sharp_corners():
+    ring = torus(0.025, 0.001, seg_major=128, seg_minor=32)
+    reduced = quadric_decimate(ring, 7500, method="qem", max_error=2e-5)
+    report = reduced.meta["decimation"]
+    assert report["target_reached"] and report["contractions"] >= 346
+    assert report["surface_error_bound"] <= 2e-5
+    assert reduced.topology()["genus"] == 1 and reduced.topology()["closed"]
+    cube = box([0.01] * 3)
+    unchanged = quadric_decimate(cube, 4, method="qem", max_error=2e-5)
+    np.testing.assert_array_equal(cube.verts, unchanged.verts)
+    np.testing.assert_array_equal(cube.faces, unchanged.faces)
 
 
 def test_open_input_is_preserved_with_reason():

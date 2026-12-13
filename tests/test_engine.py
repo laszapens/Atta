@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Engine integration: verbs, state, assumptions and receipts (blank-slate 1.3.1beta)."""
+"""Engine facade integration with the blank-slate gauss-core kernel."""
 
 from __future__ import annotations
 
@@ -82,7 +82,12 @@ def test_catalog_lists_blank_slate_and_features(home):
     assert "difference" in out["features"]
     assert "shell" in out["features"]
     assert out["materials"]
-    assert "spec_schema" in out
+    assert "profile" in out["modules"]
+    assert set(out["native_formats"]) == {"glb", "3mf", "obj", "stl"}
+    schema = engine.spec(op="schema")
+    assert schema["schema"] == "atta.spec/v3"
+    assert {"graph", "assembly"} <= set(schema["model_kinds"])
+    assert "not_on_face" in schema["graph_model"]["features"]
 
 
 def test_model_external_recipe_is_closed_and_persisted(home, temp_recipe):
@@ -157,14 +162,16 @@ def test_variant_returns_ranked_candidates(home):
 def test_run_pipeline_threads_model_id(home):
     out = engine.run([
         {"tool": "atta_model", "args": {"spec": _plate_spec(), "quality": "draft"}},
-        {"tool": "atta_verify", "args": {"model_id": {"$prev": "model_id"},
-                                          "level": "basic"}},
-        {"tool": "atta_describe", "args": {"model_id": {"$ref": "model_id"},
-                                            "probe": "bbox"}},
+        {"tool": "atta_inspect", "args": {"model_id": "$prev", "level": "basic"}},
+        {"tool": "atta_inspect", "args": {"model_id": "$prev", "verify": False,
+                                           "probe": "bbox"}},
     ])
-    assert out["status"] == "ok"
-    assert [row["ok"] for row in out["steps"]] == [True, True, True]
-    assert out["results"][1]["verdict"] in ("pass", "degraded")
+    assert out["ok"], out
+    results = [row["result"] for row in out["steps"]]
+    assert [row["ok"] for row in results] == [True, True, True]
+    assert [row["data"]["model_id"] for row in results] == [out["last_model_id"]] * 3
+    assert results[1]["data"]["verify"]["verdict"] == "pass"
+    assert "bbox" in results[2]["data"]["probes"]
 
 
 def test_rebuild_from_spec_after_process_state_loss(home):

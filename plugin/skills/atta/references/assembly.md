@@ -1,86 +1,47 @@
-# 装配（multi-part assembly）
+# 装配与配合
 
-单件用 `model.kind="recipe"|"graph"`；**需要零件间相对定位**才用 assembly。
-不要把一个多零件产品做成单个合并网格再叫它装配。
+单件用 Spec v3 的 `graph`。需要相对定位、运动或装配校验时，在 `atta_model.spec` 中使用 `kind="assembly"`，为各零件保留独立 ID。
 
-## 结构
+## 示例
 
 ```json
-{"schema": "atta.spec/v3", "name": "clamp",
- "model": {"kind": "assembly",
-   "parts": [
-     {"id": "base", "model": {"kind": "graph", "output": "out",
-       "features": [{"id":"out","op":"box","args":{"size":[80,50,10]}}]}},
-     {"id": "cap", "model": {"kind": "graph", "output": "out",
-       "features": [{"id":"out","op":"box","args":{"size":[80,50,6]}}]}}
-   ],
-   "ports": [
-     {"part": "base", "id": "up", "origin_mm": [0,0,10],
-      "axis": [0,0,1], "radius_mm": 25},
-     {"part": "cap", "id": "down", "origin_mm": [0,0,0],
-      "axis": [0,0,1], "radius_mm": 25}
-   ],
-   "mates": [
-     {"id": "m1", "type": "coincident", "a": "base.up", "b": "cap.down"}
-   ]}}
+{
+  "schema": "atta.spec/v3",
+  "name": "pin_on_plate",
+  "model": {
+    "kind": "assembly",
+    "parts": [
+      {"id":"plate","fixed":true,"graph":{"features":[
+        {"id":"plate","op":"box","args":{"size":[80,60,10],"center":[40,30,5]}}
+      ]}},
+      {"id":"pin","graph":{"features":[
+        {"id":"pin","op":"cylinder","args":{"radius":5,"height":30,"center":[40,30,25]}}
+      ]}}
+    ],
+    "mates": [
+      {"id":"m1","type":"concentric","a":"plate","b":"pin",
+       "port_a":"axis_z","port_b":"axis_z","offset_mm":20}
+    ],
+    "solver": {"max_nfev":200,"tolerance_mm":0.01}
+  }
+}
 ```
 
-## ports
+`a` 和 `b` 引用零件，`port_a` 和 `port_b` 指定端口。示例使用包围盒轴。实际装配可在每个零件的 `ports` 内声明 `name`、`origin_mm`、`axis` 和 `x_axis`，用真实接口确定基准。
 
-声明一个装配参考坐标系：`{part, id, origin_mm, axis, radius_mm, normal?}`。
-也可以不声明，用自动端口：`center` / `axis_x|y|z` / `face_*`。
+## 20 种配合
 
-mate 的 `a` / `b` 写成 `"<part>.<port>"`。
+- 几何约束包括 `coincident`、`concentric`、`axis`、`plane`、`distance`、`angle`、`tangent`、`parallel`、`perpendicular`、`point_on_plane`。
+- 连接和运动约束包括 `lock`、`insert`、`gear`、`hinge`、`slider`、`ball_joint`、`cylindrical`、`slot`、`screw`、`rack_pinion`。
 
-## 13 种 mate
+## 检查
 
-`coincident` `concentric` `axis` `plane` `distance` `angle` `tangent`
-`gear` `insert` `parallel` `perpendicular` `lock` `point_on_plane`
+`atta_inspect` 返回装配信息和校验回执。核对各零件闭合性、配合残差 `residual_mm`、自由度 `assembly.dof.dof`、冲突和干涉。示例中的销轴可自由旋转，预期保留一个自由度。对有意保留的运动，按设计行程检查碰撞。
 
-常用：
+把以下参数传给 `atta_module` 可读取分析方法。`assembly` 支持 `mass_properties`、`sweep_motion`、`tolerance_stack`、`seat_contact` 和 `resolve_collisions` 等操作。
 
-```jsonc
-{"type":"coincident","a":"base.up","b":"cap.down"}
-{"type":"concentric","a":"shaft.axis","b":"hole.bore"}
-{"type":"distance","a":"base.up","b":"cap.down","value_mm":2.0}
-{"type":"angle","a":"arm.axis","b":"base.x","value_deg":30}
+```json
+{"action":"skill","module":"assembly"}
 ```
 
-## DOF
-
-`model` 返回 `dof`（来自 mate Jacobian 的秩，不是猜的）与
-`fully_constrained`。**`dof > 0` 说明还有自由度没约束住**——
-`verify` 会把它当门（gate）。
-
-不是"能拼上就算对"：欠约束的装配会在下游漂移。
-
-## 装配 verify
-
-比单件多查：
-
-- 每个 part 各自是闭合实体（per-part solids）
-- 每条 mate 的残差 `residual_mm`
-- DOF 门
-- broadphase 碰撞（`collisions`）
-- clearance / envelope
-
-返回的是**装配 receipt**，里面按 part、按 mate 分列。单件 receipt 不能替代它。
-
-## 装配 describe
-
-`describe` 在装配上额外给 `assembly.part_count` / `parts` / `mates`（含
-`residual_mm`）/ `dof` / `conflicts` / `collision` / `clearance` / `placements`。
-
-## 装配 deliver
-
-写**按零件命名的 GLB** + 每个零件的 OBJ/STL + assembly receipt。
-不是把整装配合成一个网格。
-
-## 常见问题
-
-| 现象 | 原因 | 修法 |
-|---|---|---|
-| `dof > 0` | mate 不足或端口选错 | 加 mate，或换 `lock` 兜底 |
-| mate `residual_mm` 大 | 端口几何上无法同时满足 | 检查端口轴是否平行；用 `distance` 代替硬 `coincident` |
-| `collisions` 非零 | 零件实际穿模 | 加 clearance，或改端口偏置 |
-| `conflicts` 非空 | mate 之间互相矛盾 | 去掉过约束的那条 |
+用 `atta_deliver` 导出。核对 GLB 的零件名及装配位置。需要 STEP 时还须检查每个零件是否有解析表示，确认导出报告没有遗漏零件。
