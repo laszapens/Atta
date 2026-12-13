@@ -992,7 +992,7 @@ function toolSpecs() {
         'Verify-gated native export (glb, 3mf, stl, obj, step, dxf, svg_drawing + manifest; zero Blender).',
       parameters: {
         model_id: { type: 'string' },
-        formats: { type: 'array', items: { type: 'string' }, description: 'glb|3mf|stl|obj|step|dxf|svg_drawing|blend' },
+        formats: { type: 'array', items: { type: 'string' }, description: 'glb|3mf|stl|obj|step|dxf|svg_drawing|blend|viewer_html|bundle' },
         outdir: { type: 'string' },
         name: { type: 'string' },
         allow_degraded: { type: 'boolean', default: false },
