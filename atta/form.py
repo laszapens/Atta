@@ -31,13 +31,15 @@ Three mechanisms close that gap without asking a model to read a render:
     per-view IoU plus signed area error, so "the numbers matched but it looks
     wrong" becomes a number an agent can act on.
 
-Everything here is pure numpy and metre-based, like the rest of the kernel.
-Public entry points take millimetres and convert at the boundary.
+The Python kernels use metres. The graph adapters convert model units at
+the boundary. Both solid builders default to marching tetrahedra. Sparse
+dual contouring retains the sampled field for subsequent sculpt operations.
 """
 
 from __future__ import annotations
 
 import math
+from itertools import product
 
 import numpy as np
 
@@ -78,10 +80,152 @@ def _isosurface(phi, org, spacing):
     return marching_tets(phi, org, spacing)
 
 
+def _number(value, path):
+    try:
+        number = float(value)
+    except (ValueError, TypeError, OverflowError):
+        number = math.nan
+    if isinstance(value, (bool, np.bool_)) or not math.isfinite(number):
+        raise AttaError("bad_arg", "expected a finite number", path=path)
+    return number
+
+
+def _tag(value, path):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise AttaError("bad_arg", "tag must be a non-empty string", path=path)
+    return value.strip()
+
+
+def _backend(backend, voxel_size, voxel_size_mm):
+    if backend not in ("marching_tets", "sparse_dc"):
+        raise AttaError("bad_arg", "backend must be marching_tets or sparse_dc", path="backend")
+    if voxel_size_mm is not None:
+        if voxel_size is not None:
+            raise AttaError("bad_arg", "specify only one voxel size", path="voxel_size")
+        voxel_size = _number(voxel_size_mm, "voxel_size_mm") * 1e-3
+    if voxel_size is not None:
+        voxel_size = _number(voxel_size, "voxel_size")
+        if voxel_size <= 0.0:
+            raise AttaError("bad_arg", "voxel_size must be positive", path="voxel_size")
+        backend = "sparse_dc"
+    return backend, voxel_size
+
+
+def _sparse_form(field, lo, hi, h, kind, *, lipschitz=1.0, bounds=None, tags=()):
+    """Sample a narrow band with conservative, hierarchical brick-box rejection.
+
+    A field with Lipschitz bound L can vary by at most L times the half
+    diagonal from the centre of a box. Skeletons supply tighter bounds per
+    contributor. The largest gradient bound protects the final voxel band.
+    """
+    from . import sculpt
+
+    # Centre the lattice between voxels on each world mirror plane. Opposite
+    # bricks then cover exactly reflected sets of sample positions.
+    grid = sculpt.SparseBrickSDF(np.full(3, 0.5 * h), h,
+                                 base_tag="body" if tags else "base")
+    size = grid.brick_size
+    step = size * h
+    pad = grid.band_dist + 2 * h
+    limits = np.floor((np.array([lo - pad, hi + pad]) - grid.origin) / step)
+    if not np.isfinite(limits).all() or np.any(np.abs(limits) > 2**50):
+        raise AttaError("sculpt_budget", "form exceeds the voxel index range", path="voxel_size")
+    lower, upper = limits.astype(np.int64)
+    grid._domain_min_brick = lower.copy()
+    grid._domain_max_brick = upper.copy()
+    # Half-open ranges in brick coordinates. Split only boxes intersecting
+    # the band, even when widely separated limbs span a huge virtual grid.
+    lower, upper = lower[None], upper[None] + 1
+    band = grid.band_dist * lipschitz
+    samples = 0
+    interior = []
+    while len(lower):
+        span = upper - lower
+        centers = (lower + upper) * (0.5 * step)
+        radius = np.linalg.norm(span * size - 1, axis=1) * (0.5 * h)
+        if bounds is None:
+            distance = field(*centers.T)
+            reach = band + lipschitz * radius
+            below, above = distance - reach, distance + reach
+        else:
+            below, above = bounds(*centers.T, radius, grid.band_dist)
+        samples += len(centers)
+        deep = above < 0
+        if deep.any():
+            # Delay materializing coarse signs until the surface fits its
+            # budget. A very fine requested voxel size can hide huge interiors.
+            interior.append((lower[deep], upper[deep]))
+        near = (below <= 0) & ~deep
+        leaf = (span == 1).all(axis=1)
+        for batch in sculpt._batches(lower[near & leaf]):
+            sites = batch[:, None, :] * size + sculpt._LOCAL
+            xyz = (sites.reshape(-1, 3) + 0.5) * h
+            owners = np.empty(len(xyz), dtype=np.int32) if tags else None
+            values = field(*xyz.T, owners=owners).reshape(len(batch), -1)
+            samples += values.size
+            keep = np.min(np.abs(values), axis=1) <= band
+            for key in map(tuple, batch[~keep & (values[:, 0] < 0)].tolist()):
+                grid.brick_signs[key] = -1
+            for i in np.flatnonzero(keep):
+                key = tuple(batch[i].tolist())
+                grid.ensure_brick(key).flat[:] = values[i]
+                if owners is not None:
+                    ids = owners.reshape(len(batch), -1)[i]
+                    for label in np.unique(ids):
+                        grid.paint_tag_brick(tags[label], key, ids == label)
+
+        split = near & ~leaf
+        a, b = lower[split], upper[split]
+        axes = np.argmax(span[split], axis=1)
+        rows = np.arange(len(axes))
+        mid = (a[rows, axes] + b[rows, axes]) // 2
+        lower, upper = np.tile(a, (2, 1)), np.tile(b, (2, 1))
+        lower[rows, axes] = mid
+        upper[rows + len(a), axes] = mid
+        if len(lower) > 16 * grid.max_bricks:
+            raise AttaError("sculpt_budget", "form exceeds the sparse brick budget",
+                            path="voxel_size", fix="increase voxel_size")
+
+    for starts, stops in interior:
+        for start, stop in zip(starts, stops):
+            for key in product(*(range(a, b) for a, b in zip(start, stop))):
+                grid.brick_signs[key] = -1
+
+    result = sculpt.dual_contour_extract(grid)
+    mesh = result["mesh"]
+    mesh.meta.update(kind=kind, op=kind, backend="sparse_dc")
+    grid._attach(mesh)
+    return mesh, {"backend": "sparse_dc", "samples": samples,
+                  "sparse_stats": result["info"]["sparse_stats"],
+                  "watertight": result["info"]["watertight"]}
+
+
+def _extract_form(field, lo, hi, spacing, kind, backend, **sparse_options):
+    if backend == "sparse_dc":
+        mesh, info = _sparse_form(field, lo, hi, spacing, kind, **sparse_options)
+    else:
+        coords, org, spacing = _field_grid(lo, hi, spacing)
+        phi = field(*coords)
+        del coords
+        if not all(np.min(np.take(phi, [0, -1], axis=axis)) > 0 for axis in range(3)):
+            raise AttaError("form_open", "the %s field touches the grid boundary" % kind,
+                            path="joints" if kind == "skeleton" else "views",
+                            fix="check the input extents and blend radius")
+        mesh = _isosurface(phi, org, spacing)
+        info = {"samples": int(phi.size)}
+    return mesh, {"spacing_mm": round(spacing * 1000.0, 4), **info,
+                  "method": METHOD, "exact": False}
+
+
 # ---------------------------------------------------------------- skeleton
 
 def _as_vec3(value, name, path, scale=1.0):
-    arr = np.asarray(value, dtype=np.float64).reshape(-1)
+    try:
+        arr = np.asarray(value, dtype=np.float64).reshape(-1)
+    except (TypeError, ValueError, OverflowError):
+        arr = np.empty(0)
     if arr.shape != (3,) or not np.isfinite(arr).all():
         raise AttaError("bad_arg", "%s must be 3 finite numbers" % name,
                         path=path, fix="pass [x, y, z] in mm")
@@ -110,7 +254,149 @@ def _smin(a, b, k):
     return b * (1.0 - h) + a * h - k * h * (1.0 - h)
 
 
-def skeleton_solid(joints, bones, *, segments=32, blend=0.0, resolution=0):
+def _pose_joints(placed, bones, pose):
+    """Compose local XYZ rotations and offsets along an a -> b bone forest."""
+    from .fieldtree import _rotation
+
+    if not isinstance(pose, dict):
+        raise AttaError("bad_arg", "pose must map joint ids to transforms", path="pose")
+    local = {}
+    for jid, transform in pose.items():
+        path = "pose.%s" % jid
+        if jid not in placed:
+            raise AttaError("unknown_input", "pose names unknown joint %r" % jid,
+                            path=path, fix="available joints: " + ", ".join(placed))
+        if not isinstance(transform, dict):
+            raise AttaError("bad_arg", "joint pose must be an object", path=path)
+        angles = _as_vec3(transform.get("rotate_deg", (0, 0, 0)), "rotate_deg",
+                          path + ".rotate_deg")
+        if "translate_mm" in transform:
+            offset = _as_vec3(transform["translate_mm"], "translate_mm",
+                              path + ".translate_mm", 1e-3)
+        else:
+            offset = _as_vec3(transform.get("translate", (0, 0, 0)), "translate",
+                              path + ".translate")
+        local[jid] = _rotation(angles), offset
+
+    children = {jid: [] for jid in placed}
+    incoming = set()
+    for bone in bones:
+        children[bone["a"]].append(bone["b"])
+        incoming.add(bone["b"])
+
+    # Follow roots in declaration order. Closed chains have no root, so start
+    # the remaining components at their first joint and visit each pivot once.
+    posed, rotations = {}, {}
+    identity, zero = np.eye(3), np.zeros(3)
+    roots = [jid for jid in placed if jid not in incoming]
+    for root in roots + list(placed):
+        if root in posed:
+            continue
+        queue = [(root, None)]
+        for jid, parent in queue:
+            if jid in posed:
+                continue
+            at, radius = placed[jid]
+            rotation, delta = local.get(jid, (identity, zero))
+            inherited = rotations.get(parent, identity)
+            if parent is not None:
+                at = posed[parent][0] + inherited @ (at - placed[parent][0])
+            posed[jid] = (at + inherited @ delta, radius)
+            rotations[jid] = inherited @ rotation
+            queue.extend((child, jid) for child in children[jid])
+    # Keep the original smooth-min reduction order independent of traversal.
+    placed.update(posed)
+    return rotations
+
+
+def _bone_profile(row, path, a, b, ra, rb, rotation):
+    """Prepare the local ellipse, quadratic radius and a distance variation bound."""
+    try:
+        scales = np.asarray(row.get("profile_scale", [1, 1]), dtype=float)
+    except (ValueError, TypeError, OverflowError):
+        scales = np.empty(0)
+    if scales.shape != (2,) or not np.isfinite(scales).all() or np.any(scales <= 0):
+        raise AttaError("bad_arg", "profile_scale must be two positive finite numbers",
+                        path=path + ".profile_scale")
+    sx, sy = map(float, scales)
+    roll = math.radians(_number(row.get("roll_deg", 0.0), path + ".roll_deg"))
+    mean = 0.5 * (ra + rb)
+    if row.get("radius_mid") is not None:
+        mid = _number(row["radius_mid"], path + ".radius_mid")
+    elif row.get("radius_mid_mm") is not None:
+        mid = _number(row["radius_mid_mm"], path + ".radius_mid_mm") * 1e-3
+    else:
+        mid = mean * (1 + _number(row.get("bulge", 0.0), path + ".bulge"))
+    if mid < 0:
+        raise AttaError("bad_arg", "midpoint radius must be non-negative", path=path)
+    amplitude = mid - mean
+    rmin, rmax = min(ra, rb), max(ra, rb)
+    if amplitude:
+        # A tapered quadratic can peak away from the midpoint.
+        t = np.clip(0.5 + (rb - ra) / (8 * amplitude), 0.0, 1.0)
+        extremum = ra + (rb - ra) * t + 4 * amplitude * t * (1 - t)
+        rmin, rmax = max(1e-5, min(rmin, extremum)), max(rmax, extremum)
+
+    ab = b - a
+    length2 = float(ab @ ab)
+    length = math.sqrt(length2)
+    scale = max(1., sx, sy)
+    anisotropic = sx != 1.0 or sy != 1.0
+    if anisotropic:
+        axis = ab / length if length2 > 1e-18 else np.array([0., 0., 1.])
+        # Project a rest-frame axis onto the section and carry it through FK,
+        # including rotations about the bone itself.
+        frame = np.eye(3) if rotation is None else rotation
+        ref = frame[:, 0] if abs(frame[:, 0] @ axis) < .999 else frame[:, 1]
+        u = ref - axis * (ref @ axis)
+        u /= np.linalg.norm(u)
+        v = np.cross(axis, u)
+        cs, sn = math.cos(roll), math.sin(roll)
+        u, v = (cs * u + sn * v) / sx, (-sn * u + cs * v) / sy
+
+    def distance(X, Y, Z, radius=None, band=0.0):
+        if anisotropic:
+            x, y, z = X - a[0], Y - a[1], Z - a[2]
+            du = x * u[0] + y * u[1] + z * u[2]
+            dv = x * v[0] + y * v[1] + z * v[2]
+            along = x * axis[0] + y * axis[1] + z * axis[2]
+            cap = along - np.clip(along, 0.0, length)
+            if radius is not None:
+                # Bound the three local coordinates independently. A thin
+                # section only expands the bound along its own scaled axis.
+                pad = radius + band * scale
+                lower = np.sqrt(np.maximum(np.abs(du) - pad / sx, 0.) ** 2
+                                + np.maximum(np.abs(dv) - pad / sy, 0.) ** 2
+                                + np.maximum(np.abs(cap) - pad, 0.) ** 2)
+                upper = np.sqrt((np.abs(du) + pad / sx) ** 2
+                                + (np.abs(dv) + pad / sy) ** 2 + (np.abs(cap) + pad) ** 2)
+                return lower - rmax, upper - rmin
+            d = np.sqrt(du * du + dv * dv + cap * cap)
+            t = np.clip(along / length, 0.0, 1.0) if length2 > 1e-18 else None
+        else:
+            d, t = _seg_distance(X, Y, Z, a, b)
+            if radius is not None:
+                # The total radius variation is finite even for a steep,
+                # very short bone. Its slope must not widen unrelated limbs.
+                return d - radius - band - rmax, d + radius + band - rmin
+        if t is None:
+            return d - rmax
+        r = ra + (rb - ra) * t
+        if amplitude:
+            r = np.maximum(1e-5, r + 4 * amplitude * t * (1 - t))
+        return d - r
+
+    # Inside the segment the transverse gradient and axial radius slope
+    # are orthogonal. The end caps have constant radius.
+    slope = (abs(rb - ra) + 4 * abs(amplitude)) / length if length2 > 1e-18 else 0.0
+    bound = max(1.0, math.hypot(1 / min(sx, sy), slope))
+    if not math.isfinite(bound) or not math.isfinite(rmax * scale):
+        raise AttaError("bad_arg", "bone profile exceeds the numeric range", path=path)
+    return distance, rmin * min(1., sx, sy), rmax * scale, bound, scale
+
+
+def skeleton_solid(joints, bones, *, segments=32, blend=0.0, resolution=0,
+                   pose=None, backend="marching_tets", voxel_size=None, voxel_size_mm=None):
     """Grow a closed solid around a skeleton.
 
     ``joints`` is a list of ``{"id", "at", "radius"}``; ``bones`` is a list of
@@ -120,9 +406,13 @@ def skeleton_solid(joints, bones, *, segments=32, blend=0.0, resolution=0):
     The pieces are combined with a smooth minimum, so they fuse into one body
     instead of intersecting as separate lumps.
 
-    **Units:** metres throughout, and the field names carry no unit suffix so
-    there is nothing to misread.  :mod:`atta.families.form_ops` converts the
-    spec's ``*_mm`` keys once at the feature-graph boundary.
+    Lengths are metres unless suffixed with ``_mm``. A bone's ``profile_scale``
+    scales the local transverse axes, rotated about a -> b by ``roll_deg``.
+    ``radius_mid`` sets the quadratic midpoint directly. ``bulge`` is a
+    fractional increase over the mean endpoint radius (0.5 adds 50%).
+    Joint poses rotate descendants about their pivot and translate the subtree
+    in the parent's frame. Supplying a voxel size selects sparse DC. Joint
+    and bone tags are evaluated at triangle centres, with ``body`` as fallback.
 
     Returns ``(mesh, info)`` in metres.
 
@@ -133,8 +423,10 @@ def skeleton_solid(joints, bones, *, segments=32, blend=0.0, resolution=0):
     if not isinstance(joints, (list, tuple)) or not joints:
         raise AttaError("bad_arg", "skeleton needs at least one joint",
                         path="joints", fix='pass [{"id":"hip","at":[0,0,0]}]')
+    backend, voxel_size = _backend(backend, voxel_size, voxel_size_mm)
     index = {}
     placed = {}
+    joint_tags = {}
     for i, row in enumerate(joints):
         if not isinstance(row, dict):
             raise AttaError("bad_arg", "joint must be an object",
@@ -155,6 +447,7 @@ def skeleton_solid(joints, bones, *, segments=32, blend=0.0, resolution=0):
             raise AttaError("bad_arg", "joint radius must be >= 0",
                             path="joints[%d].radius" % i, fix="use radius >= 0")
         placed[jid] = (at, r)
+        joint_tags[jid] = _tag(row.get("tag"), "joints[%d].tag" % i)
 
     bones = list(bones or [])
     for i, row in enumerate(bones):
@@ -176,9 +469,12 @@ def skeleton_solid(joints, bones, *, segments=32, blend=0.0, resolution=0):
                         "skeleton has no bones and no joint radii, so it has no volume",
                         path="bones", fix="add a bone or give joints a radius")
 
+    rotations = _pose_joints(placed, bones, pose) if pose is not None else {}
     # ---- resolve per-bone radii, and the thinnest feature for the grid
     resolved = []
     radii = [r for _, r in placed.values() if r > 0.0]
+    tags = [joint_tags[jid] for jid, (_, r) in placed.items() if r > 0.0]
+    lipschitz = max_scale = 1.0
     for i, row in enumerate(bones):
         a, ra0 = placed[row["a"]]
         b, rb0 = placed[row["b"]]
@@ -192,7 +488,7 @@ def skeleton_solid(joints, bones, *, segments=32, blend=0.0, resolution=0):
         if ra < 0.0 or rb < 0.0:
             raise AttaError("bad_arg", "bone %d radius must be >= 0" % i,
                             path="bones[%d]" % i, fix="use non-negative radii")
-        if ra <= 0.0 and rb <= 0.0:
+        if ra <= 0.0 and rb <= 0.0 and not (row.get("radius_mid") or row.get("radius_mid_mm")):
             raise AttaError("bad_arg",
                             "bone %d has no radius at either end" % i,
                             path="bones[%d]" % i,
@@ -200,8 +496,17 @@ def skeleton_solid(joints, bones, *, segments=32, blend=0.0, resolution=0):
         # A zero end is a tip: taper to a small cap rather than a knife edge.
         ra = max(ra, 1e-5)
         rb = max(rb, 1e-5)
-        resolved.append((a, b, ra, rb))
-        radii.extend([ra, rb])
+        path = "bones[%d]" % i
+        profile, thin, thick, bound, scale = _bone_profile(
+            row, path, a, b, ra, rb, rotations.get(row["a"]))
+        resolved.append(profile)
+        radii.extend([thin, thick])
+        lipschitz = max(lipschitz, bound)
+        max_scale = max(max_scale, scale)
+        tags.append(_tag(row.get("tag"), path + ".tag"))
+
+    tagged = any(tags) or any(joint_tags.values())
+    tags = [tag or "body" for tag in tags] if tagged else []
 
     r_min = min(radii) if radii else 1e-3
     pts = np.array([at for at, _ in placed.values()], dtype=np.float64)
@@ -209,10 +514,16 @@ def skeleton_solid(joints, bones, *, segments=32, blend=0.0, resolution=0):
     lo = pts.min(axis=0) - r_max
     hi = pts.max(axis=0) + r_max
 
-    blend = float(blend)
+    blend = _number(blend, "blend")
     if blend < 0.0:
         raise AttaError("bad_arg", "blend must be >= 0", path="blend",
                         fix="use blend: 0 (or a few mm for an organic fillet)")
+
+    # Repeated polynomial minima can extend the surface by at most one
+    # blend radius in field units. Preserve the legacy dense grid exactly.
+    if backend == "sparse_dc" or max_scale > 1:
+        lo -= blend * max_scale
+        hi += blend * max_scale
 
     # Grid spacing: enough voxels across the thinnest limb, capped for sanity.
     res = int(resolution) if resolution else 0
@@ -224,47 +535,52 @@ def skeleton_solid(joints, bones, *, segments=32, blend=0.0, resolution=0):
         span = float(np.linalg.norm(hi - lo)) or 1e-3
         spacing = max(spacing, span / float(_MAX_RES))
 
-    (X, Y, Z), org, spacing = _field_grid(lo, hi, spacing)
+    def contributors(X, Y, Z, radius=None, band=0.0):
+        for at, r in placed.values():
+            if r > 0.0:
+                d = np.sqrt((X - at[0]) ** 2 + (Y - at[1]) ** 2 + (Z - at[2]) ** 2) - r
+                yield d if radius is None else (d - radius - band, d + radius + band)
+        for profile in resolved:
+            yield profile(X, Y, Z, radius, band)
 
-    phi = None
-    for jid, (at, r) in placed.items():
-        if r <= 0.0:
-            continue
-        d = np.sqrt((X - at[0]) ** 2 + (Y - at[1]) ** 2 + (Z - at[2]) ** 2) - r
-        phi = d if phi is None else _smin(phi, d, blend)
-    for (a, b, ra, rb) in resolved:
-        d, t = _seg_distance(X, Y, Z, a, b)
-        if t is None:
-            rloc = np.maximum(ra, rb)
-        else:
-            rloc = ra + (rb - ra) * t
-        d = d - rloc
-        phi = d if phi is None else _smin(phi, d, blend)
+    def bounds(X, Y, Z, radius, band):
+        # The polynomial smooth minimum is monotone in both arguments.
+        lower = upper = None
+        for low, high in contributors(X, Y, Z, radius, band):
+            lower = low if lower is None else _smin(lower, low, blend)
+            upper = high if upper is None else _smin(upper, high, blend)
+        return lower, upper
 
-    # The isosurface is only closed if the field is positive on the grid
-    # boundary; the margin above guarantees that, but assert it so a silently
-    # open mesh can never leave this function.
-    if not (phi[0, :, :].min() > 0 and phi[-1, :, :].min() > 0
-            and phi[:, 0, :].min() > 0 and phi[:, -1, :].min() > 0
-            and phi[:, :, 0].min() > 0 and phi[:, :, -1].min() > 0):
-        raise AttaError("form_open", "the skeleton field touches the grid boundary",
-                        path="joints",
-                        fix="increase the radii margin or move the skeleton inward")
+    def field(X, Y, Z, owners=None):
+        phi = None
+        if owners is not None:
+            nearest = np.full(X.shape, np.inf)
+        for i, d in enumerate(contributors(X, Y, Z)):
+            if owners is not None:
+                closer = d < nearest
+                owners[closer] = i
+                np.minimum(nearest, d, out=nearest)
+            phi = d if phi is None else _smin(phi, d, blend)
+        return phi
 
-    samples = int(phi.size)
-    del X, Y, Z, d
-    if resolved:
-        del t, rloc
-    out = _isosurface(phi, org, spacing)
+    out, extraction = _extract_form(field, lo, hi, voxel_size or spacing, "skeleton",
+                                    backend, lipschitz=lipschitz, bounds=bounds, tags=tags)
+    if tagged:
+        # Classify the actual output triangles after any DC repairs/fairing.
+        # Keep sparse voxel labels for subsequent brushes and graph branches.
+        face_tags = []
+        for start in range(0, len(out.faces), 65536):
+            centers = out.verts[out.faces[start:start + 65536]].mean(axis=1)
+            owners = np.empty(len(centers), dtype=np.int32)
+            field(*centers.T, owners=owners)
+            face_tags.extend(tags[i] for i in owners)
+        out.meta["face_tags"] = face_tags
     info = {
         "joints": len(placed),
         "bones": len(bones),
         "pieces": len(placed) + len(bones),
         "blend_mm": round(blend * 1000.0, 4),
-        "spacing_mm": round(spacing * 1000.0, 4),
-        "samples": samples,
-        "method": METHOD,
-        "exact": False,
+        **extraction,
     }
     return out, info
 
@@ -350,6 +666,20 @@ def _poly_inside(u, v, loop):
     return inside
 
 
+def _signed_poly_distance(u, v, loop):
+    """Compute each projected column only once in a sparse brick packet."""
+    inverse = None
+    if u.ndim == 1 and len(u) >= 1024:
+        # Each pair of float64 coordinates names an entire depth column.
+        # The temporary map is bounded by the packet, even for distant parts.
+        pairs = np.column_stack((u, v)).view("V16").ravel()
+        _, first, inverse = np.unique(pairs, return_index=True, return_inverse=True)
+        u, v = u[first], v[first]
+    d = _poly_distance(u, v, loop)
+    d = np.where(_poly_inside(u, v, loop), -d, d)
+    return d if inverse is None else d[inverse]
+
+
 def _view_axes(view):
     """(u_axis, v_axis, depth_axis) for a named orthographic view."""
     return {
@@ -359,7 +689,8 @@ def _view_axes(view):
     }[view]
 
 
-def silhouette_solid(views, *, height=None, resolution=0):
+def silhouette_solid(views, *, height=None, resolution=0, smooth=0.0, smooth_mm=None,
+                     tag=None, backend="marching_tets", voxel_size=None, voxel_size_mm=None):
     """Intersect orthographic outlines into a solid (visual hull).
 
     ``views`` maps a view name to ``{"outline": [[u,v], ...], "depth":
@@ -371,6 +702,9 @@ def silhouette_solid(views, *, height=None, resolution=0):
     exact and watertight, where intersecting meshes can fail on a coincident
     face.
 
+    Positive ``smooth`` (metres) rounds intersections between successive view
+    fields with a polynomial smooth maximum. A voxel size selects sparse DC.
+
     The result is the **visual hull**: the largest solid consistent with every
     view.  It cannot represent a concavity no view reveals, so treat it as a
     first body to refine, not a finished part.
@@ -379,6 +713,12 @@ def silhouette_solid(views, *, height=None, resolution=0):
         raise AttaError("bad_arg", "views must be a non-empty object",
                         path="views",
                         fix='use {"front":{"outline":[...]}, "top":{...}}')
+    backend, voxel_size = _backend(backend, voxel_size, voxel_size_mm)
+    tag = _tag(tag, "tag")
+    smooth = (_number(smooth_mm, "smooth_mm") * 1e-3 if smooth_mm is not None
+              else _number(smooth, "smooth"))
+    if smooth < 0:
+        raise AttaError("bad_arg", "smooth must be non-negative", path="smooth")
     known = ("front", "top", "right")
     unknown = [k for k in views if str(k).lower() not in known]
     if unknown:
@@ -451,41 +791,45 @@ def silhouette_solid(views, *, height=None, resolution=0):
         span = float(np.linalg.norm(hi - lo)) or 1e-3
         spacing = span / 96.0
 
-    (X, Y, Z), org, spacing = _field_grid(lo, hi, spacing)
-    coords = (X, Y, Z)
+    # For rectangular projections the hull is exactly three orthogonal
+    # slabs. Merge repeated bounds before smoothing: smooth-max(d, d, k)
+    # would otherwise shift a shared flat face by k/4 and keep its crease.
+    slab_hull = smooth > 0 and len(prepared) > 1 and all(
+        len(loop) == 4 and np.all(np.any(loop == np.roll(loop, 1, axis=0), axis=1))
+        for _, loop, _, _ in prepared)
 
-    phi = None
-    for key, loop, d0, d1 in prepared:
-        ua, va, da = _view_axes(key)
-        u = coords[ua]
-        v = coords[va]
-        w = coords[da]
-        d2 = _poly_distance(u, v, loop)
-        inside = _poly_inside(u, v, loop)
-        d2 = np.where(inside, -d2, d2)
-        # Slab along the depth axis, as a signed distance.
-        slab = np.maximum(d0 - w, w - d1)
-        view_phi = np.maximum(d2, slab)
-        phi = view_phi if phi is None else np.maximum(phi, view_phi)
+    def field(*coords, owners=None):
+        if owners is not None:
+            owners.fill(0)
+        if slab_hull:
+            x, y, z = (np.maximum(a - p, p - b) for p, a, b in zip(coords, lo, hi))
+            return -_smin(_smin(-x, -y, smooth), -z, smooth)
+        phi = None
+        for key, loop, d0, d1 in prepared:
+            ua, va, da = _view_axes(key)
+            u, v, w = coords[ua], coords[va], coords[da]
+            d2 = _signed_poly_distance(u, v, loop)
+            slab = np.maximum(d0 - w, w - d1)
+            view_phi = np.maximum(d2, slab)
+            if phi is None:
+                phi = view_phi
+            elif smooth > 0.0:
+                phi = -_smin(-phi, -view_phi, smooth)
+            else:
+                phi = np.maximum(phi, view_phi)
+        return phi
 
-    if not (phi[0, :, :].min() > 0 and phi[-1, :, :].min() > 0
-            and phi[:, 0, :].min() > 0 and phi[:, -1, :].min() > 0
-            and phi[:, :, 0].min() > 0 and phi[:, :, -1].min() > 0):
-        raise AttaError("form_open", "the silhouette field touches the grid boundary",
-                        path="views",
-                        fix="check depth_mm and that the outlines enclose an area")
-
-    samples = int(phi.size)
-    del X, Y, Z, coords, u, v, w, d2, inside, slab, view_phi
-    out = _isosurface(phi, org, spacing)
+    out, extraction = _extract_form(field, lo, hi, voxel_size or spacing, "silhouette",
+                                    backend, tags=[tag] if tag else [])
+    if tag:
+        out.meta["face_tags"] = [tag] * len(out.faces)
+    if smooth:
+        extraction["smooth_mm"] = round(smooth * 1000, 4)
     info = {
         "views": [k for k, _, _, _ in prepared],
         "hull": "visual",
         "extents": extents,
-        "spacing_mm": round(spacing * 1000.0, 4),
-        "samples": samples,
-        "method": METHOD,
-        "exact": False,
+        **extraction,
     }
     return out, info
 

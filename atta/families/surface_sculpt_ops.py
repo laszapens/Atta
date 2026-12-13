@@ -72,12 +72,35 @@ def _scale_boxes(raw_boxes, scale: float, path: str) -> list[dict[str, Any]]:
     return out
 
 
+def _scale_paint_region(region, scale, path):
+    """Scale nested and inline predicates once, preserving directions and labels."""
+    out = dict(region)
+    for key, value in region.items():
+        if value is None:
+            continue
+        if isinstance(value, dict):
+            out[key] = _scale_paint_region(value, scale, f"{path}.{key}")
+        elif key in ("radius", "height", "falloff", "center", "size", "points",
+                     "min", "max", "bbox", "box", "z_range"):
+            try:
+                out[key] = (np.asarray(value, dtype=np.float64) * scale).tolist()
+            except (ValueError, TypeError, OverflowError) as exc:
+                raise AttaError("bad_arg", f"invalid paint region {key}", path=f"{path}.{key}") from exc
+    return out
+
+
 def _scale_sculpt_op(op_raw: dict[str, Any], scale: float, path: str) -> dict[str, Any]:
     """Scale length fields of one declarative sculpt op from model units to metres."""
     if not isinstance(op_raw, dict) or not op_raw.get("op"):
         raise AttaError("bad_arg", "each sculpt op requires an 'op' name",
                         path=path, fix='use {"op":"curve_carve",...}')
     out = dict(op_raw)
+    if str(out["op"]).lower() in ("paint_tag", "tag_region"):
+        return _scale_paint_region(out, scale, path)
+    # The documented WP8 `distance` is already in metres. Use the explicit
+    # model-unit key to scale signed offsets without re-scaling legacy specs.
+    if out.get("distance_mm") is not None and out["op"] == "morph_offset":
+        out["distance"] = float(out.pop("distance_mm")) * scale
     scalar_len_keys = (
         "blend", "k", "smooth_radius", "width", "depth", "radius", "strength",
         "amplitude", "wavelength", "height", "major_radius", "minor_radius",
@@ -328,10 +351,11 @@ def _stitch_patches_prepare(args, scale, path):
 # ---------------------------------------------------------------- 5. sculpt_field
 
 def _sculpt_field_op(*, meshes, ops, voxel_size=None, roi_bbox=None,
-                     freeze_ports=None, freeze_boxes=None, qef_lambda=0.05,
+                     freeze_ports=None, freeze_boxes=None, freeze_spheres=None, qef_lambda=0.05,
                      sharp_angle_deg=35.0, clamp_margin=0.0,
-                     post_smooth_iters=2, reproject_sdf=False, base_tag="base",
-                     band_voxels=3, max_bricks=16000) -> Mesh:
+                     post_smooth_iters=2, reproject_sdf=False, base_tag=None,
+                     band_voxels=3, max_bricks=16000, reuse_sdf=True,
+                     mirror_x=False, mirror_y=False) -> Mesh:
     from .. import sculpt as _SC
 
     base = _need_mesh(meshes, "sculpt_field", "sculpt_field")
@@ -343,15 +367,19 @@ def _sculpt_field_op(*, meshes, ops, voxel_size=None, roi_bbox=None,
         roi_bbox=roi_bbox,
         freeze_ports=freeze_ports,
         freeze_boxes=freeze_boxes,
+        freeze_spheres=freeze_spheres,
         qef_lambda=float(qef_lambda),
         sharp_angle_deg=float(sharp_angle_deg),
         clamp_margin=float(clamp_margin),
         post_smooth_iters=int(post_smooth_iters),
         reproject_sdf=bool(reproject_sdf),
-        base_tag=str(base_tag or "base"),
+        base_tag=base_tag,
         band_voxels=int(band_voxels),
         max_bricks=int(max_bricks),
         input_meshes=extra_meshes,
+        reuse_sdf=reuse_sdf,
+        mirror_x=mirror_x,
+        mirror_y=mirror_y,
     )
     return res["mesh"]
 
@@ -364,7 +392,8 @@ def _sculpt_field_prepare(args, scale, path):
                         path=path + ".args.ops",
                         fix='pass ops=[{"op":"curve_carve",...}]')
     ops = [_scale_sculpt_op(o, s, f"{path}.args.ops[{i}]") for i, o in enumerate(raw_ops)]
-    vs = float(args["voxel_size"]) * s if args.get("voxel_size") is not None else None
+    voxel = args.get("voxel_size", args.get("voxel_size_mm"))
+    vs = float(voxel) * s if voxel is not None else None
     roi = None
     if args.get("roi_bbox") is not None:
         roi = [[float(v) * s for v in corner] for corner in args["roi_bbox"]]
@@ -374,14 +403,19 @@ def _sculpt_field_prepare(args, scale, path):
         "roi_bbox": roi,
         "freeze_ports": _scale_ports(args.get("freeze_ports"), s, path + ".args"),
         "freeze_boxes": _scale_boxes(args.get("freeze_boxes"), s, path + ".args"),
+        "freeze_spheres": [_scale_paint_region(sphere, s, f"{path}.args.freeze_spheres[{i}]")
+                           for i, sphere in enumerate(args.get("freeze_spheres") or [])],
         "qef_lambda": float(args.get("qef_lambda", 0.05)),
         "sharp_angle_deg": float(args.get("sharp_angle_deg", 35.0)),
         "clamp_margin": float(args.get("clamp_margin", 0.0)),
         "post_smooth_iters": max(0, min(10, int(args.get("post_smooth_iters", 2)))),
         "reproject_sdf": bool(args.get("reproject_sdf", False)),
-        "base_tag": str(args.get("base_tag") or "base"),
+        "base_tag": args.get("base_tag"),
         "band_voxels": int(args.get("band_voxels", 3)),
         "max_bricks": int(args.get("max_bricks", 16000)),
+        "reuse_sdf": bool(args.get("reuse_sdf", True)),
+        "mirror_x": bool(args.get("mirror_x", False)),
+        "mirror_y": bool(args.get("mirror_y", False)),
     }
 
 
@@ -572,14 +606,19 @@ def register() -> None:
         "sculpt_field",
         {
             "required": ("ops",),
-            "optional": ("voxel_size", "roi_bbox", "freeze_ports", "freeze_boxes",
+            "optional": ("voxel_size", "voxel_size_mm", "roi_bbox", "freeze_ports",
+                         "freeze_boxes", "freeze_spheres", "reuse_sdf", "mirror_x", "mirror_y",
                          "qef_lambda", "sharp_angle_deg", "clamp_margin",
                          "post_smooth_iters", "reproject_sdf", "base_tag",
                          "band_voxels", "max_bricks"),
             "min_inputs": 1,
-            "doc": "Scheme 4 local ROI sparse narrow-band SDF sculpting with Hermite QEF Dual Contouring, feature-preserving fairing, semantic tag diffusion & port freeze (mm).",
+            "doc": "Sparse SDF brushes with direct field reuse, X/Y symmetry, freeze masks "
+                   "and Hermite QEF dual contouring. paint_tag or tag_region labels a "
+                   "sphere, box, cylinder, curve, normal_dir or z_range without deformation (mm).",
             "args": {
-                "ops": "anything", "voxel_size": "length", "roi_bbox": "anything",
+                "ops": "anything", "voxel_size": "length", "voxel_size_mm": "length",
+                "roi_bbox": "anything", "freeze_spheres": "anything",
+                "reuse_sdf": "bool", "mirror_x": "bool", "mirror_y": "bool",
                 "freeze_ports": "anything", "freeze_boxes": "anything",
                 "qef_lambda": "number", "sharp_angle_deg": "number",
                 "clamp_margin": "number", "post_smooth_iters": ("int", 0),
