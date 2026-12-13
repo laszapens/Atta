@@ -239,7 +239,7 @@ def _models(args) -> dict:
 
 def _dispatch(args, as_json: bool) -> int:
     if args.version and not args.verb:
-        print(VERSION)
+        print(f"{VERSION} ({CODENAME})")
         return 0
     if not args.verb:
         build_parser().print_help()
