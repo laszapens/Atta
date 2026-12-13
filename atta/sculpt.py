@@ -295,6 +295,18 @@ _NEIGHBORS = np.array(list(product((-1, 0, 1), repeat=3)), dtype=np.int64)
 _LOCAL = np.indices((BRICK_SIZE,) * 3).reshape(3, -1).T
 
 
+def _halo_layout(offsets):
+    src = (slice(-1, None), slice(None), slice(0, 1))
+    dst = (slice(0, 1), slice(1, -1), slice(-1, None))
+    slices = tuple((tuple(src[i + 1] for i in off), (slice(None),) + tuple(dst[i + 1] for i in off))
+                   for off in offsets)
+    return offsets, slices
+
+
+_FULL_HALO = _halo_layout(_NEIGHBORS)
+_AXIAL_HALO = _halo_layout(_NEIGHBORS[np.count_nonzero(_NEIGHBORS, axis=1) <= 1])
+
+
 class SparseBrickSDF:
     """8x8x8 narrow-band sparse brick signed distance grid (metres).
 
@@ -409,18 +421,17 @@ class SparseBrickSDF:
         pts = self.origin[None, :] + ijk.astype(np.float64) * self.voxel_size
         return ijk, pts
 
-    def _tiles(self, keys, tag=None):
-        """Return compact tiles and one row index per request, including backgrounds."""
+    def _tile_refs(self, keys, tag=None):
+        """Resolve tile references once while keeping in-place updates visible."""
         field = self.bricks if tag is None else self.tag_fields[tag]
         ids = field.rows(keys)
         matched = ids >= 0
         # Two constant tiles encode exterior/interior without expanding deep bricks.
-        tiles = np.empty((2, BRICK_SIZE, BRICK_SIZE, BRICK_SIZE), np.float32)
-        tiles[0] = self.band_dist if tag is None else 0
-        tiles[1] = -tiles[0]
+        outside = np.full((BRICK_SIZE,) * 3, self.band_dist if tag is None else 0, np.float32)
+        refs = [outside, -outside]
         if matched.any():
             used, local = _compact_rows(ids[matched])
-            tiles = np.concatenate((tiles, np.asarray(field.refs[used].tolist())))
+            refs.extend(field.refs[used].tolist())
             ids[matched] = local + 2
         ids[~matched] = 0
         if tag is None and self.brick_signs and not matched.all():
@@ -428,7 +439,12 @@ class SparseBrickSDF:
             signs = self.brick_signs.rows(keys[missing])
             found = signs >= 0
             ids[missing[found]] = self.brick_signs.refs[signs[found]] == -1
-        return tiles, ids
+        return refs, ids
+
+    def _tiles(self, keys, tag=None):
+        """Return compact tiles and one row index per request, including backgrounds."""
+        refs, ids = self._tile_refs(keys, tag)
+        return np.asarray(refs), ids
 
     def _values(self, ijk, tag=None):
         coords = np.asarray(ijk, dtype=np.int64).reshape(-1, 3)
@@ -446,18 +462,29 @@ class SparseBrickSDF:
         """Vectorized lookup of grid values at integer coordinates (N, 3)."""
         return self._values(ijk)
 
+    def _halo_reader(self, keys, layout=_FULL_HALO):
+        """Reuse the neighbor map during a Jacobi solve with fixed brick membership."""
+        offsets, slices = layout
+        neighbors = (keys[:, None, :] + offsets).reshape(-1, 3)
+        refs, ids = self._tile_refs(neighbors)
+        rows = ids.reshape(-1, len(offsets)).T
+        shape = (len(keys),) + (BRICK_SIZE + 2,) * 3
+        # The six-point stencil leaves ghost edges and corners untouched.
+        # Initialize those cells before passing a full buffer to a backend.
+        allocate = np.empty if layout is _FULL_HALO else np.zeros
+
+        def read(dtype=None):
+            tiles = np.asarray(refs)
+            out = allocate(shape, dtype=dtype or tiles.dtype)
+            for (source, dest), indices in zip(slices, rows):
+                out[dest] = tiles[(indices,) + source]
+            return out
+
+        return read
+
     def _halo(self, keys):
         """Assemble one ghost voxel on every face, edge and corner by tile slices."""
-        neighbors = (keys[:, None, :] + _NEIGHBORS).reshape(-1, 3)
-        tiles, ids = self._tiles(neighbors)
-        out = np.empty((len(keys),) + (BRICK_SIZE + 2,) * 3, dtype=tiles.dtype)
-        src = (slice(-1, None), slice(None), slice(0, 1))
-        dst = (slice(0, 1), slice(1, -1), slice(-1, None))
-        for off, rows in zip(_NEIGHBORS, ids.reshape(len(keys), -1).T):
-            source = tuple(src[i + 1] for i in off)
-            dest = tuple(dst[i + 1] for i in off)
-            out[(slice(None),) + dest] = tiles[(rows,) + source]
-        return out
+        return self._halo_reader(keys)()
 
     def sample(self, points: np.ndarray) -> np.ndarray:
         """Trilinear interpolation of sparse SDF at arbitrary world points ``(N, 3)``."""
@@ -1039,20 +1066,23 @@ def _grad_error(center, neighbors, h):
     return near, norm, float(np.abs(norm[near] / h - 1).sum()), int(near.sum())
 
 
-def _iterate_band(grid, keys, iterations, mask, step):
+def _iterate_band(grid, keys, iterations, mask, step, batches):
     """Jacobi updates across all batches, retaining the original brick arrays."""
     pending = np.empty((len(keys),) + (BRICK_SIZE,) * 3, np.float32)
-    batches = [(batch, _mobility(grid, batch, mask)) for batch in _batches(keys)]
+    batches = [(len(batch), read, _mobility(grid, batch, mask)) for batch, read in batches]
     for _ in range(iterations):
         start = 0
-        for batch, weight in batches:
-            halo = grid._halo(batch).astype(float)
+        for count, read, weight in batches:
+            halo = read(np.float64)
             center, neighbors = _stencil(halo)
-            rows = slice(start, start + len(batch))
+            rows = slice(start, start + count)
             target = step(rows, center, neighbors, halo)
-            target = np.clip(target, -grid.band_dist, grid.band_dist)
-            pending[rows] = weight * target + (1 - weight) * center
-            start += len(batch)
+            np.clip(target, -grid.band_dist, grid.band_dist, out=target)
+            if np.isscalar(weight):
+                pending[rows] = target
+            else:
+                pending[rows] = weight * target + (1 - weight) * center
+            start += count
         for key, values in zip(keys, pending):
             grid.bricks[key][...] = values
 
@@ -1081,15 +1111,22 @@ def _check_steps(iterations, value, name, cap):
 def reinitialize_sdf(grid: SparseBrickSDF, *, iterations: int = 6, cfl: float = 0.45,
                      freeze_mask: FreezeMask | None = None) -> dict:
     """Re-distance the allocated band with fixed subcell interface data."""
+    from ._accel import eikonal_step_narrowband
+
     cfl = _check_steps(iterations, cfl, "cfl", .5)
     keys = list(grid.bricks)
     h = grid.voxel_size
-    phi0 = np.asarray([grid.bricks[key] for key in keys], dtype=np.float32)
-    fixed = np.full_like(phi0, np.nan)
+    speed = np.empty((len(keys),) + (BRICK_SIZE,) * 3, dtype=np.float64)
+    fixed = np.full(speed.shape, np.nan, dtype=np.float32)
     before = after = 0.
     count = count_after = start = 0
-    for batch in _batches(keys):
-        center, neighbors = _stencil(grid._halo(batch).astype(float))
+    # Only face neighbors enter the six-point gradient and upwind stencil.
+    batches = [(batch, grid._halo_reader(batch, _AXIAL_HALO)) for batch in _batches(keys)]
+    for batch, read in batches:
+        center, neighbors = _stencil(read(np.float64))
+        # Freeze the smoothed sign once, before any brick is modified.
+        # dtau = cfl*h cancels the denominator in the Godunov norm.
+        speed[start:start + len(batch)] = cfl * (center / np.hypot(center, h))
         near, norm, error, n = _grad_error(center, neighbors, h)
         before += error
         count += n
@@ -1101,22 +1138,11 @@ def reinitialize_sdf(grid: SparseBrickSDF, *, iterations: int = 6, cfl: float = 
         start += len(batch)
 
     def upwind(rows, center, neighbors, halo):
-        initial = phi0[rows].astype(float)
-        sign = initial / np.hypot(initial, h)
-        direction = np.sign(initial)
-        norm2 = 0.
-        for left, right in neighbors:
-            backward = direction * (center - left)
-            forward = direction * (center - right)
-            norm2 += np.maximum(0., np.maximum(backward, forward))**2
-        # dtau = cfl*h cancels the denominator in the Godunov norm.
-        updated = center + cfl * sign * (h - np.sqrt(norm2))
-        distance = fixed[rows]
-        return np.where(np.isnan(distance), updated, distance)
+        return eikonal_step_narrowband(halo, speed[rows], fixed[rows], h)
 
-    _iterate_band(grid, keys, iterations, freeze_mask, upwind)
-    for batch in _batches(keys):
-        _, _, error, n = _grad_error(*_stencil(grid._halo(batch).astype(float)), h)
+    _iterate_band(grid, keys, iterations, freeze_mask, upwind, batches)
+    for _, read in batches:
+        _, _, error, n = _grad_error(*_stencil(read(np.float64)), h)
         after += error
         count_after += n
     return {"op": "reinitialize", "bricks": len(keys), "iterations": iterations,
@@ -1221,7 +1247,8 @@ def mean_curvature_smooth(grid: SparseBrickSDF, *, iterations: int = 4, dt: floa
             change -= 2 * normal[i] * normal[j] * np.moveaxis(mixed, (1, 2), (i+1, j+1))
         return center + dt * np.clip(change, -grid.voxel_size, grid.voxel_size)
 
-    _iterate_band(grid, keys, iterations, freeze_mask, flow)
+    batches = [(batch, grid._halo_reader(batch)) for batch in _batches(keys)]
+    _iterate_band(grid, keys, iterations, freeze_mask, flow, batches)
     if iterations:
         reinitialize_sdf(grid, iterations=2, freeze_mask=freeze_mask)
     return {"op": "curvature_smooth", "iterations": iterations, "dt": dt, "bricks": len(keys)}

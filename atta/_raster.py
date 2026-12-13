@@ -7,16 +7,25 @@ import numpy as np
 
 def expanded_indices(counts, budget):
     """Yield (item index, offset within item) batches with one prefix sum."""
-    cum = np.r_[0, np.cumsum(counts, dtype=np.int64)]
-    for lo in range(0, int(cum[-1]), budget):
-        hi = min(lo + budget, int(cum[-1]))
-        first = np.searchsorted(cum, lo, side="right") - 1
-        last = np.searchsorted(cum, hi, side="left")
-        repeats = counts[first:last].copy()
-        repeats[0] -= lo - cum[first]
-        repeats[-1] -= cum[last] - hi
+    cum = np.empty(len(counts) + 1, dtype=np.int64)
+    cum[0] = 0
+    np.cumsum(counts, dtype=np.int64, out=cum[1:])
+    total = int(cum[-1])
+    for lo in range(0, total, budget):
+        hi = min(lo + budget, total)
+        first = cum.searchsorted(lo, side="right") - 1 if lo else 0
+        last = cum.searchsorted(hi, side="left") if hi < total else len(counts)
+        # Most projected spans fit a single batch. Only split batches have
+        # partial end spans and need a private copy of their counts.
+        repeats = counts[first:last]
+        if lo or hi < total:
+            repeats = repeats.copy()
+            repeats[0] -= lo - cum[first]
+            repeats[-1] -= cum[last] - hi
         items = np.repeat(np.arange(first, last), repeats)
-        yield items, np.arange(lo, hi) - cum[items]
+        offsets = cum[items]
+        np.subtract(np.arange(lo, hi), offsets, out=offsets)
+        yield items, offsets
 
 
 def depth_winners(buffer, pixels, z):
@@ -27,12 +36,21 @@ def depth_winners(buffer, pixels, z):
     it after resolution lets later batches win ties in the same stream order.
     """
     bits = np.asarray(z, dtype=np.float32).view(np.uint32)
-    sign = np.uint32(0x80000000)
-    ordered = bits ^ np.where(bits & sign, np.uint32(0xffffffff), sign)
-    keys = (ordered.astype(np.uint64) << 32) | np.arange(1, len(z) + 1, dtype=np.uint64)
+    # Arithmetic right shift broadcasts a negative sign to all 32 bits.
+    # Fill the high words in the fragment index buffer without widening
+    # the depth array or allocating a second uint64 packet.
+    ordered = (bits.view(np.int32) >> 31).view(np.uint32)
+    ordered |= np.uint32(0x80000000)
+    ordered ^= bits
+    keys = np.arange(1, len(z) + 1, dtype=np.uint64)
+    high = int(np.little_endian)
+    keys.view(np.uint32)[high::2] = ordered
     np.maximum.at(buffer, pixels, keys)
     winners = np.flatnonzero(buffer[pixels] == keys)
-    buffer[pixels[winners]] &= np.uint64(0xffffffff00000000)
+    if buffer.flags.c_contiguous and buffer.dtype == np.uint64:
+        buffer.view(np.uint32)[1 - high::2][pixels[winners]] = 0
+    else:
+        buffer[pixels[winners]] &= np.uint64(0xffffffff00000000)
     return winners
 
 

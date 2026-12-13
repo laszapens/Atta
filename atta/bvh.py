@@ -35,7 +35,7 @@ def _vectors(data, path):
         if a.ndim == 1 and a.size in (0, 3):
             a = a.reshape(-1, 3)
         if a.ndim == 2 and a.shape[1] == 3 and np.isfinite(a).all():
-            return a
+            return np.ascontiguousarray(a)
     except (TypeError, ValueError):
         pass
     raise AttaError("bad_arg", "expected finite 3D vectors", path=path,
@@ -437,7 +437,7 @@ class MeshBVH:
                     if not len(ids):
                         break
                 right = self.right[nodes]
-                rows = np.tile(ids, 2)
+                rows = np.concatenate((ids, ids))
                 children = np.concatenate((left, right))
                 costs = lower_bound(rows, children)
                 if not ordered:
@@ -446,10 +446,11 @@ class MeshBVH:
                 a, b = costs.reshape(2, -1)
                 swap = a > b
                 near, far = np.minimum(a, b), np.maximum(a, b)
-                visit = np.isfinite(far) & (far <= best[ids])
+                limit = best[ids]
+                visit = np.isfinite(far) & (far <= limit)
                 if visit.any():
                     stack.append((ids[visit], np.where(swap, left, right)[visit], far[visit]))
-                visit = np.isfinite(near) & (near <= best[ids])
+                visit = np.isfinite(near) & (near <= limit)
                 ids, nodes = ids[visit], np.where(swap, right, left)[visit]
             # Different queries reach their first leaves at different depths.
             # Evaluate them together before reopening deferred subtrees.
@@ -465,25 +466,27 @@ class MeshBVH:
             inv = 1.0 / dirs
 
         def entry(ids, nodes):
-            o, reciprocal = origins[ids], inv[ids]
+            o, reciprocal = origins.take(ids, axis=0), inv.take(ids, axis=0)
             with np.errstate(invalid="ignore"):
-                a = (self.bmin[nodes] - o) * reciprocal
-                b = (self.bmax[nodes] - o) * reciprocal
-            lo = np.fmax(np.minimum(a, b), -np.inf)
-            hi = np.fmin(np.maximum(a, b), np.inf)
-            near = np.maximum(lo.max(axis=1), t_min)
-            far = hi.min(axis=1)
+                a = (self.bmin.take(nodes, axis=0) - o) * reciprocal
+                b = (self.bmax.take(nodes, axis=0) - o) * reciprocal
+            # Fold the three columns directly. fmax/fmin ignore the NaN
+            # endpoints of a parallel slab without two full packet copies.
+            x, y, z = np.minimum(a, b).T
+            near = np.fmax(np.fmax(x, y), np.fmax(z, t_min))
+            x, y, z = np.maximum(a, b).T
+            far = np.fmin(np.fmin(x, y), np.fmin(z, np.inf))
             return np.where(near <= far, near, np.inf)
 
         for ri, ti in self._walk(np.arange(len(origins)), entry, best, ordered=ordered):
-            d = dirs[ri]
-            e1, e2 = self.e1[ti], self.e2[ti]
+            d = dirs.take(ri, axis=0)
+            e1, e2 = self.e1.take(ti, axis=0), self.e2.take(ti, axis=0)
             h = np.cross(d, e2)
             det = _dot(e1, h)
             # A relative bound keeps tiny triangles hittable in metre units.
             ok = np.abs(det) > 8 * np.finfo(float).eps * np.sqrt(_dot(e1, e1) * _dot(h, h))
             inv_det = np.divide(1.0, det, out=np.zeros_like(det), where=ok)
-            s = origins[ri] - self.v0[ti]
+            s = origins.take(ri, axis=0) - self.v0.take(ti, axis=0)
             u = _dot(s, h) * inv_det
             q = np.cross(s, e1)
             v = _dot(d, q) * inv_det
@@ -518,7 +521,12 @@ class MeshBVH:
         Supplied normals are indexed by original face. The dot filter is
         applied before tightening t_max so a grazing hit cannot hide a wall.
         """
+        from ._accel import bvh_raycast_first
+
         origins, dirs, limit = self._rays(origins, dirs, t_max)
+        return bvh_raycast_first(self, origins, dirs, t_min, limit, normals, min_dot)
+
+    def _raycast_first_numpy(self, origins, dirs, t_min, limit, normals, min_dot):
         out = np.full(len(origins), np.inf)
         for i in range(0, len(out), _PACKET):
             s = slice(i, i + _PACKET)
@@ -617,17 +625,22 @@ class MeshBVH:
         The distance limit is inclusive. Empty geometry and misses beyond
         max_dist yield +inf, NaN positions/barycentrics and face index -1.
         """
+        from ._accel import bvh_closest_points
+
         points = _vectors(points, "points")
+        return bvh_closest_points(self, points, _distance_limit(max_dist), return_barycentrics)
+
+    def _closest_points_numpy(self, points, limit, return_barycentrics):
         n = len(points)
-        limit = _distance_limit(max_dist)
         best = np.full(n, limit * limit)
         closest = np.full((n, 3), np.nan)
         bary = np.full_like(closest, np.nan)
         face = np.full(n, -1, dtype=np.int64)
 
         def distance2(ids, nodes):
-            p = points[ids]
-            delta = np.maximum(np.maximum(self.bmin[nodes] - p, p - self.bmax[nodes]), 0)
+            p = points.take(ids, axis=0)
+            delta = np.maximum(self.bmin.take(nodes, axis=0) - p, p - self.bmax.take(nodes, axis=0))
+            np.maximum(delta, 0, out=delta)
             return _dot(delta, delta)
 
         for i in range(0, n, _PACKET):
@@ -635,29 +648,36 @@ class MeshBVH:
             for ids, tri in self._walk(packet, distance2, best):
                 # A vertex of any candidate is a valid witness, even before
                 # the first exact projection. Reject individual boxes too.
-                p = points[ids]
+                p = points.take(ids, axis=0)
                 limit = best[i:i + _PACKET].copy()
                 if (face[i:i + _PACKET] < 0).any():
-                    witness = p - self.v0[tri]
+                    witness = p - self.v0.take(tri, axis=0)
                     np.minimum.at(limit, ids - i, _dot(witness, witness))
-                delta = np.maximum(np.maximum(self.tmin[tri] - p, p - self.tmax[tri]), 0)
+                delta = np.maximum(self.tmin.take(tri, axis=0) - p, p - self.tmax.take(tri, axis=0))
+                np.maximum(delta, 0, out=delta)
                 keep = _dot(delta, delta) <= limit[ids - i]
                 ids, tri = ids[keep], tri[keep]
                 if not len(ids):
                     continue
-                a = self.v0[tri]
+                a = self.v0.take(tri, axis=0)
                 cl, d2, ba = _closest_point_on_triangles_vec(
-                    points[ids], a, a + self.e1[tri], a + self.e2[tri])
-                original = self.faces_orig_idx[tri]
-                order = np.lexsort((original, d2, ids))
-                pick = order[np.r_[True, np.diff(ids[order]) != 0]]
+                    points.take(ids, axis=0), a, a + self.e1.take(tri, axis=0),
+                    a + self.e2.take(tri, axis=0))
+                # Two linear reductions replace a lexicographic sort of all
+                # surviving pairs. Keep the smallest original face on a tie,
+                # including ties with candidates from earlier leaf packets.
+                limit[:] = best[i:i + _PACKET]
+                np.minimum.at(limit, ids - i, d2)
+                pick = np.flatnonzero(d2 == limit[ids - i])
                 rows = ids[pick]
-                improve = ((d2[pick] < best[rows]) |
-                           ((d2[pick] == best[rows]) &
-                            ((face[rows] < 0) | (original[pick] < face[rows]))))
-                rows, pick = rows[improve], pick[improve]
-                best[rows], face[rows] = d2[pick], original[pick]
-                closest[rows], bary[rows] = cl[pick], ba[pick]
+                original = self.faces_orig_idx[tri[pick]]
+                better = (d2[pick] < best[rows]) | (face[rows] < 0)
+                face[rows[better]] = self.n_tris
+                np.minimum.at(face, rows, original)
+                win = original == face[rows]
+                rows, pick = rows[win], pick[win]
+                best[rows] = d2[pick]
+                closest[rows], bary[rows] = cl.take(pick, axis=0), ba.take(pick, axis=0)
         best[face < 0] = np.inf
         result = (np.sqrt(best), closest, face)
         return result + (bary,) if return_barycentrics else result
@@ -1005,12 +1025,13 @@ def _closest_point_on_triangles_vec(p, a, b, c):
         rows = np.flatnonzero(~inside & (sign <= 0))
         if not len(rows):
             continue
-        start = x[rows]
-        edge = y[rows] - start
+        start = x.take(rows, axis=0)
+        edge = y.take(rows, axis=0) - start
         length2 = _dot(edge, edge)
-        u = np.clip(_dot(p[rows] - start, edge) / np.where(length2 > 0, length2, 1.0), 0, 1)
+        points = p.take(rows, axis=0)
+        u = np.clip(_dot(points - start, edge) / np.where(length2 > 0, length2, 1.0), 0, 1)
         q = start + u[:, None] * edge
-        delta = p[rows] - q
+        delta = points - q
         d2 = _dot(delta, delta)
         improve = d2 < best[rows]
         rows = rows[improve]
