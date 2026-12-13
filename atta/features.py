@@ -248,6 +248,9 @@ _LAZY_OP_PROVIDERS: dict[str, tuple[str, str | None]] = {
     )},
     # NURBS & surface / SubD / sparse SDF sculpt ops
     "nurbs_surface": ("atta.families.nurbs_ops", None),
+    **{op: ("atta.families.quad_modeling_ops", None) for op in (
+        "quad_box", "quad_cylinder", "quad_grid", "quad_edit",
+    )},
     **{op: ("atta.families.surface_sculpt_ops", None) for op in (
         "canvas_sculpt", "curve_network", "loft_spline", "sculpt_field",
         "stitch_patches", "subd_cage", "surface_displace",

@@ -52,6 +52,7 @@ MATE_TYPES = (
 )
 
 QUALITY = ("draft", "review", "deliver")
+INTENTS = ("manufacture", "asset", "scene", "concept")
 
 #: The single vocabulary is the material preset registry; spec validation must
 #: not drift from what the Blender worker can actually resolve.
@@ -68,6 +69,8 @@ except Exception:  # pragma: no cover - materials is a sibling module
 
 CONSTRAINT_DOCS: dict[str, str] = {
     "bbox": "{x:[min,max], y:[min,max], z:[min,max]} or a target value per axis (mm)",
+    "max_tris": "non-negative integer upper bound on evaluated triangles",
+    "z_min_mm": "lowest world Z (mm), a target or [min,max] or {min,max}",
     "volume_mm3": "[min,max] or a target volume (mm^3)",
     "min_wall_mm": "number; ray-sampled wall thickness (mm)",
     "genus": "integer; expected topology genus",
@@ -108,8 +111,10 @@ _TOP_LEVEL_FEATURE_KEYS = {"id", "op", "args", "inputs", "tags", "when", "repeat
 
 _SKETCH_OPS = frozenset({"extrude", "revolve"})
 _CONSTRAINT_SKETCH_OPS = frozenset({"extrude", "revolve", "sweep"})
+_QUAD_OPS = frozenset({"quad_box", "quad_cylinder", "quad_grid", "quad_edit"})
 _TAGGABLE_OPS = frozenset({
     "extrude", "revolve", "box", "cylinder", "sphere", "cone", "torus",
+    "quad_box", "quad_cylinder", "quad_grid",
 })
 _SEGMENT_TYPES = frozenset({
     "line", "arc", "tangent_arc", "circle", "start", "move", "close",
@@ -243,6 +248,65 @@ def spec_hash(spec: Any) -> str:
 
 # ----------------------------------------------------------------- validation
 
+def _color(value: Any) -> bool:
+    if isinstance(value, str):
+        return bool(re.fullmatch(r"#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})", value))
+    if isinstance(value, Mapping) and set(value) == {"r", "g", "b"}:
+        value = list(value.values())
+    if not isinstance(value, (list, tuple)) or len(value) not in (3, 4):
+        return False
+    return (all(_is_finite_num(c) and 0 <= c <= 1 for c in value)
+            or all(type(c) is int and 0 <= c <= 255 for c in value))
+
+
+def _validate_material_map(raw: Any, errors: list[dict]) -> None:
+    """Check tag assignments without expanding presets or rewriting authored colors."""
+    if not isinstance(raw, Mapping):
+        _err(errors, "bad_material_map", "$.material_map", "material_map must be an object",
+             'Use {"seat": "wood", "trim": {"color": "#cc8844"}}.')
+        return
+    for tag, material in raw.items():
+        path = "$.material_map.%s" % (tag,)
+        if not isinstance(tag, str) or not tag.strip():
+            _err(errors, "bad_material_map", path, "expected a non-empty face tag",
+                 "Use the semantic tag of a face or group of faces.")
+            continue
+        if (isinstance(material, str) and material.lower() in MATERIALS) or _color(material):
+            continue
+        if not isinstance(material, Mapping) or not material:
+            _err(errors, "bad_material_map", path, "unknown material or invalid color",
+                 "Use a registered preset, #RRGGBB, RGB or an inline PBR object.")
+            continue
+        params = dict(material)
+        for key in ("color", "hex", "rgb", "base_color", "emission_color"):
+            if key in params and not _color(params.pop(key)):
+                _err(errors, "bad_material_map", path + "." + key, "invalid color",
+                     "Use #RRGGBB or three RGB channels in 0..1 or integer bytes.")
+        if "preset" in params:
+            preset = params.pop("preset")
+            if not isinstance(preset, str) or preset.lower() not in MATERIALS:
+                _err(errors, "bad_material_map", path + ".preset", "unknown preset",
+                     "Use one of %s." % ", ".join(sorted(MATERIALS)))
+        for key, value in params.items():
+            if key in ("name", "label", "category"):
+                valid = isinstance(value, str) and bool(value.strip())
+            elif key in _materials.BASE:
+                valid = _is_finite_num(value) and (
+                    value > 0 if key == "ior" else
+                    value >= 0 if key == "emission_strength" else 0 <= value <= 1)
+            else:
+                continue
+            if not valid:
+                _err(errors, "bad_material_map", path + "." + key,
+                     "invalid material parameter %s" % key,
+                     "Use non-empty names, finite factors in 0..1, positive IOR and non-negative emission.")
+        # Reuse the material registry for the PBR vocabulary and texture layer.
+        _, issues = _materials.validate(params)
+        for issue in issues:
+            _err(errors, "bad_material_map", path + "." + issue["path"].split(".", 1)[-1],
+                 issue["message"], issue["fix"])
+
+
 def _validate_finish(raw: Any, errors: list[dict]) -> dict:
     if raw is None:
         return {}
@@ -296,6 +360,24 @@ def _validate_finish(raw: Any, errors: list[dict]) -> dict:
 
 def _validate_constraint_value(key: str, value: Any, errors: list[dict]) -> None:
     path = "$.constraints.%s" % key
+    if key == "max_tris":
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            _err(errors, "bad_constraint", path, "max_tris must be a non-negative integer",
+                 "Use a triangle budget such as 50000.")
+        return
+    if key == "z_min_mm":
+        if _is_finite_num(value):
+            return
+        if isinstance(value, Mapping) and value and set(value) <= {"min", "max"}:
+            bounds = [value[k] for k in ("min", "max") if k in value]
+        elif isinstance(value, (list, tuple)) and len(value) == 2:
+            bounds = value
+        else:
+            bounds = []
+        if not bounds or not all(map(_is_finite_num, bounds)) or bounds[0] > bounds[-1]:
+            _err(errors, "bad_constraint", path, "z_min_mm needs a finite target or ordered bounds",
+                 "Use 0 or [-0.5, 0.5] to constrain the ground plane in mm.")
+        return
     if key == "bbox":
         if not isinstance(value, Mapping):
             _err(errors, "bad_constraint", path, "bbox must be an object",
@@ -629,7 +711,7 @@ def _is_num_list(value: Any, n: int | None = None) -> bool:
         return False
     if n is not None and len(value) != n:
         return False
-    return all(_is_num(v) and math.isfinite(float(v)) for v in value)
+    return all(_is_finite_num(v) for v in value)
 
 
 def _is_mat(value: Any, cols: int, min_rows: int) -> bool:
@@ -654,7 +736,7 @@ def _arg_kind_ok(value: Any, kind: Any) -> tuple[bool, str]:
         base = str(kind[0])
         if base == "int":
             minimum = int(kind[1]) if len(kind) > 1 else None
-            if isinstance(value, bool) or not _is_num(value):
+            if not _is_finite_num(value):
                 return False, "an integer%s" % (
                     "" if minimum is None else " >= %d" % minimum)
             if not float(value).is_integer():
@@ -667,13 +749,11 @@ def _arg_kind_ok(value: Any, kind: Any) -> tuple[bool, str]:
     if kind in ("anything", ""):
         return True, ""
     if kind == "number":
-        if isinstance(value, bool) or not _is_num(value) \
-                or not math.isfinite(float(value)):
+        if not _is_finite_num(value):
             return False, "a finite number"
         return True, ""
     if kind == "length":
-        if isinstance(value, bool) or not _is_num(value) \
-                or not math.isfinite(float(value)):
+        if not _is_finite_num(value):
             return False, "a finite length (model units)"
         return True, ""
     if kind == "bool":
@@ -1184,6 +1264,22 @@ def _validate_graph(model: dict, errors: list[dict]) -> None:
                  "Use [] or [\"earlier_feature_id\"].")
             inputs = []
         feat["inputs"] = list(inputs)
+        if isinstance(op, str) and op in _QUAD_OPS:
+            repeat = feat.get("repeat")
+            needs_input = op == "quad_edit" or (
+                isinstance(repeat, Mapping) and repeat.get("combine") == "difference" and bool(inputs))
+            if len(inputs) != int(needs_input):
+                _err(errors, "bad_arg", base + ".inputs", "incorrect input count for %s" % op,
+                     "Supply one input mesh id." if needs_input else "Remove inputs for a primitive.")
+            if op != "quad_edit" and feat.get("tags") is not None:
+                feat["args"].setdefault("tags", feat["tags"])
+            if not _has_deferred(feat["args"]) and not any(
+                    err["path"].startswith(base + ".args") for err in errors):
+                from .quad_ops import validate_args
+                try:
+                    validate_args(op, feat["args"])
+                except AttaError as exc:
+                    errors.append(_err_from_atta(exc, path=base + ".args." + exc.path))
         features.append(feat)
 
     # References (checked after all ids are known, so forward refs can cycle).
@@ -1759,6 +1855,21 @@ def validate_spec(spec: Any) -> dict:
     else:
         out["quality"] = quality.lower()
 
+    # An omitted intent keeps the historical canonical document and spec hash.
+    # The compiler and verifier both default to manufacture.
+    if "intent" in out:
+        intent = out["intent"]
+        if not isinstance(intent, str) or intent.strip().lower() not in INTENTS:
+            _err(errors, "bad_intent", "$.intent", "unknown modeling intent %r" % (intent,),
+                 "Choose one of %s." % ", ".join(INTENTS))
+        else:
+            out["intent"] = intent.strip().lower()
+    if "material_map" in out:
+        _validate_material_map(out["material_map"], errors)
+    if "bake_ao" in out and not isinstance(out["bake_ao"], bool):
+        _err(errors, "bad_bake_ao", "$.bake_ao", "bake_ao must be a boolean",
+             "Use true or false to control ambient occlusion baking.")
+
     material = out.get("material")
     if material is None:
         out["material"] = "ceramic"
@@ -2153,12 +2264,16 @@ def compile_spec(spec: Any) -> dict:
         "name": s["name"],
         "kind": model["kind"],
         "quality": s["quality"],
+        "intent": s.get("intent", "manufacture"),
         "material": s["material"],
         "finish": s["finish"],
         "constraints": s["constraints"],
         "assumptions": s["assumptions"],
         "spec_hash": spec_hash(s),
     }
+    for key in ("material_map", "bake_ao"):
+        if key in s:
+            base[key] = s[key]
 
     errors: list[dict] = []
     if model["kind"] == KIND_ASSEMBLY:
@@ -2274,6 +2389,7 @@ def compile_spec(spec: Any) -> dict:
 
 _TOP_SPEC_PATCH_KEYS = frozenset({
     "name", "quality", "material", "finish", "constraints", "assumptions",
+    "intent", "material_map", "bake_ao",
 })
 _GRAPH_PATCH_KEYS = frozenset({
     "features", "add_features", "remove_features",
@@ -3195,7 +3311,10 @@ def schema() -> dict:
             "name": "non-empty string",
             "model": "object with kind='recipe', 'graph' or 'assembly'",
             "quality": "one of %s" % ", ".join(QUALITY),
+            "intent": "one of %s (default manufacture)" % ", ".join(INTENTS),
             "material": "one of %s" % ", ".join(sorted(MATERIALS)),
+            "material_map": "face tag to material preset, inline PBR, hex or RGB color",
+            "bake_ao": "boolean, request ambient occlusion baking",
             "finish": dict(FINISH_DOCS),
             "constraints": dict(CONSTRAINT_DOCS),
             "assumptions": "array of human-readable strings (provenance text)",
@@ -3252,6 +3371,7 @@ def schema() -> dict:
         "constraints": dict(CONSTRAINT_DOCS),
         "finish": dict(FINISH_DOCS),
         "quality": list(QUALITY),
+        "intent": list(INTENTS),
         "material": sorted(MATERIALS),
         "examples": {
             "recipe": copy.deepcopy(_RECIPE_EXAMPLE),
@@ -3288,6 +3408,7 @@ __all__ = [
     "KIND_ASSEMBLY",
     "MATE_TYPES",
     "QUALITY",
+    "INTENTS",
     "MATERIALS",
     "CONSTRAINT_DOCS",
     "FINISH_DOCS",

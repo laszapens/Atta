@@ -62,25 +62,24 @@ def _face_normals(verts, ids, starts, owner, nxt):
     return np.divide(normals, lengths, out=np.zeros_like(normals), where=lengths > 0)
 
 
-def _earclip_ngon(pts, face):
-    return [(face[a], face[b], face[c]) for a, b, c in triangulate_polygon(pts)]
-
-
-def _triangulate_quads(verts, quads):
-    """Use the shorter interior diagonal, preferring 02 on ties."""
+def _quad_tri_corners(verts, quads):
+    """Local corner numbers for the shorter interior diagonal, preferring 02 on ties."""
     a, b, c, d = (verts[col] for col in quads.T)
     ac, bd = c - a, d - b
     normal = np.cross(ac, bd)
+    floor = np.einsum("ij,ij->i", normal, normal) * (8 * np.finfo(float).eps)
 
     def forward(x, y):
-        return np.einsum("ij,ij->i", np.cross(x, y), normal) >= 0
+        # A straight boundary sample must remain on the selected diagonal.
+        # Clipping it off as a zero-area triangle would break the shared edge.
+        return np.einsum("ij,ij->i", np.cross(x, y), normal) > floor
 
     valid_ac = forward(b - a, ac) & forward(ac, d - a)
     valid_bd = forward(b - a, d - a) & forward(c - b, bd)
     shorter = np.linalg.norm(ac, axis=1) <= np.linalg.norm(bd, axis=1) * (1 + 1e-12)
     split_ac = np.where(valid_ac == valid_bd, shorter, valid_ac)
-    return np.where(split_ac[:, None, None], quads[:, [[0, 1, 2], [0, 2, 3]]],
-                    quads[:, [[0, 1, 3], [1, 2, 3]]])
+    return np.where(split_ac[:, None, None], [[0, 1, 2], [0, 2, 3]],
+                    [[0, 1, 3], [1, 2, 3]])
 
 
 def _normalize_crease_weight(w: float, path: str) -> float:
@@ -494,8 +493,20 @@ class QuadMesh:
         verts = np.asarray(mesh.verts, dtype=np.float64)
         tris = np.asarray(mesh.faces, dtype=np.int64)
         n_t = len(tris)
+        meta = {k: v for k, v in mesh.meta.items()
+                if k not in ("_quadmesh", "quad_topology", "face_tags", "uvs", "uv_faces")}
         if n_t == 0:
-            return cls(verts=verts.copy(), faces=[], meta=dict(mesh.meta))
+            return cls(verts=verts.copy(), faces=[], meta=meta)
+
+        tags = mesh.meta.get("face_tags")
+        if not isinstance(tags, (tuple, list, np.ndarray)) or len(tags) != n_t:
+            tags = None
+        uvs, uv_tris = mesh.meta.get("uvs"), mesh.meta.get("uv_faces")
+        if uvs is not None and uv_tris is None and len(uvs) == len(verts):
+            uv_tris = tris
+        uv_corners = None
+        if uvs is not None and np.shape(uv_tris) == tris.shape:
+            uv_corners = [dict(zip(t, uv)) for t, uv in zip(tris, uv_tris)]
 
         # Per-triangle unit normals
         v0 = verts[tris[:, 0]]
@@ -515,6 +526,19 @@ class QuadMesh:
                 edge_inc.setdefault(key, []).append((ti, u, v, opp))
 
         faces: list[tuple[int, ...]] = []
+        face_tags = [] if tags is not None else None
+        uv_faces = [] if uv_corners is not None else None
+
+        def append_face(face, first, second=None):
+            faces.append(face)
+            if face_tags is not None:
+                face_tags.append(tags[first])
+            if uv_faces is not None:
+                mapping = uv_corners[first]
+                if second is not None:
+                    mapping = {**mapping, **uv_corners[second]}
+                uv_faces.append(tuple(mapping[v] for v in face))
+
         if pair_quads:
             # Never pair across an edge sharper than either max_quad_angle_deg or crease_angle_deg.
             pair_limit_deg = min(mqa, ca) if ca is not None else mqa
@@ -528,6 +552,12 @@ class QuadMesh:
                     continue
                 (t0, u0, v0_e, o0), (t1, u1, v1_e, o1) = inc
                 if t0 == t1 or o0 == o1:
+                    continue
+                # A material boundary or a UV seam must remain a polygon edge.
+                if tags is not None and tags[t0] != tags[t1]:
+                    continue
+                if uv_corners is not None and any(
+                        uv_corners[t0][v] != uv_corners[t1][v] for v in key):
                     continue
                 # Never form a quad whose alternate diagonal already exists in the mesh
                 # (re-triangulating across that diagonal would create a non-manifold edge).
@@ -601,15 +631,16 @@ class QuadMesh:
                     continue
                 used[t0] = True
                 used[t1] = True
-                faces.append(q_idx)
+                append_face(q_idx, t0, t1)
             for ti in range(n_t):
                 if not used[ti]:
-                    faces.append((int(tris[ti, 0]), int(tris[ti, 1]), int(tris[ti, 2])))
+                    append_face(tuple(tris[ti].tolist()), ti)
         else:
-            faces = [(int(t[0]), int(t[1]), int(t[2])) for t in tris]
+            for ti, t in enumerate(tris):
+                append_face(tuple(t.tolist()), ti)
 
-        meta = {k: v for k, v in mesh.meta.items() if k != "_quadmesh"}
-        qmesh = cls(verts=verts.copy(), faces=faces, meta=meta)
+        qmesh = cls(verts=verts.copy(), faces=faces, meta=meta, face_tags=face_tags,
+                    uvs=None if uv_faces is None else np.array(uvs, copy=True), uv_faces=uv_faces)
 
         if ca is not None and cw > 0.0:
             sharp_edges = qmesh.extract_sharp_edges(ca)
@@ -689,21 +720,34 @@ class QuadMesh:
         ids, sizes = face_buffer(self.faces)
         starts = sizes.cumsum() - sizes
         dest = starts - 2 * np.arange(len(sizes))
-        tri_arr = np.empty((len(ids) - 2 * len(sizes), 3), dtype=np.int64)
+        # Resolve diagonals once in corner space. Vertex numbers cannot index
+        # UV seams, and a second triangulation in UV space can flip a diagonal.
+        tri_corners = np.empty((len(ids) - 2 * len(sizes), 3), dtype=np.int64)
         tri = sizes == 3
-        tri_arr[dest[tri]] = ids[starts[tri, None] + np.arange(3)]
+        tri_corners[dest[tri]] = starts[tri, None] + np.arange(3)
         quad = sizes == 4
         if quad.any():
             quads = ids[starts[quad, None] + np.arange(4)]
-            tri_arr[dest[quad, None] + np.arange(2)] = _triangulate_quads(self.verts, quads)
+            tri_corners[dest[quad, None] + np.arange(2)] = (
+                starts[quad, None, None] + _quad_tri_corners(self.verts, quads))
         for i in np.flatnonzero(sizes > 4):
             face = self.faces[i]
-            tri_arr[dest[i]:dest[i] + sizes[i] - 2] = _earclip_ngon(self.verts[list(face)], face)
-        out_meta = {k: v for k, v in self.meta.items() if k != "_quadmesh"}
+            local = triangulate_polygon(self.verts[list(face)])
+            tri_corners[dest[i]:dest[i] + sizes[i] - 2] = starts[i] + np.asarray(local)
+        out_meta = {k: v for k, v in self.meta.items()
+                    if k not in ("_quadmesh", "face_tags", "uvs", "uv_faces")}
+        if self.face_tags is not None:
+            out_meta["face_tags"] = np.repeat(np.asarray(self.face_tags, object), sizes - 2).tolist()
+        if self.uv_faces is not None:
+            uv_ids, _ = face_buffer(self.uv_faces)
+            out_meta["uvs"] = self.uvs.copy()
+            out_meta["uv_faces"] = uv_ids[tri_corners]
         out_meta["quad_topology"] = self._stats(ids, sizes)
         if keep_quad_meta:
             out_meta["_quadmesh"] = self
-        return Mesh(self.verts.copy(), tri_arr, out_meta)
+        return Mesh(self.verts.copy(), ids[tri_corners], out_meta)
+
+    to_mesh = to_tri_mesh
 
     def compute_box_uv(self, tile_m: float = 0.1) -> "QuadMesh":
         """Compute deterministic dominant-axis triplanar box UV projection.
@@ -891,3 +935,5 @@ class QuadMesh:
             "n_creases": st["n_creases"],
             "has_uv": st["has_uv"],
         }
+
+    to_obj = export_obj
