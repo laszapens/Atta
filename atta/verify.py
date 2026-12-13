@@ -21,6 +21,8 @@ from . import facts as F
 from . import mesh as M
 from . import metrology
 from . import probe
+from .errors import AttaError
+from .spec import INTENTS
 
 METHOD = "atta.verify/v3"
 LEVELS = ("basic", "standard", "strict")
@@ -29,7 +31,7 @@ SUPPORTED = (
     "dihedral_max_deg", "curvature_p95_deg", "clearance", "interference",
     "interfaces", "envelope", "holes", "render", "render_receipt",
     "silhouette_iou", "max_self_intersection_ratio", "mesh_agreement",
-    "name", "material",
+    "name", "material", "max_tris", "z_min_mm",
 )
 
 
@@ -170,7 +172,7 @@ def _available(parts):
     return ", ".join(sorted(str(k) for k in parts))
 
 
-def _silhouette_checks(checks, mesh, spec, severity):
+def _silhouette_checks(checks, mesh, spec, severity, *, intent="manufacture"):
     """Compare built silhouettes to declared outlines (form gate).
 
     ``spec`` is either one row or a list of rows.  A row is
@@ -209,6 +211,10 @@ def _silhouette_checks(checks, mesh, spec, severity):
         try:
             if outline is not None:
                 target = {"views": {view: {"outline_mm": outline}}}
+                if intent != "manufacture":
+                    # The form rasterizer reads "outline" in millimetres.
+                    # Retain the legacy target shape for manufacturing receipts.
+                    target["views"][view]["outline"] = outline
             else:
                 from . import state as _state
                 rec = _state.get(str(target_id))
@@ -546,22 +552,7 @@ def _detect_holes(mesh: M.Mesh) -> list[dict]:
 
 # ---------------------------------------------------------------- verify
 
-def verify(mesh: M.Mesh, *, constraints=None, expected_genus=None,
-           level="standard", render_receipt=None, parts=None,
-           assumptions=None, reference_mesh: M.Mesh | None = None,
-           kernel_mesh: M.Mesh | None = None) -> dict:
-    level = str(level or "standard").lower()
-    if level not in LEVELS:
-        level = "standard"
-    cons = dict(constraints or {})
-    quality_sev = "error" if level == "strict" else "warn"
-    topo = M.topology(mesh)
-    checks: list[dict] = []
-
-    # ------------------------------------------------ base topology gate
-    _check(checks, "empty", not topo["empty"], "error", topo["n_tris"], "> 0",
-           "mesh has triangles" if not topo["empty"] else "mesh is empty",
-           "build the model first; an empty mesh cannot be verified")
+def _manufacturing_checks(checks, mesh, topo, vol, quality_sev):
     _check(checks, "closed", topo["closed"], "error",
            {"boundary_edges": topo["boundary_edges"],
             "non_manifold_edges": topo["non_manifold_edges"],
@@ -582,7 +573,6 @@ def verify(mesh: M.Mesh, *, constraints=None, expected_genus=None,
            if topo["inconsistent_winding_edges"] == 0
            else "inconsistent face winding",
            "recalculate normals outward (atta.mesh.oriented) and re-run")
-    vol = metrology.volume_mm3(mesh)
     # Use an object-relative cancellation floor, not a fixed mm^3 cutoff that
     # rejects every microscopic solid. Display rounding must not decide gates.
     raw_volume = M.volume(mesh)
@@ -605,10 +595,11 @@ def verify(mesh: M.Mesh, *, constraints=None, expected_genus=None,
            "union the parts, or verify each part separately and declare an "
            "assembly")
 
+
+def _source_checks(checks, mesh, quality_sev):
     # Source quality warnings survive edits; they are not bounds on the final
     # boolean surface. Use the same bounded normalization as boolean propagation.
     from .boolean import _quality_provenance
-    from .errors import AttaError
     try:
         quality = _quality_provenance((mesh,))
     except AttaError as exc:
@@ -638,6 +629,79 @@ def verify(mesh: M.Mesh, *, constraints=None, expected_genus=None,
                issue.get("message", "a source geometry quality issue remains unresolved"),
                issue.get("fix", "resolve the source geometry issue and rebuild"))
 
+
+def _concept_metrics(mesh):
+    """Keep the fact card, skipping the extra edge sorts and solid diagnostics."""
+    return {
+        "bbox_mm": metrology.bbox_mm(mesh),
+        "area_mm2": metrology.area_mm2(mesh),
+        "volume_mm3": metrology.volume_mm3(mesh),
+        "centroid_mm": metrology.centroid_mm(mesh),
+        "topology": M.topology(mesh),
+        "dihedral": {},  # unavailable, not a measured zero
+        "units": "mm",
+        "exact": False,
+    }
+
+
+def _creative_checks(checks, metrics, intent):
+    topo = metrics["topology"]
+    bbox = metrics["bbox_mm"]
+    if intent == "concept":
+        span = max(bbox["size"])
+        _check(checks, "bbox_span", math.isfinite(span) and span > 0, "error",
+               span, "> 0 mm", fix="give the sketch a positive extent on at least one axis")
+        return
+    area = metrics["area_mm2"]
+    _check(checks, "area_mm2", math.isfinite(area) and area > 0, "error",
+           area, "> 0", fix="provide a surface with finite positive area")
+    _check(checks, "degenerate_faces", topo["degenerate_faces"] == 0, "error",
+           topo["degenerate_faces"], 0, fix="remove collapsed or zero-area triangles")
+    _check(checks, "components", topo["n_components"] >= 1, "error",
+           topo["n_components"], ">= 1", fix="include at least one connected surface")
+    if intent == "scene":
+        z = bbox["min"][2]
+        state = "floating" if z > 0.1 else "below ground" if z < -0.1 else "grounded"
+        _check(checks, "grounding", True, "info",
+               {"z_min_mm": z, "state": state}, "ground plane at z=0 mm",
+               "scene is %s (lowest Z %.6g mm)" % (state, z))
+
+
+def verify(mesh: M.Mesh, *, constraints=None, expected_genus=None,
+           level="standard", render_receipt=None, parts=None,
+           assumptions=None, reference_mesh: M.Mesh | None = None,
+           kernel_mesh: M.Mesh | None = None, intent: str = "manufacture") -> dict:
+    """Grade a mesh by its intended use. Explicit budgets apply at every level."""
+    intent = intent.strip().lower() if isinstance(intent, str) else ""
+    if intent not in INTENTS:
+        raise AttaError("bad_intent", "unknown verification intent", path="intent",
+                        fix="choose one of %s" % ", ".join(INTENTS))
+    level = str(level or "standard").lower()
+    if level not in LEVELS:
+        level = "standard"
+    cons = dict(constraints or {})
+    quality_sev = "error" if level == "strict" else "warn"
+    checks: list[dict] = []
+    manufacture = intent == "manufacture"
+    if not manufacture:
+        # Check the raw buffers before indexing, hashing or running metrology.
+        v, f = mesh.verts, mesh.faces
+        finite = (v.ndim == f.ndim == 2 and v.shape[1] == f.shape[1] == 3
+                  and np.isfinite(v).all() and np.issubdtype(f.dtype, np.integer)
+                  and (not len(f) or (f.min() >= 0 and f.max() < len(v))))
+        _check(checks, "finite", finite, "error", bool(finite), True,
+               fix="supply finite XYZ vertices and valid integer triangle indices")
+        if not finite:
+            return _receipt(checks, intent, level, assumptions, {}, {}, None)
+    if intent == "concept":
+        for key in list(cons):
+            if key in SUPPORTED and key not in ("bbox", "envelope", "z_min_mm", "max_tris",
+                                                 "name", "material"):
+                _check(checks, key, True, "info", message="outside the concept check",
+                       skipped=True)
+                del cons[key]
+        expected_genus = render_receipt = None
+
     # ``basic`` is a cheap gate: it may skip the *expensive geometric* checks
     # (wall, clearance/interference, hole detection, render receipts) but it
     # must never silently drop a constraint.  Skipped ones are recorded with
@@ -645,24 +709,40 @@ def verify(mesh: M.Mesh, *, constraints=None, expected_genus=None,
     gates = level != "basic"
     need_wall = gates and "min_wall_mm" in cons
     need_curv = gates and "curvature_p95_deg" in cons
-    metrics = metrology.measure(mesh, wall=need_wall, dihedral=True,
-                                curvature=need_curv, self_intersect=gates)
+    need_si = gates and (manufacture or "max_self_intersection_ratio" in cons)
+    if intent == "concept":
+        metrics = _concept_metrics(mesh)
+    else:
+        metrics = metrology.measure(mesh, wall=need_wall, dihedral=True,
+                                    curvature=need_curv, self_intersect=need_si)
+    topo = metrics["topology"]
+    vol = metrics["volume_mm3"]
     dih = metrics["dihedral"]
     wall = metrics.get("wall")
     curv = metrics.get("curvature")
     bbox = metrics["bbox_mm"]
 
-    flux_err = float(metrics.get("flux_enclosure_error", 0.0))
-    flux_ok = math.isfinite(flux_err) and flux_err <= 1e-3
-    _check(checks, "flux_enclosure_error", flux_ok, "error", flux_err,
-           "<=1e-3",
-           "Gauss divergence flux enclosure residual within limit" if flux_ok
-           else "flux enclosure residual %.4g exceeds 1e-3 (open or inverted faces)"
-           % flux_err,
-           "close open boundary edges and ensure consistent outward winding "
-           "(atta.mesh.oriented)")
+    _check(checks, "empty", not topo["empty"], "error", topo["n_tris"], "> 0",
+           "mesh has triangles" if not topo["empty"] else "mesh is empty",
+           "build the model first; an empty mesh cannot be verified")
+    if manufacture:
+        _manufacturing_checks(checks, mesh, topo, vol, quality_sev)
+    else:
+        _creative_checks(checks, metrics, intent)
+    if intent != "concept":
+        _source_checks(checks, mesh, quality_sev)
+    if manufacture:
+        flux_err = float(metrics.get("flux_enclosure_error", 0.0))
+        flux_ok = math.isfinite(flux_err) and flux_err <= 1e-3
+        _check(checks, "flux_enclosure_error", flux_ok, "error", flux_err,
+               "<=1e-3",
+               "Gauss divergence flux enclosure residual within limit" if flux_ok
+               else "flux enclosure residual %.4g exceeds 1e-3 (open or inverted faces)"
+               % flux_err,
+               "close open boundary edges and ensure consistent outward winding "
+               "(atta.mesh.oriented)")
 
-    if not gates:
+    if not need_si:
         if "max_self_intersection_ratio" in cons:
             _skip(checks, "self_intersection_ratio", level,
                   "self-intersection checks require BVH triangle tests")
@@ -748,6 +828,19 @@ def verify(mesh: M.Mesh, *, constraints=None, expected_genus=None,
         # -------------------------------------------- dimensional gates
         # Cheap constraints run at every level.  v1.1 wrapped this whole block
         # in ``if level != "basic"``, so a volume violation reported pass.
+        if "max_tris" in cons:
+            limit = cons["max_tris"]
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+                _malformed(checks, "max_tris", _Malformed("expected a non-negative integer"),
+                           "pass a triangle budget such as 50000")
+            else:
+                _check(checks, "max_tris", topo["n_tris"] <= limit, "error",
+                       topo["n_tris"], "<=%d" % limit,
+                       fix="reduce segments or subdivision levels to meet the triangle budget")
+        if "z_min_mm" in cons:
+            _window_check(checks, "z_min_mm", bbox["min"][2], cons["z_min_mm"], "error",
+                          "lowest Z is in range", "lowest Z is outside the ground tolerance",
+                          "translate the scene vertically to meet the ground tolerance")
         bbox_spec = cons.get("bbox")
         if bbox_spec is not None:
             size = bbox["size"]
@@ -931,7 +1024,7 @@ def verify(mesh: M.Mesh, *, constraints=None, expected_genus=None,
                       "silhouette comparison needs rasterised views")
             else:
                 _silhouette_checks(checks, mesh, cons["silhouette_iou"],
-                                   quality_sev)
+                                   quality_sev, intent=intent)
 
         if "mesh_agreement" in cons:
             if not gates:
@@ -1112,6 +1205,14 @@ def verify(mesh: M.Mesh, *, constraints=None, expected_genus=None,
                else "genus differs from the expected value",
                "check through-holes; genus needs a closed mesh")
 
+    fact_card = F.facts(mesh, {"name": cons.get("name"),
+                               "material": cons.get("material"),
+                               "_metrics": metrics},
+                        wall=need_wall, curvature=need_curv)
+    return _receipt(checks, intent, level, assumptions, metrics, fact_card, mesh.hash())
+
+
+def _receipt(checks, intent, level, assumptions, metrics, fact_card, mesh_hash):
     evaluated = [c for c in checks if not c.get("skipped")]
     skipped = [c for c in checks if c.get("skipped")]
     passed = sum(1 for c in evaluated if c["ok"])
@@ -1136,13 +1237,9 @@ def verify(mesh: M.Mesh, *, constraints=None, expected_genus=None,
     else:
         nxt = fixes[:4] + ["re-run atta_model, then verify again"]
 
-    fact_card = F.facts(mesh, {"name": cons.get("name"),
-                               "material": cons.get("material"),
-                               "_metrics": metrics},
-                        wall=need_wall, curvature=need_curv)
-
     return {
         "verdict": verdict,
+        "intent": intent,
         "pass": verdict == "pass",
         "score": score,
         "level": level,
@@ -1156,9 +1253,9 @@ def verify(mesh: M.Mesh, *, constraints=None, expected_genus=None,
         "method": METHOD,
         "next": nxt,
         "units": "mm",
-        "mesh_hash": mesh.hash(),
+        "mesh_hash": mesh_hash,
         "spec_hash": None,
     }
 
 
-__all__ = ["verify", "METHOD", "SUPPORTED", "LEVELS"]
+__all__ = ["verify", "METHOD", "SUPPORTED", "LEVELS", "INTENTS"]
