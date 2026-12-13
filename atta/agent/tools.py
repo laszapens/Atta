@@ -12,6 +12,7 @@ Zero heavy geometry modules are imported at module load time.
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import importlib
 from pathlib import Path
 import sys
@@ -24,8 +25,28 @@ from atta.errors import AttaError
 from atta.version import VERSION
 
 _CALL_LOCK = threading.RLock()
+_PROGRESS = threading.local()
+
+
+@contextmanager
+def bind_progress(emit):
+    """Scope notifications to a single request, even on a reused worker."""
+    previous = getattr(_PROGRESS, "emit", None)
+    _PROGRESS.emit = emit
+    try:
+        yield
+    finally:
+        _PROGRESS.emit = previous
+
+
+def _progress(value: int, message: str) -> None:
+    emit = getattr(_PROGRESS, "emit", None)
+    if emit is not None:
+        emit(value, message)
+
 
 __all__ = [
+    "bind_progress",
     "CORE_TOOLS",
     "TOOLS",
     "TOOL_NAMES",
@@ -95,10 +116,10 @@ CORE_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "atta_deliver",
-        "description": "Verify-gated native export (glb, 3mf, stl, obj, step, dxf, svg_drawing + manifest; zero Blender).",
+        "description": "Verify-gated CAD and mesh export, offline HTML viewer or checksummed ZIP bundle.",
         "inputSchema": _obj({
             "model_id": _STR,
-            "formats": {**_STR_ARR, "description": "glb|3mf|stl|obj|step|dxf|svg_drawing|blend"},
+            "formats": {**_STR_ARR, "description": "glb|3mf|stl|obj|step|dxf|svg_drawing|blend|viewer_html|bundle"},
             "outdir": _STR,
             "name": _STR,
             "allow_degraded": {**_BOOL, "default": False},
@@ -382,6 +403,7 @@ def _resolve_refs(value: Any, results: dict[int, Any], prev: Any) -> Any:
 
 def _dispatch_tool(tool_name: str, args: dict[str, Any]) -> Any:
     kernel = sys.modules.get("atta.core.kernel") or importlib.import_module("atta.core.kernel")
+    progress_args = {"progress": _progress} if getattr(_PROGRESS, "emit", None) else {}
 
     if tool_name == "atta_model":
         return kernel.model(
@@ -394,6 +416,7 @@ def _dispatch_tool(tool_name: str, args: dict[str, Any]) -> Any:
             material=args.get("material"),
             finish=args.get("finish"),
             quality=args.get("quality"),
+            **progress_args,
         )
     if tool_name == "atta_inspect":
         return kernel.inspect(
@@ -410,6 +433,7 @@ def _dispatch_tool(tool_name: str, args: dict[str, Any]) -> Any:
             views=args.get("views"),
             res=int(args.get("res", 512)),
             outdir=args.get("outdir"),
+            **progress_args,
         )
     if tool_name == "atta_deliver":
         return kernel.deliver(
@@ -421,8 +445,10 @@ def _dispatch_tool(tool_name: str, args: dict[str, Any]) -> Any:
             material=args.get("material"),
             materials=args.get("materials"),
             studio_render=bool(args.get("studio_render", False)),
+            **progress_args,
         )
     if tool_name == "atta_module":
+        _progress(25, "Running module action " + str(args.get("action") or "list"))
         return kernel.module(
             action=str(args.get("action") or "list"),
             module=args.get("module"),
@@ -511,6 +537,7 @@ def _dispatch_tool(tool_name: str, args: dict[str, Any]) -> Any:
 
     mod_name = REGISTRY.module_for_tool(tool_name)
     if mod_name is not None:
+        _progress(25, f"Loading and running {mod_name}")
         return REGISTRY.call(mod_name, op=args.get("op"), args=args)
 
     known = list(TOOL_NAMES) + [m.tool_name for m in MODULES.values()]
@@ -531,6 +558,7 @@ def call_tool(name: str, args: Any = None, timeout: float | None = None) -> dict
         warnings: list[dict[str, Any]] = []
         try:
             clean, warnings = _clean_core_args(tool_name, args)
+            _progress(5, f"Dispatching {tool_name}")
             if timeout is None:
                 data = _dispatch_tool(tool_name, clean)
             else:
@@ -539,6 +567,7 @@ def call_tool(name: str, args: Any = None, timeout: float | None = None) -> dict
                     float(timeout),
                     tool_name,
                 )
+            _progress(95, f"Preparing {tool_name} result")
             return _envelope(tool_name, True, _ergonomic(data), None, started, warnings=warnings)
         except Exception as exc:  # noqa: BLE001 - protocol boundary receives values only
             return _envelope(tool_name, False, None, _error_from(exc), started, warnings=warnings)

@@ -62,6 +62,10 @@ def _ms(t0: float) -> float:
     return round((time.perf_counter() - t0) * 1000.0, 2)
 
 
+def _no_progress(value: int, message: str) -> None:
+    """Default when no transport has supplied a progress callback."""
+
+
 def jsonable(value: Any) -> Any:
     if isinstance(value, dict):
         return {
@@ -540,12 +544,14 @@ def model(
     material: str | None = None,
     finish: dict[str, Any] | None = None,
     quality: str | None = None,
+    progress=_no_progress,
 ) -> dict[str, Any]:
     """Build, patch, validate, preflight, or solve a 2D sketch from Spec v3."""
     t0 = time.perf_counter()
     from atta import features, spec as specmod
 
     action = str(op or "build").strip().lower()
+    progress(15, f"Reading Spec v3 for {action}")
     valid_ops = ("build", "validate", "preflight", "sketch", "propose", "compile", "patch", "schema")
     if action not in valid_ops:
         raise AttaError(
@@ -702,6 +708,7 @@ def model(
         effective_finish_raw.update(finish)
     bevel_info = _check_bevel(effective_finish_raw)
 
+    progress(35, "Compiling validated spec")
     compiled = specmod.compile_spec(s)
     if not compiled.get("ok"):
         raise AttaError(
@@ -712,6 +719,7 @@ def model(
             details=jsonable(compiled.get("errors")),
         )
     c = compiled["compiled"]
+    progress(55, "Building " + c["kind"] + " geometry")
 
     if c["kind"] == "assembly":
         asm_mod = importlib.import_module("atta.modules.assembly")
@@ -770,6 +778,7 @@ def model(
         vars=c.get("vars"),
         macros=c.get("macros"),
     )
+    progress(80, "Measuring geometry and recording model")
     finish_final = normalize_finish(c.get("finish"), material=c.get("material"))
     s["finish"] = _public_finish(finish_final)
     s["material"] = finish_final.get("material") or c.get("material")
@@ -1014,7 +1023,7 @@ def _run_verify(
         "ms": _ms(t0),
     })
 
-    vpath = state.out_dir(rec["model_id"]) / "verify.json"
+    vpath = state.safe_child(state.out_dir(rec["model_id"]), "verify.json")
     vpath.write_text(json.dumps(jsonable(receipt), ensure_ascii=False, indent=2), encoding="utf-8")
     artifacts = dict(rec.get("artifacts") or {})
     artifacts["verify"] = str(vpath)
@@ -1052,12 +1061,15 @@ def inspect(
     outdir: str | None = None,
     zebra_freq: float = 10.0,
     crease_angle_deg: float = 40.0,
+    progress=_no_progress,
 ) -> dict[str, Any]:
     """Measure geometry facts, run 3-state verify, probe/diff, and native_numpy preview."""
     t0 = time.perf_counter()
     from atta import facts as factsmod, state
 
+    progress(15, "Loading model geometry")
     rec, mesh, _finish, parts = load_model_with_parts(model_id)
+    progress(35, "Measuring geometry and probes")
     facts_card = jsonable(factsmod.facts(mesh, rec, wall=bool(wall), curvature=bool(curvature)))
 
     probe_out = _run_probe(mesh, probe) if probe is not None else None
@@ -1069,6 +1081,7 @@ def inspect(
 
     ver_out = None
     if verify:
+        progress(60, "Verifying model")
         ver_out = _run_verify(
             rec, mesh, level=level, constraints=constraints, reference=reference or compare_to
         )
@@ -1076,7 +1089,9 @@ def inspect(
     preview_out = None
     images: list[dict[str, Any]] = []
     if preview:
+        progress(80, "Rendering preview images")
         from . import preview as previewmod
+        from .export import export_stem
 
         if isinstance(preview_modes, str):
             modes_t = tuple(m.strip() for m in preview_modes.split(",") if m.strip()) or ("quad",)
@@ -1091,13 +1106,10 @@ def inspect(
         elif isinstance(views, (list, tuple)) and views:
             view_arg = str(views[0]).strip()
 
-        p_outdir = (
-            Path(outdir).expanduser().resolve()
-            if outdir
-            else state.out_dir(rec["model_id"], sub="preview")
-        )
+        workspace_preview = state.out_dir(rec["model_id"], sub="preview")
+        p_outdir = Path(outdir).expanduser().resolve() if outdir else workspace_preview
         p_outdir.mkdir(parents=True, exist_ok=True)
-        stem = str(rec.get("name") or rec["model_id"]).replace("/", "_")
+        stem = export_stem(rec.get("name") or rec["model_id"])
         preview_out = jsonable(
             previewmod.render_preview(
                 mesh,
@@ -1113,6 +1125,12 @@ def inspect(
             )
         )
         images = _extract_image_list(preview_out)
+        # Resource reads stay inside the model directory even for custom exports.
+        if p_outdir != workspace_preview:
+            for image in images:
+                filename = Path(image["path"]).name
+                source = state.safe_child(p_outdir, filename)
+                shutil.copyfile(source, state.safe_child(workspace_preview, filename))
 
     status = "ok"
     if isinstance(ver_out, dict) and ver_out.get("verdict") == "fail":
@@ -1166,12 +1184,15 @@ def deliver(
     material: str | None = None,
     materials: Any = None,
     studio_render: bool = False,
+    progress=_no_progress,
 ) -> dict[str, Any]:
     """Enforce three-state verify gate and export deliverables (100% Blender-free core)."""
     t0 = time.perf_counter()
     from atta import state
 
+    progress(15, "Loading model for export")
     rec, mesh, finish, parts = load_model_with_parts(model_id)
+    progress(30, "Checking verification gate")
     ver = _run_verify(rec, mesh, level="standard")
     rec = state.get(rec["model_id"]) or rec
 
@@ -1195,22 +1216,16 @@ def deliver(
             "ms": _ms(t0),
         }
 
-    if isinstance(formats, str):
-        wanted = [f.strip().lower() for f in formats.split(",") if f.strip()]
-    elif formats:
-        wanted = [str(f).strip().lower() for f in formats if str(f).strip()]
-    else:
-        wanted = ["glb"]
+    from . import export as exportmod
 
+    wanted = exportmod.delivery_formats(formats or ["glb"])
     blend_wanted = "blend" in wanted
-    core_formats = [f for f in wanted if f != "blend"]
+    core_formats = [f for f in wanted if f not in ("blend", "bundle")]
 
-    stem = str(name or rec.get("name") or rec["model_id"]).replace("/", "_")
-    out_path = (
-        Path(outdir).expanduser().resolve()
-        if outdir
-        else state.out_dir(rec["model_id"], sub="deliver")
-    )
+    display_name = str(name or rec.get("name") or rec["model_id"])
+    stem = exportmod.export_stem(display_name)
+    workspace_delivery = state.out_dir(rec["model_id"], sub="deliver")
+    out_path = Path(outdir).expanduser().resolve() if outdir else workspace_delivery
     out_path.mkdir(parents=True, exist_ok=True)
 
     files: list[dict[str, Any]] = []
@@ -1218,8 +1233,6 @@ def deliver(
     images: list[dict[str, Any]] = []
 
     if core_formats:
-        from . import export as exportmod
-
         exp_res = exportmod.export_deliverables(
             mesh,
             core_formats,
@@ -1230,6 +1243,13 @@ def deliver(
             parts=parts,
             materials=materials,
             finish=finish,
+            metadata={
+                "name": display_name, "model_id": rec["model_id"], "kind": rec.get("kind"),
+                "quality": rec.get("quality"), "mesh_hash": rec.get("mesh_hash"),
+                "spec_hash": rec.get("spec_hash"), "version": VERSION,
+            },
+            verify_receipt=ver,
+            progress=progress,
         )
         raw_files = exp_res.get("files") or []
         if isinstance(raw_files, Mapping):
@@ -1264,6 +1284,7 @@ def deliver(
                 errors.append(entry)
 
     if blend_wanted or studio_render:
+        progress(75, "Running studio export")
         studio = importlib.import_module("atta.modules.blender_studio")
         if blend_wanted:
             b_res = studio.dispatch("export_blend", {
@@ -1323,8 +1344,25 @@ def deliver(
         "files": files,
         "errors": errors,
     }
-    mpath = out_path / f"{stem}_manifest.json"
-    mpath.write_text(json.dumps(jsonable(manifest), ensure_ascii=False, indent=2), encoding="utf-8")
+    if "bundle" in wanted:
+        progress(85, "Packaging verified files and SHA-256 checksums")
+        try:
+            bundle = exportmod.export_bundle(
+                out_path / f"{stem}.atta-bundle.zip", spec=rec.get("spec"),
+                verify_receipt=ver, manifest=jsonable(manifest),
+            )
+            files.append({**bundle, "ok": True})
+        except AttaError as exc:
+            errors.append({"format": "bundle", "error": exc.to_dict()})
+        except (OSError, ValueError, TypeError) as exc:
+            errors.append({"format": "bundle", "error": {"code": "export_failed", "message": str(exc)}})
+
+    progress(90, "Writing delivery manifest")
+    mpath = state.safe_child(out_path, f"{stem}_manifest.json")
+    manifest_text = json.dumps(jsonable(manifest), ensure_ascii=False, indent=2)
+    mpath.write_text(manifest_text, encoding="utf-8")
+    if out_path != workspace_delivery:
+        state.safe_child(workspace_delivery, mpath.name).write_text(manifest_text, encoding="utf-8")
 
     artifacts = dict(rec.get("artifacts") or {})
     artifacts["deliver"] = str(mpath)
