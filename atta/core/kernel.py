@@ -42,7 +42,7 @@ __all__ = [
 ]
 
 _DEFAULT_NATIVE_FORMATS = ("glb", "3mf", "stl", "obj")
-_DEFAULT_PREVIEW_MODES = ("quad", "zebra", "curvature", "normal", "depth", "matcap")
+_DEFAULT_PREVIEW_MODES = ("quad", "lit", "zebra", "curvature", "normal", "depth", "matcap")
 _BEVEL_POLICY_TEXT = (
     "B-Rep fillet/chamfer for hard-surface; "
     "SDF smooth_union/sculpt_field for organic; no generic mesh bevel"
@@ -264,7 +264,7 @@ def load_model_with_parts(
                 parts_out.append({
                     "id": str(pid),
                     "mesh": pmesh,
-                    "material": pmat or spec_obj.get("material"),
+                    "material": pmat or (None if rec.get("material_defaulted") else spec_obj.get("material")),
                 })
         return rec, built["mesh"], finish, parts_out
 
@@ -473,6 +473,7 @@ def _commit_graph(
     expected_genus: Any,
     applied_patches: list[Any],
     recipe_id: str | None = None,
+    material_defaulted: bool = False,
     preset: str | None = None,
     bevel_info: dict[str, Any] | None = None,
     patch_delta: dict[str, Any] | None = None,
@@ -508,6 +509,8 @@ def _commit_graph(
         "exact": False,
         "artifacts": {},
     }
+    if material_defaulted:
+        record["material_defaulted"] = True
     rec_with_m = dict(record)
     rec_with_m["_metrics"] = metrics
     record["facts"] = jsonable(factsmod.facts(mesh, rec_with_m, wall=False, curvature=False))
@@ -586,9 +589,11 @@ def model(
 
     # Resolve base spec (either passed directly or loaded from model_id / last)
     base_spec = spec
+    inherited_default = False
     if base_spec is None and (model_id is not None or patches is not None or params is not None):
         rec = _require_record(model_id)
         base_spec = copy.deepcopy(rec.get("spec"))
+        inherited_default = rec.get("material_defaulted", False)
 
     if base_spec is None:
         raise AttaError(
@@ -642,6 +647,15 @@ def model(
             details=jsonable(validated.get("errors")),
         )
     s = validated["spec"]
+    # Validation fills in a material even on a bare geometry spec. Preserve
+    # that distinction outside the spec so default quad views retain clay
+    # and the assembly palette without changing the document or its hash.
+    material_defaulted = inherited_default or (
+        base_spec.get("material") is None and not (base_spec.get("finish") or {}).get("material")
+    )
+    if (material or (finish or {}).get("material")
+            or isinstance(patches, Mapping) and patches.get("material")):
+        material_defaulted = False
     kind = s["model"]["kind"]
     patch_applied: list[Any] = []
     patch_delta: dict[str, Any] | None = None
@@ -730,6 +744,10 @@ def model(
             applied_patches=patch_applied,
             patch_delta=patch_delta,
         )
+        if material_defaulted:
+            from atta import state
+
+            state.touch(res, material_defaulted=True)
         res["bevel_policy"] = bevel_info
         res["ms"] = _ms(t0)
         return jsonable(res)
@@ -763,6 +781,7 @@ def model(
             expected_genus=recipe.expected_genus,
             applied_patches=list(patch_applied) + list(resolved.applied_patches or []),
             recipe_id=recipe.id,
+            material_defaulted=material_defaulted,
             preset=c.get("preset"),
             bevel_info=bevel_info,
             patch_delta=patch_delta,
@@ -788,6 +807,7 @@ def model(
         finish_final,
         name=s["name"],
         kind="graph",
+        material_defaulted=material_defaulted,
         quality=c["quality"],
         params_display=dict(c.get("params_display") or {}),
         expected_genus=(c.get("constraints") or {}).get("genus"),
@@ -996,6 +1016,8 @@ def _run_verify(
     }
     try:
         sig = _py_inspect.signature(verifymod.verify)
+        if "intent" in sig.parameters:
+            kwargs["intent"] = (rec.get("spec") or {}).get("intent")
         if "reference_mesh" in sig.parameters or any(
             p.kind == _py_inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
         ):
@@ -1110,6 +1132,7 @@ def inspect(
         p_outdir = Path(outdir).expanduser().resolve() if outdir else workspace_preview
         p_outdir.mkdir(parents=True, exist_ok=True)
         stem = export_stem(rec.get("name") or rec["model_id"])
+        spec = rec.get("spec") or {}
         preview_out = jsonable(
             previewmod.render_preview(
                 mesh,
@@ -1118,6 +1141,9 @@ def inspect(
                 outdir=str(p_outdir),
                 stem=stem,
                 parts=parts,
+                material=None if rec.get("material_defaulted") else spec.get("material", rec.get("material")),
+                material_map=spec.get("material_map"),
+                bake_ao=bool(spec.get("bake_ao")),
                 zebra_freq=float(zebra_freq),
                 crease_angle_deg=float(crease_angle_deg),
                 view=view_arg,
@@ -1233,6 +1259,7 @@ def deliver(
     images: list[dict[str, Any]] = []
 
     if core_formats:
+        spec = rec.get("spec") or {}
         exp_res = exportmod.export_deliverables(
             mesh,
             core_formats,
@@ -1242,6 +1269,8 @@ def deliver(
             material=material or rec.get("material"),
             parts=parts,
             materials=materials,
+            material_map=spec.get("material_map"),
+            bake_ao=bool(spec.get("bake_ao")),
             finish=finish,
             metadata={
                 "name": display_name, "model_id": rec["model_id"], "kind": rec.get("kind"),

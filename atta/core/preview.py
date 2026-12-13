@@ -23,7 +23,7 @@ from ..errors import AttaError
 
 __all__ = ["PREVIEW_MODES", "render_preview"]
 
-PREVIEW_MODES: tuple[str, ...] = ("quad", "zebra", "curvature", "normal", "depth", "matcap")
+PREVIEW_MODES: tuple[str, ...] = ("quad", "lit", "zebra", "curvature", "normal", "depth", "matcap")
 
 _CAM_DIRS: dict[str, tuple[float, float, float]] = {
     "iso": (0.68, -0.78, 0.60), "iso_l": (-0.68, -0.78, 0.60),
@@ -55,24 +55,27 @@ def _camera_basis(view: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return right, _unit(np.cross(vdir, right)), vdir
 
 
-def _collect_scene(mesh: mesh_mod.Mesh | None, parts) -> dict:
-    part_list: list[tuple[str, mesh_mod.Mesh]] = []
-    if parts is not None:
-        raw = [{"id": str(k), "mesh": v} for k, v in parts.items()] if isinstance(parts, Mapping) else list(parts)
-        for idx, item in enumerate(raw):
-            pm = item.get("mesh") if isinstance(item, Mapping) else (item if isinstance(item, mesh_mod.Mesh) else None)
-            pid = str(item.get("id") or item.get("name") or f"part_{idx}") if isinstance(item, Mapping) else f"part_{idx}"
-            if pm is not None and len(pm.faces) > 0 and len(pm.verts) > 0:
-                part_list.append((pid, pm))
-    elif mesh is not None and len(mesh.faces) > 0 and len(mesh.verts) > 0:
-        part_list.append(("model", mesh))
-    if not part_list:
-        raise AttaError("empty_mesh", "cannot render preview of empty geometry",
-                        path="mesh", fix="pass a non-empty atta.mesh.Mesh or parts list")
+def _collect_scene(mesh: mesh_mod.Mesh | None, parts, *, material=None, material_map=None,
+                   bake_ao=False, with_color=True) -> dict:
+    from .export import _bake_parts, _has_appearance, _normalize_parts
+
+    part_list = _normalize_parts(mesh, parts=parts, material=material)
+    if with_color and bake_ao:
+        part_list = _bake_parts(part_list)
+    colored = with_color and _has_appearance(part_list, material_map)
+    albedos, factors = [], []
 
     verts_all, faces_all, part_ids = [], [], []
     offset, total_vol_m3, all_pos = 0, 0.0, True
-    for idx, (_pid, pm) in enumerate(part_list):
+    for idx, part in enumerate(part_list):
+        pm = part["mesh"]
+        if colored:
+            from ..appearance import resolve_face_colors, vertex_factors
+
+            rgba, _ = resolve_face_colors(pm, material=part["material"],
+                                          material_map=part.get("material_map", material_map))
+            albedos.append(rgba)
+            factors.append(vertex_factors(pm))
         v, f = np.asarray(pm.verts, dtype=np.float64), np.asarray(pm.faces, dtype=np.int64)
         verts_all.append(v)
         faces_all.append(f + offset if offset else f)
@@ -100,8 +103,13 @@ def _collect_scene(mesh: mesh_mod.Mesh | None, parts) -> dict:
     faces = faces_all[0] if single else np.vstack(faces_all)
     lo, hi = verts.min(axis=0), verts.max(axis=0)
     size_m = hi - lo
+    vertex_rgba = None
+    if any(f is not None for f in factors):
+        vertex_rgba = np.vstack([f if f is not None else np.ones((len(v), 4), np.float32)
+                                 for f, v in zip(factors, verts_all)])
     return {
         "verts": verts, "faces": faces, "tri_part": part_ids[0] if single else np.concatenate(part_ids),
+        "face_rgba": np.vstack(albedos) if colored else None, "vertex_rgba": vertex_rgba,
         "n_parts": len(part_list), "bbox_min_m": lo, "bbox_max_m": hi,
         "size_mm": (size_m * 1000.0).tolist(), "center": 0.5 * (lo + hi),
         "diag": max(float(np.linalg.norm(size_m)), 1e-9),
@@ -383,6 +391,48 @@ def _shade_matcap(rast: dict, hit: np.ndarray, ncam: np.ndarray,
     return _composite(img, rgb, pixels, edge, (.13, .15, .19))
 
 
+def _shade_lit(rast: dict, hit: np.ndarray, ncam: np.ndarray, scene: dict) -> np.ndarray:
+    """Three studio lights in view space, evaluated only on visible pixels."""
+    img = _studio_gradient(*hit.shape)
+    pixels = np.flatnonzero(hit)
+    if not len(pixels):
+        return img
+    key = _unit(np.array([-.48, .68, .65], np.float32))
+    fill = _unit(np.array([.75, .1, .62], np.float32))
+    rim = _unit(np.array([.4, .72, -.55], np.float32))
+    half = _unit(key + np.array([0., 0., 1.], np.float32))
+    edge = _edge_darken_mask(hit, rast["zbuf"], ncam)
+    for start in range(0, len(pixels), 65536):
+        p = pixels[start:start + 65536]
+        tri = rast["tribuf"].ravel()[p]
+        if scene["face_rgba"] is None:
+            rgba = np.ones((len(p), 4), dtype=np.float32)
+            part = scene["tri_part"][tri]
+            rgba[:, :3] = (_SINGLE_CLAY_RGB if scene["n_parts"] == 1 else
+                           _ASSEMBLY_PALETTE[part % len(_ASSEMBLY_PALETTE)])
+        else:
+            rgba = scene["face_rgba"][tri]
+        colors = scene["vertex_rgba"]
+        if colors is not None:
+            a, b, c = scene["faces"][tri].T
+            w = rast["b0"].ravel()[p, None]
+            v = rast["b1"].ravel()[p, None]
+            rgba *= colors[a] * w + colors[b] * v + colors[c] * (1. - w - v)
+        n = ncam.reshape(-1, 3)[p]
+        diffuse = (.21 + .06 * n[:, 1] + .71 * np.maximum(n @ key, 0.)
+                   + .25 * np.maximum(n @ fill, 0.) + .42 * np.maximum(n @ rim, 0.))
+        fresnel = .04 + .96 * (1. - np.clip(n[:, 2], 0., 1.)) ** 5
+        gloss = .16 * np.maximum(n @ half, 0.) ** 42 + .22 * fresnel
+        rgb = rgba[:, :3] * diffuse[:, None] + gloss[:, None]
+        np.clip(rgb, 0., 1., out=rgb)
+        np.power(rgb, 1. / 2.2, out=rgb)
+        if np.any(rgba[:, 3] < 1.):
+            alpha = rgba[:, 3:4]
+            rgb = rgb * alpha + img.reshape(-1, 3)[p] * ((1. - alpha) / 255.)
+        _composite(img, rgb, p, edge, (.13, .15, .19))
+    return img
+
+
 def _shade_zebra(hit: np.ndarray, ncam: np.ndarray, zebra_freq: float) -> np.ndarray:
     """Class-A reflection zebra stripes: R = reflect(-V, N) = 2(N.V)N - V."""
     img = np.full((*hit.shape, 3), (24, 27, 33), dtype=np.uint8)
@@ -476,7 +526,9 @@ def _render_quad(scene: dict, corner_normals: np.ndarray, res: int, title: str |
                                scale_override=sc, cull_backfaces=scene["cull_backfaces"])
         hit, ncam = _interpolate_cam_normals(rast, corner_normals, right, up, vdir)
         x0, y0 = col * pw, row * ph
-        canvas.paste(Image.fromarray(_shade_matcap(rast, hit, ncam, scene["tri_part"], scene["n_parts"]), mode="RGB"), (x0, y0))
+        rgb = (_shade_lit(rast, hit, ncam, scene) if scene["face_rgba"] is not None else
+               _shade_matcap(rast, hit, ncam, scene["tri_part"], scene["n_parts"]))
+        canvas.paste(Image.fromarray(rgb, mode="RGB"), (x0, y0))
         _draw_badge(ImageDraw.Draw(canvas), x0 + 8, y0 + 8, vname.upper(), fnt_lbl)
     draw = ImageDraw.Draw(canvas)
     draw.line([(pw, 0), (pw, ph * 2)], fill=(196, 202, 212), width=1)
@@ -502,6 +554,8 @@ def _normalize_modes(modes) -> list[str]:
            else [str(modes).strip().lower()])
     out = []
     for m in raw:
+        if m == "albedo":
+            m = "lit"
         if m not in PREVIEW_MODES:
             raise AttaError("unknown_preview_mode", "unknown preview mode %r" % m,
                             path="modes", fix="use one or more of: %s" % ", ".join(PREVIEW_MODES))
@@ -514,12 +568,14 @@ def render_preview(
     mesh: mesh_mod.Mesh | None, *, modes=("quad",), res: int = 512, outdir=None,
     stem: str = "preview", parts=None, zebra_freq: float = 10.0,
     crease_angle_deg: float = 40.0, view: str = "iso", title: str | None = None,
+    material=None, material_map: Mapping | None = None, bake_ao: bool = False,
 ) -> dict:
     """Render lightweight zero-Blender CAD inspection PNGs via pure NumPy + PIL."""
     t0 = time.perf_counter()
     mode_list = _normalize_modes(modes)
     res_px = max(128, min(2048, int(res)))
-    scene = _collect_scene(mesh, parts)
+    scene = _collect_scene(mesh, parts, material=material, material_map=material_map, bake_ao=bake_ao,
+                           with_color="lit" in mode_list or "quad" in mode_list)
     out = Path(outdir).expanduser().resolve() if outdir is not None else Path(tempfile.mkdtemp(prefix="atta_preview_"))
     out.mkdir(parents=True, exist_ok=True)
     safe_stem = (str(stem or "preview").replace("/", "_").replace("\\", "_").strip()) or "preview"
@@ -540,6 +596,9 @@ def render_preview(
         tm0 = time.perf_counter()
         if mode == "quad":
             pil_img = _render_quad(scene, corner_normals, res_px, title)
+        elif mode == "lit":
+            pil_img = Image.fromarray(_shade_lit(s_rast, s_hit, s_ncam, scene))
+            _draw_badge(ImageDraw.Draw(pil_img), 10, 10, (title or view).upper(), fnt_badge)
         elif mode == "matcap":
             pil_img = Image.fromarray(_shade_matcap(s_rast, s_hit, s_ncam, scene["tri_part"], scene["n_parts"]), mode="RGB")
             _draw_badge(ImageDraw.Draw(pil_img), 10, 10, (title or view).upper(), fnt_badge)

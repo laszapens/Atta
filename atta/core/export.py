@@ -103,15 +103,18 @@ def resolve_pbr_material(material: object = None) -> dict:
     Unknown preset names fall back cleanly to default PBR factors without
     raising. Colors remain in linear 0..1 (glTF 2.0 native space).
     """
-    resolved = None
-    mat_name = None
+    if (isinstance(material, (Mapping, list, tuple, np.ndarray))
+            or isinstance(material, str) and material.startswith("#")):
+        from ..appearance import resolve_color_rgba
 
-    if isinstance(material, Mapping):
-        raw_name = material.get("name")
+        raw_name = material.get("name") if isinstance(material, Mapping) else None
         mat_name = str(raw_name).strip() if isinstance(raw_name, str) and raw_name.strip() else "custom"
         try:
-            resolved = materials_mod.resolve(dict(material))
-        except Exception:  # noqa: BLE001 - safe fallback on custom/unknown dict
+            _, resolved = resolve_color_rgba(material)
+        except (AttaError, ValueError, TypeError):
+            if not isinstance(material, Mapping):
+                raise
+            # Retain the existing clamped fallback for malformed inline PBR fields.
             base = materials_mod.get(mat_name if materials_mod.is_preset(mat_name) else None)
             base.update({k: v for k, v in material.items() if k in materials_mod.BASE})
             resolved = base
@@ -170,7 +173,8 @@ def _normalize_parts(
 
     if parts is not None:
         if isinstance(parts, Mapping):
-            raw_items = [{"id": str(k), "mesh": v} for k, v in parts.items()]
+            raw_items = [({**v, "id": str(k)} if isinstance(v, Mapping) else {"id": str(k), "mesh": v})
+                         for k, v in parts.items()]
         else:
             raw_items = list(parts)
         for idx, item in enumerate(raw_items):
@@ -335,6 +339,82 @@ def _is_valid_3mf(path: Path) -> bool:
 
 # --------------------------------------------------------------- mesh export
 
+def _has_appearance(entries, material_map):
+    return bool(material_map) or any(
+        part.get("material") is not None or part.get("material_map")
+        or part["mesh"].meta.get("material") is not None or part["mesh"].meta.get("material_map")
+        or part["mesh"].meta.get("vertex_colors") is not None
+        or part["mesh"].meta.get("_vertex_factors") is not None for part in entries)
+
+
+def _bake_parts(entries):
+    from ..appearance import bake_scene_ao
+
+    meshes = bake_scene_ao([part["mesh"] for part in entries])
+    return [{**part, "mesh": mesh} for part, mesh in zip(entries, meshes)]
+
+
+def _export_glb(scene, entry, material_map):
+    """Append one part, splitting only at distinct materials and indexed UV seams."""
+    import trimesh
+
+    mesh = entry["mesh"]
+    meta = mesh.meta
+    material = entry.get("material")
+    if material is None:
+        material = meta.get("material")
+    mapping = entry.get("material_map", material_map)
+    if mapping is None:
+        mapping = meta.get("material_map")
+    colors = uvs = uv_faces = None
+    if mapping or meta.get("vertex_colors") is not None or meta.get("_vertex_factors") is not None:
+        from ..appearance import material_slots, vertex_factors
+
+        slots, ids = material_slots(mesh, material, mapping)
+        colors = vertex_factors(mesh)
+        if colors is None and meta.get("vertex_colors") is not None:
+            # Applied colours are already represented by the PBR base factors.
+            colors = np.ones((len(mesh.verts), 4), dtype=np.float32)
+    else:
+        slots, ids = {"default": material}, None
+    if meta.get("uvs") is not None or getattr(meta.get("_quadmesh"), "uvs", None) is not None:
+        from ..appearance import mesh_uvs
+
+        uvs, uv_faces = mesh_uvs(mesh)
+    verts = _z_up_to_gltf_y_up(mesh.verts)
+    for index, (tag, spec) in enumerate(slots.items()):
+        name = entry["id"] if len(slots) == 1 else f"{entry['id']}__{tag}"
+        selection = slice(None) if len(slots) == 1 else ids == index
+        faces = mesh.faces[selection]
+        uv = None
+        if uvs is not None:
+            # glTF has a single index stream for all attributes. A vertex may
+            # have different texture coordinates on either side of a seam.
+            keys = faces * len(uvs) + uv_faces[selection]
+            pairs, inverse = np.unique(keys.ravel(), return_inverse=True)
+            vertices, tex = np.divmod(pairs, len(uvs))
+            faces, uv = inverse.reshape(-1, 3), uvs[tex]
+        elif len(slots) > 1:
+            vertices, inverse = np.unique(faces.ravel(), return_inverse=True)
+            faces = inverse.reshape(-1, 3)
+        else:
+            vertices = slice(None)
+        pbr = resolve_pbr_material(spec)
+        rgba = pbr["base_color_factor"]
+        tint = colors[vertices] if colors is not None else None
+        translucent = rgba[3] < 1 or (tint is not None and np.any(tint[:, 3] < 1))
+        mat = trimesh.visual.material.PBRMaterial(
+            name=pbr["name"], baseColorFactor=rgba,
+            metallicFactor=pbr["metallic_factor"], roughnessFactor=pbr["roughness_factor"],
+            alphaMode="BLEND" if translucent else None,
+        )
+        visual = trimesh.visual.TextureVisuals(uv=uv, material=mat)
+        if tint is not None:
+            visual.vertex_attributes["color"] = np.rint(tint * 255).astype(np.uint8)
+        tm = trimesh.Trimesh(vertices=verts[vertices], faces=faces, visual=visual, process=False)
+        scene.add_geometry(tm, node_name=name, geom_name=name)
+
+
 def export_mesh(
     mesh: mesh_mod.Mesh | None,
     fmt: str,
@@ -343,6 +423,8 @@ def export_mesh(
     material: object = None,
     name: str = "model",
     parts: list[dict] | Mapping | None = None,
+    material_map: Mapping | None = None,
+    bake_ao: bool = False,
 ) -> dict:
     """Export a single mesh or multi-part assembly without Blender.
 
@@ -406,27 +488,15 @@ def export_mesh(
             ) from exc
 
         scene = trimesh.Scene()
+        if fmt_norm == "glb" and bake_ao:
+            entries = _bake_parts(entries)
         for entry in entries:
-            verts_m = np.asarray(entry["mesh"].verts, dtype=np.float64)
-            faces = np.asarray(entry["mesh"].faces, dtype=np.int64)
             if fmt_norm == "glb":
-                verts = _z_up_to_gltf_y_up(verts_m)
-                pbr = resolve_pbr_material(entry.get("material"))
-                mat = trimesh.visual.material.PBRMaterial(
-                    name=pbr["name"],
-                    baseColorFactor=pbr["base_color_factor"],
-                    metallicFactor=pbr["metallic_factor"],
-                    roughnessFactor=pbr["roughness_factor"],
-                )
-                tm = trimesh.Trimesh(
-                    vertices=verts,
-                    faces=faces,
-                    visual=trimesh.visual.TextureVisuals(material=mat),
-                    process=False,
-                )
-            else:
-                verts = verts_m * 1000.0
-                tm = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+                _export_glb(scene, entry, material_map)
+                continue
+            verts = np.asarray(entry["mesh"].verts, dtype=np.float64) * 1000.0
+            faces = np.asarray(entry["mesh"].faces, dtype=np.int64)
+            tm = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
             scene.add_geometry(tm, node_name=entry["id"], geom_name=entry["id"])
 
         try:
@@ -869,6 +939,8 @@ def export_deliverables(
     material: object = None,
     parts: list[dict] | Mapping | None = None,
     materials: Mapping | object = None,
+    material_map: Mapping | None = None,
+    bake_ao: bool | None = None,
     finish: Mapping | None = None,
     metadata: Mapping | None = None,
     verify_receipt: Mapping | None = None,
@@ -900,6 +972,10 @@ def export_deliverables(
         effective_material = effective_finish.get("material")
     if effective_material is None and isinstance(spec, Mapping):
         effective_material = spec.get("material")
+    if material_map is None and isinstance(spec, Mapping):
+        material_map = spec.get("material_map")
+    if bake_ao is None and isinstance(spec, Mapping):
+        bake_ao = spec.get("bake_ao", False)
 
     norm_parts: list[dict] | None = None
     if mesh is not None or parts is not None:
@@ -917,6 +993,7 @@ def export_deliverables(
     combined_mesh = mesh
     if combined_mesh is None and norm_parts:
         combined_mesh = mesh_mod.concat([p["mesh"] for p in norm_parts])
+    colored_parts = None
 
     files: dict[str, dict] = {}
     errors: dict[str, dict] = {}
@@ -934,6 +1011,8 @@ def export_deliverables(
             continue
 
         try:
+            if fmt in ("glb", "viewer_html") and colored_parts is None and norm_parts:
+                colored_parts = _bake_parts(norm_parts) if bake_ao else norm_parts
             if fmt in ("viewer_html", "bundle") and verify_receipt is None and combined_mesh is not None:
                 from ..verify import verify
 
@@ -947,7 +1026,8 @@ def export_deliverables(
                     fpath,
                     material=effective_material,
                     name=safe_stem,
-                    parts=norm_parts,
+                    parts=colored_parts if fmt == "glb" else norm_parts,
+                    material_map=material_map,
                 )
             elif fmt in BREP_FORMATS:
                 step_path = out / ("%s.step" % safe_stem)
@@ -969,7 +1049,7 @@ def export_deliverables(
                 files[fmt] = export_viewer(
                     combined_mesh, out / "viewer.html",
                     metadata={"name": safe_stem, "material": effective_material, **(metadata or {})},
-                    verify=verify_receipt,
+                    verify=verify_receipt, parts=colored_parts, material_map=material_map,
                 )
                 files[fmt]["sha256"] = _sha256_file(out / "viewer.html")
             elif fmt == "bundle":

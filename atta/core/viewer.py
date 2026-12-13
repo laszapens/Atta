@@ -13,13 +13,65 @@ from atta.errors import AttaError
 __all__ = ["viewer_html", "export_viewer"]
 
 
-def _model_data(mesh, metadata, verify) -> dict:
+def _color_buffers(parts, material_map):
+    """Use the same linear palette as GLB. Split only vertices shared across zones."""
     import numpy as np
 
-    if mesh is None or not len(mesh.verts) or not len(mesh.faces):
-        raise AttaError("empty_mesh", "viewer requires triangles", path="mesh")
-    vertices = np.asarray(mesh.verts, dtype=np.float64) * 1000.0
-    triangles = np.asarray(mesh.faces)
+    from ..appearance import material_slots, vertex_factors
+
+    vertices, triangles, colors = [], [], []
+    offset = 0
+    for entry in parts:
+        mesh = entry["mesh"]
+        slots, ids = material_slots(mesh, entry["material"], entry.get("material_map", material_map))
+        palette = np.array([[*m["base_color"], m["alpha"]] for m in slots.values()], dtype=np.float32)
+        if len(slots) == 1:
+            source = slice(None)
+            faces = mesh.faces
+            rgba = np.repeat(palette, len(mesh.verts), axis=0)
+        else:
+            keys = mesh.faces * len(slots) + ids[:, None]
+            unique, inverse = np.unique(keys.ravel(), return_inverse=True)
+            source, slot = np.divmod(unique, len(slots))
+            faces = inverse.reshape(-1, 3)
+            rgba = palette[slot]
+        factors = vertex_factors(mesh)
+        if factors is not None:
+            rgba *= factors[source]
+        vertices.append(mesh.verts[source])
+        triangles.append(faces + offset)
+        colors.append(np.rint(rgba * 255.).astype(np.uint8))
+        offset += len(rgba)
+    return np.vstack(vertices), np.vstack(triangles), np.vstack(colors)
+
+
+def _model_data(mesh, metadata, verify, *, parts=None, material=None, material_map=None,
+                bake_ao=False) -> dict:
+    import numpy as np
+
+    from .export import _bake_parts, _has_appearance, _normalize_parts
+
+    meta = metadata or {}
+    if material is None:
+        material = meta.get("material")
+    if material_map is None:
+        material_map = meta.get("material_map")
+    entries = _normalize_parts(mesh, material=material, parts=parts)
+    if bake_ao:
+        entries = _bake_parts(entries)
+    attributes = {}
+    if _has_appearance(entries, material_map):
+        vertices, triangles, colors = _color_buffers(entries, material_map)
+        attributes["colors"] = base64.b64encode(colors.tobytes()).decode("ascii")
+        attributes["vertex_count"] = sum(len(entry["mesh"].verts) for entry in entries)
+    else:
+        if parts is not None and mesh is None:
+            from ..mesh import concat
+
+            mesh = concat([entry["mesh"] for entry in entries])
+        vertices, triangles = mesh.verts, mesh.faces
+    vertices = np.asarray(vertices, dtype=np.float64) * 1000.0
+    triangles = np.asarray(triangles)
     if (vertices.ndim != 2 or vertices.shape[1] != 3 or not np.isfinite(vertices).all()
             or triangles.ndim != 2 or triangles.shape[1] != 3
             or triangles.dtype.kind not in "iu" or triangles.min() < 0
@@ -34,11 +86,12 @@ def _model_data(mesh, metadata, verify) -> dict:
     if not np.isfinite(positions).all():
         raise AttaError("invalid_mesh", "mesh exceeds viewer coordinate range", path="mesh")
     faces = np.asarray(triangles, dtype="<u4")
-    meta = metadata or {}
     receipt = verify or {}
     checks = receipt.get("checks") or []
     evaluated = [c for c in checks if not c.get("skipped")]
     return {
+        **attributes,
+        "triangle_count": len(faces),
         "model": {k: meta.get(k) for k in (
             "model_id", "name", "kind", "quality", "material", "mesh_hash", "spec_hash", "version",
         )},
@@ -60,25 +113,33 @@ def _model_data(mesh, metadata, verify) -> dict:
     }
 
 
-def viewer_html(mesh, *, metadata=None, verify=None) -> str:
-    """Embed geometry and inert JSON. Never interpolate model names into markup or code."""
-    data = _model_data(mesh, metadata, verify)
+def _embed(data):
+    """Embed inert JSON. Never interpolate model names into markup or code."""
     payload = json.dumps(data, allow_nan=False, separators=(",", ":")).replace("<", r"\u003c")
     return _HTML.replace("__MODEL_DATA__", payload)
 
 
-def export_viewer(mesh, out_path, *, metadata=None, verify=None) -> dict:
+def viewer_html(mesh, *, metadata=None, verify=None, parts=None, material=None, material_map=None,
+                bake_ao=False) -> str:
+    """Return a self-contained viewer for a mesh or assembly."""
+    return _embed(_model_data(mesh, metadata, verify, parts=parts, material=material,
+                              material_map=material_map, bake_ao=bake_ao))
+
+
+def export_viewer(mesh, out_path, *, metadata=None, verify=None, parts=None, material=None,
+                  material_map=None, bake_ao=False) -> dict:
     from atta.state import safe_child
 
     started = time.perf_counter()
     path = Path(out_path).expanduser()
     path = safe_child(path.parent.resolve(), path.name)
-    html = viewer_html(mesh, metadata=metadata, verify=verify)
+    data = _model_data(mesh, metadata, verify, parts=parts, material=material,
+                       material_map=material_map, bake_ao=bake_ao)
     path.parent.mkdir(parents=True, exist_ok=True)
-    size = path.write_bytes(html.encode("utf-8"))
+    size = path.write_bytes(_embed(data).encode("utf-8"))
     return {
         "format": "viewer_html", "path": str(path), "bytes": size,
-        "backend": "webgl2+canvas2d", "units": "mm", "n_tris": len(mesh.faces),
+        "backend": "webgl2+canvas2d", "units": "mm", "n_tris": data["triangle_count"],
         "ms": round((time.perf_counter() - started) * 1000, 2),
     }
 
@@ -99,6 +160,7 @@ button,select{color:inherit;font:inherit;font-weight:550;cursor:pointer;border:0
   border-radius:6px;min-height:34px;padding:0 12px}
 button:hover,select:hover{background:#edf2f5}
 button[aria-pressed=true]{color:#fff;background:var(--ink)}
+button:disabled{opacity:.45;cursor:default;background:transparent}
 :focus-visible{outline:3px solid #168aac;outline-offset:2px}
 button,select,input{accent-color:var(--accent);touch-action:manipulation}
 header,.brand,.row,.group,nav,footer{display:flex;align-items:center;gap:10px}
@@ -170,8 +232,8 @@ output{font-size:13px;color:var(--accent)}
   #zoom{bottom:12px;left:12px}#scale{bottom:70px;left:15px}#axes{right:3px;bottom:3px}
   nav{top:12px}#clip button{padding:0 6px}
 }
-@media(max-width:520px){
-  nav{flex-wrap:wrap}#modes{font-size:12px}#modes button{padding:0 7px}
+@media(max-width:565px){
+  nav{flex-wrap:wrap}#modes{font-size:clamp(10px,3vw,12px)}#modes button{padding:0 min(1.3vw,7px)}
   #camera{position:absolute;top:52px;left:12px}#camera select{min-height:27px;font-size:12px;padding:0 5px}
   aside{display:flex;flex-direction:column}h1{font-size:18px}#renderer{font-size:11px}
   section:nth-child(3){order:-1}
@@ -192,6 +254,7 @@ output{font-size:13px;color:var(--accent)}
     <div id="modes" class="group" role="group" aria-label="Display mode">
       <button aria-pressed="true">Shaded</button><button aria-pressed="false">Wireframe</button>
       <button aria-pressed="false">Normal</button><button aria-pressed="false">MatCap</button>
+      <button aria-pressed="false">Material</button>
     </div>
     <div id="camera" class="group"><select id="view" aria-label="Camera view">
       <option>Isometric</option><option>Front</option><option>Right</option><option>Top</option>
@@ -238,8 +301,10 @@ function decode(text, Type) {
 }
 const positions = decode(data.positions, Float32Array);
 const indices = decode(data.indices, Uint32Array);
+const colors = data.colors ? decode(data.colors, Uint8Array) : null;
 delete data.positions;
 delete data.indices;
+delete data.colors;
 const mm = n => {
   if (Math.abs(n)<1e-9) return "0 mm";
   return Number(Math.abs(n)<.001 ? n.toPrecision(4) : n.toFixed(4)) + " mm";
@@ -258,7 +323,7 @@ $("name").textContent = model.name || "Model";
 document.title = $("name").textContent + " · Atta";
 $("modelId").textContent = model.model_id || "";
 box.size.forEach((n,i) => metric("dims", "XYZ"[i], mm(n)));
-metric("geometry", "Vertices", (positions.length/3).toLocaleString());
+metric("geometry", "Vertices", (data.vertex_count ?? positions.length/3).toLocaleString());
 metric("geometry", "Triangles", (indices.length/3).toLocaleString());
 metric("geometry", "Material", model.material?.name || model.material);
 metric("geometry", "Quality", model.quality);
@@ -272,7 +337,9 @@ verify.issues.forEach(issue => label("issues", "li", issue));
 
 // Orthographic coordinates are shared by the GPU and software renderers.
 // The basis has rows for screen right, screen up, and the direction to the eye.
-let yaw, pitch, zoom, panX, panY, mode=0, axis=-1, cut=0;
+let yaw, pitch, zoom, panX, panY, mode=colors ? 4 : 0, axis=-1, cut=0;
+$("modes").children[4].disabled=!colors;
+Array.from($("modes").children).forEach((b,i)=>b.setAttribute("aria-pressed",String(i===mode)));
 const radius = Math.max(box.diag_mm/2, 1e-9);
 function basis() {
   const c=Math.cos(yaw), s=Math.sin(yaw), u=Math.cos(pitch), v=Math.sin(pitch);
@@ -291,20 +358,24 @@ function webGL(canvas, gl) {
   }
   attach(gl.VERTEX_SHADER, `#version 300 es
     layout(location=0) in vec3 position;
+    layout(location=1) in vec4 vertexColor;
     uniform mat3 camera;
     uniform vec3 scale;
     uniform vec2 translate;
     uniform vec4 plane;
     out vec3 viewPosition;
+    out vec4 albedo;
     out float distanceToCut;
     void main() {
       viewPosition = position * camera;
+      albedo = vertexColor;
       distanceToCut = dot(position, plane.xyz) - plane.w;
       gl_Position = vec4(viewPosition * scale + vec3(translate,0.), 1.);
     }`);
   attach(gl.FRAGMENT_SHADER, `#version 300 es
     precision highp float;
     in vec3 viewPosition;
+    in vec4 albedo;
     in float distanceToCut;
     uniform int mode;
     out vec4 color;
@@ -313,8 +384,17 @@ function webGL(canvas, gl) {
       float width = fwidth(distanceToCut);
       if (distanceToCut > 0.) discard;
       vec3 rgb;
-      if (mode == 4) {
+      float alpha = 1.;
+      if (mode == 5) {
         rgb = vec3(.075,.19,.28);
+      } else if (mode == 4) {
+        float key = max(0., dot(n,vec3(-.46,.71,.53)));
+        float fill = max(0., dot(n,vec3(.75,.1,.62)));
+        float gloss = pow(max(0.,dot(n,vec3(-.26,.41,.87))),30.);
+        float rim = pow(max(0.,1.-n.z),3.);
+        vec3 lit = albedo.rgb * (.23 + .7*key + .23*fill) + .14*gloss + .12*rim;
+        rgb = pow(clamp(lit,0.,1.),vec3(1./2.2));
+        alpha = albedo.a;
       } else if (mode == 1) {
         rgb = vec3(.87,.91,.93);
       } else if (mode == 2) {
@@ -336,8 +416,11 @@ function webGL(canvas, gl) {
             + gloss*vec3(.31,.33,.32) + rim*vec3(.18,.18,.16);
         if (!gl_FrontFacing) rgb *= .68;
       }
-      if (width>0. && -distanceToCut < width*1.25) rgb = vec3(.97,.43,.14);
-      color = vec4(rgb, 1.);
+      if (width>0. && -distanceToCut < width*1.25) {
+        rgb = vec3(.97,.43,.14);
+        alpha = 1.;
+      }
+      color = vec4(rgb * alpha, alpha);
     }`);
   gl.linkProgram(program);
   if (!gl.getProgramParameter(program,gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program));
@@ -354,6 +437,11 @@ function webGL(canvas, gl) {
   buffer(gl.ARRAY_BUFFER,positions);
   gl.enableVertexAttribArray(0);
   gl.vertexAttribPointer(0,3,gl.FLOAT,false,0,0);
+  if (colors) {
+    buffer(gl.ARRAY_BUFFER,colors);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1,4,gl.UNSIGNED_BYTE,true,0,0);
+  }
   const faces = buffer(gl.ELEMENT_ARRAY_BUFFER,indices);
   let edges;
   gl.enable(gl.DEPTH_TEST);
@@ -383,7 +471,7 @@ function webGL(canvas, gl) {
       edges = buffer(gl.ELEMENT_ARRAY_BUFFER,lines);
     }
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,edges);
-    gl.uniform1i(display,4);
+    gl.uniform1i(display,5);
     gl.drawElements(gl.LINES,indices.length*2,gl.UNSIGNED_INT,0);
   };
 }
@@ -414,6 +502,10 @@ function canvas2D(canvas) {
     }
     const d=Math.max(0,-.46*x+.71*y+.53*z), gloss=Math.max(0,-.26*x+.41*y+.87*z)**30;
     const rim=(1-z)**3, light=front ? 1 : .68;
+    if (mode===4) {
+      const fill=Math.max(0,.75*x+.1*y+.62*z);
+      return [(.23+.7*d+.23*fill)/255,.14*gloss+.12*rim];
+    }
     return rgb(light*(.25+.48*d+.08*y+.31*gloss+.18*rim),
                light*(.38+.43*d+.08*y+.33*gloss+.18*rim),
                light*(.48+.37*d+.08*y+.32*gloss+.16*rim));
@@ -450,6 +542,7 @@ function canvas2D(canvas) {
       if (right<=left || bottom<=top) continue;
       const bx=vy/area, by=-vx/area, cx=-uy/area, cy=ux/area;
       const color=shade(-uz*bx-vz*cx,uz*by+vz*cy,area<0);
+      const ca=4*indices[i], cb=4*indices[i+1], cc=4*indices[i+2];
       const ea=.75*Math.hypot(bx+cx,by+cy), eb=.75*Math.hypot(bx,by), ec=.75*Math.hypot(cx,cy);
       const width=1.25*(Math.abs(bx*(db-da)+cx*(dc-da))+Math.abs(by*(db-da)+cy*(dc-da)));
       for (let py=top; py<bottom; py++) {
@@ -463,7 +556,16 @@ function canvas2D(canvas) {
           if (zz<=depth[k]) continue;
           depth[k]=zz;
           const edge=mode===1 && (wa<ea || wb<eb || wc<ec);
-          rgba[k]=-d<width ? section : edge ? wire : color;
+          if (-d<width) rgba[k]=section;
+          else if (mode===4) {
+            let pixel=0;
+            for (let j=0;j<4;j++) {
+              const value=wa*colors[ca+j]+wb*colors[cb+j]+wc*colors[cc+j];
+              const channel=j===3 ? Math.round(value) : byte((value*color[0]+color[1])**(1/2.2));
+              pixel |= channel << (8*j);
+            }
+            rgba[k]=pixel;
+          } else rgba[k]=edge ? wire : color;
         }
       }
     }
