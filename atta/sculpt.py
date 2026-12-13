@@ -17,7 +17,8 @@ Architecture
 * **Declarative Sculpt Brushes** (``apply_sculpt_ops``): ``smooth_union``,
   ``smooth_subtract``, ``smooth_intersect``, ``curve_carve``, ``curve_ridge``,
   ``clay_blob``, ``inflate``, ``dent``, ``pinch_crease``, ``local_smooth``,
-  ``procedural_micro`` (FBM / Ridged / Worley-Voronoi), and ``relief_2d``.
+  ``procedural_micro`` (FBM / Ridged / Worley-Voronoi), ``relief_2d``, and
+  distance-preserving ``paint_tag`` / ``tag_region``.
 * **Sharp-Feature Extraction** (``dual_contour_extract``): Ju et al. (2002)
   and Schaefer, Ju & Warren (2007). Each sheet gets a box-constrained
   Hermite QEF vertex, with a mass-point regularizer and automatic creases.
@@ -353,6 +354,45 @@ class SparseBrickSDF:
         self.tag_fields: dict[str, _BrickMap] = {}
         self._domain_min_brick: np.ndarray | None = None
         self._domain_max_brick: np.ndarray | None = None
+        self._mesh_signature = None
+
+    def clone(self, *, max_bricks=None) -> "SparseBrickSDF":
+        """Copy the field for a graph branch, rebuilding lookup caches on demand."""
+        other = SparseBrickSDF(self.origin.copy(), self.voxel_size,
+                               band_voxels=self.band_voxels, base_tag=self.base_tag,
+                               max_bricks=self.max_bricks if max_bricks is None else max_bricks)
+        if len(self.bricks) > other.max_bricks:
+            raise AttaError("sculpt_budget", "input SDF exceeds max_bricks", path="max_bricks",
+                            fix="increase max_bricks or resample at a larger voxel_size")
+        other.bricks.update((key, tile.copy()) for key, tile in self.bricks.items())
+        other.brick_signs.update(self.brick_signs)
+        for name, tiles in self.tag_fields.items():
+            field = other.tag_fields[name] = _BrickMap()
+            field.update((key, tile.copy()) for key, tile in tiles.items())
+        if self._domain_min_brick is not None:
+            other._domain_min_brick = self._domain_min_brick.copy()
+            other._domain_max_brick = self._domain_max_brick.copy()
+        return other
+
+    @staticmethod
+    def _geometry_signature(mesh):
+        # Mesh.transform and Mesh.copy carry metadata forward, even after an edit.
+        from hashlib import blake2b
+
+        digest = blake2b(digest_size=16)
+        digest.update(np.ascontiguousarray(mesh.verts))
+        digest.update(np.ascontiguousarray(mesh.faces))
+        return digest.digest()
+
+    def _attach(self, mesh):
+        self._mesh_signature = self._geometry_signature(mesh)
+        mesh.meta["_sparse_sdf"] = self
+
+    def _matches(self, mesh, voxel_size):
+        return (bool(self.bricks)
+                and (voxel_size is None or math.isclose(self.voxel_size, voxel_size))
+                and (self._mesh_signature is None
+                     or self._mesh_signature == self._geometry_signature(mesh)))
 
     def _update_domain(self, bkey: tuple[int, int, int]) -> None:
         arr = np.array(bkey, dtype=np.int64)
@@ -678,6 +718,8 @@ def mesh_to_sparse_sdf(
     max_bricks: int = DEFAULT_MAX_BRICKS,
     base_tag: str = "base",
     offset: float = 0.0,
+    mirror_x: bool = False,
+    mirror_y: bool = False,
 ) -> SparseBrickSDF:
     """Convert any closed triangle ``Mesh`` into a narrow-band ``SparseBrickSDF``.
 
@@ -710,8 +752,13 @@ def mesh_to_sparse_sdf(
         dom_lo = verts.min(axis=0) - pad
         dom_hi = verts.max(axis=0) + pad
 
-    # Align origin cleanly to a voxel multiple slightly below dom_lo
+    # With symmetry enabled, place the mirror plane on a brick boundary,
+    # halfway between lattice samples. Preserve the unmirrored origin.
     origin = dom_lo - h
+    for axis, enabled in enumerate((mirror_x, mirror_y)):
+        if enabled:
+            brick = math.floor((origin[axis] / h - .5) / BRICK_SIZE)
+            origin[axis] = (brick * BRICK_SIZE + .5) * h
     grid = SparseBrickSDF(origin, h, band_voxels=band_voxels, max_bricks=max_bricks,
                           base_tag=base_tag)
 
@@ -948,7 +995,7 @@ def _worley_3d(x: np.ndarray, y: np.ndarray, z: np.ndarray, seed: int = 0) -> np
 
 
 def _eval_mask_dict(mask_spec: dict[str, Any] | None, pts: np.ndarray,
-                    grid: SparseBrickSDF) -> np.ndarray:
+                    grid: SparseBrickSDF, reflection=None) -> np.ndarray:
     """Evaluate optional spatial/normal mask in ``[0, 1]`` for procedural/smooth ops."""
     w = np.ones(len(pts), dtype=np.float64)
     if not mask_spec:
@@ -971,7 +1018,7 @@ def _eval_mask_dict(mask_spec: dict[str, Any] | None, pts: np.ndarray,
     if "normal_dir" in mask_spec:
         nd = np.asarray(mask_spec["normal_dir"], dtype=np.float64).reshape(3)
         nd = nd / max(float(np.linalg.norm(nd)), _EPS)
-        g = grid.gradient(pts)
+        g = grid.gradient(pts) if reflection is None else grid.gradient(pts * reflection) * reflection
         gn = np.linalg.norm(g, axis=1, keepdims=True)
         nrm = g / np.where(gn > _EPS, gn, 1.0)
         dot = nrm @ nd
@@ -1030,6 +1077,185 @@ def _bricks_in_bbox(grid: SparseBrickSDF, lo: np.ndarray, hi: np.ndarray,
                 and blo[2] <= bk[2] <= bhi[2]):
             out.append(bk)
     return out
+
+
+def _brush_keys(grid, lo, hi, reflections, *, allocate=True):
+    """Visit the union of reflected boxes once, leaving the space between them sparse."""
+    if len(reflections) == 1:
+        return _bricks_in_bbox(grid, lo, hi, allocate=allocate)
+    keys = {}
+    h = grid.voxel_size
+    for sign in reflections:
+        a, b = lo * sign, hi * sign
+        # Snap *inward* to the first and last sample. Flooring a lower
+        # half-voxel gap can otherwise allocate a spurious negative-side
+        # brick, which later global brushes will visit on only one side.
+        first = np.ceil((np.minimum(a, b) - grid.origin) / h - 1e-9)
+        last = np.floor((np.maximum(a, b) - grid.origin) / h + 1e-9)
+        if np.any(last < first):
+            continue
+        low = grid.origin + (first + .5) * h
+        high = grid.origin + (last + .5) * h
+        for key in _bricks_in_bbox(grid, low, high, allocate=allocate):
+            keys[key] = None
+    return list(keys)
+
+
+def _brush_points(points, reflections):
+    # Reflect samples into brush space. Sizes, winding-independent primitive
+    # parameters and user dictionaries remain unchanged. Freeze in world space.
+    yield points
+    for sign in reflections[1:]:
+        yield points * sign
+
+
+def _masked_keys(grid, mask, reflections):
+    if mask and "bbox" in mask:
+        lo, hi = np.asarray(mask["bbox"], dtype=np.float64)
+        pad = float(mask.get("falloff", grid.voxel_size * 2))
+        return _brush_keys(grid, lo - pad, hi + pad, reflections, allocate=False)
+    if mask and "center" in mask and "radius" in mask:
+        c = np.asarray(mask["center"], dtype=np.float64).reshape(3)
+        r = float(mask["radius"]) + float(mask.get("falloff", grid.voxel_size * 3))
+        return _brush_keys(grid, c - r, c + r, reflections, allocate=False)
+    return list(grid.bricks)
+
+
+def _brush_mask(grid, mask, pts, reflections):
+    weights = _eval_mask_dict(mask, pts, grid)
+    if mask:
+        for sign in reflections[1:]:
+            np.maximum(weights, _eval_mask_dict(mask, pts * sign, grid, sign), out=weights)
+    return weights
+
+
+def _paint_region(spec):
+    """Accept a primitive target, a named region, or inline brush arguments."""
+    region = dict(spec)
+    for key in ("mask", "target", "region"):
+        value = region.get(key)
+        if isinstance(value, dict):
+            region.update(value)
+        elif isinstance(value, str):
+            region["shape"] = value
+    for name in ("sphere", "box", "cylinder", "curve"):
+        if isinstance(region.get(name), dict):
+            region.update(region[name], shape=name)
+        elif name == "box" and name in region:
+            region.update(shape="box", bbox=region[name])
+    return region
+
+
+def _paint_tag(grid, spec, tag, fm, reflections):
+    """Paint only existing semantic tiles. Distances and brick membership stay fixed."""
+    if not isinstance(tag, str) or not tag.strip():
+        raise AttaError("bad_arg", "paint_tag requires a non-empty string tag", path="tag")
+    tag = tag.strip()
+    region = _paint_region(spec)
+    kind = str(region.get("primitive") or region.get("shape") or region.get("kind") or "").lower()
+    if not kind:
+        if "points" in region:
+            kind = "curve"
+        elif any(k in region for k in ("bbox", "min", "size")):
+            kind = "box"
+        elif "radius" in region:
+            kind = "cylinder" if "height" in region else "sphere"
+
+    def vector(name, shape, default=None):
+        try:
+            value = np.asarray(region.get(name, default), dtype=np.float64)
+        except (TypeError, ValueError, OverflowError):
+            value = np.empty(0)
+        if value.shape != shape or not np.isfinite(value).all():
+            raise AttaError("bad_arg", f"invalid paint_tag {name}", path=name)
+        return value
+
+    def length(name, default=None):
+        value = _finite_scalar(region.get(name, default), name)
+        if value <= 0:
+            raise AttaError("bad_arg", f"{name} must be positive", path=name)
+        return value
+
+    falloff = _finite_scalar(region.get("falloff", 0.0), "falloff")
+    if falloff < 0:
+        raise AttaError("bad_arg", "falloff must be non-negative", path="falloff")
+    normal = z_range = None
+    if "normal_dir" in region:
+        normal = vector("normal_dir", (3,))
+        norm = np.linalg.norm(normal)
+        threshold = _finite_scalar(region.get("normal_min_dot", region.get("min_dot", .2)),
+                                   "normal_min_dot")
+        if norm <= _EPS or not -1 <= threshold <= 1:
+            raise AttaError("bad_arg", "use a nonzero normal_dir and a dot threshold in [-1,1]",
+                            path="normal_dir")
+        normal = normal / norm
+    if "z_range" in region:
+        z_range = vector("z_range", (2,))
+        if z_range[0] > z_range[1]:
+            raise AttaError("bad_arg", "z_range must be ordered", path="z_range")
+
+    distance = None
+    if kind in ("curve", "tube"):
+        points = region.get("points")
+        if not isinstance(points, (list, tuple, np.ndarray)) or len(points) < 2:
+            raise AttaError("bad_arg", "curve needs at least two points", path="points")
+        poly = vector("points", (len(points), 3))
+        radius = length("radius")
+        lo, hi = poly.min(axis=0) - radius, poly.max(axis=0) + radius
+
+        def distance(pts):
+            return _polyline_closest(pts, poly)[0] - radius
+
+    elif kind in ("sphere", "box", "cylinder"):
+        primitive = {"primitive": kind, "center": vector("center", (3,), [0, 0, 0])}
+        if kind == "box":
+            if "bbox" in region or "min" in region or "max" in region:
+                low, high = vector("bbox", (2, 3), [region.get("min"), region.get("max")])
+                primitive.update(center=(low + high) * .5, size=high - low)
+            else:
+                primitive["size"] = vector("size", (3,))
+            if np.any(primitive["size"] <= 0):
+                raise AttaError("bad_arg", "box size must be positive", path="size")
+        else:
+            primitive["radius"] = length("radius")
+            if kind == "cylinder":
+                axis = str(region.get("axis", "z")).lower()
+                if axis not in ("x", "y", "z"):
+                    raise AttaError("bad_arg", "use cylinder axis x, y or z", path="axis")
+                primitive.update(height=length("height"), axis=axis)
+        _, lo, hi = _eval_primitive_sdf(primitive, np.empty((0, 3)))
+
+        def distance(pts):
+            return _eval_primitive_sdf(primitive, pts)[0]
+
+    elif kind not in ("", "normal_dir", "z_range") or (normal is None and z_range is None):
+        raise AttaError("bad_arg", "paint_tag needs a sphere, box, cylinder, curve, normal_dir or z_range",
+                        path="region")
+
+    keys = (list(grid.bricks) if distance is None else
+            _brush_keys(grid, lo - falloff, hi + falloff, reflections, allocate=False))
+    touched = 0
+    for batch in _batches(keys):
+        sites = batch[:, None, :] * BRICK_SIZE + _LOCAL
+        world = grid.origin + sites.reshape(-1, 3) * grid.voxel_size
+        if normal is not None:
+            gradients = grid.gradient(world)
+            norms = np.linalg.norm(gradients, axis=1)
+        weights = np.zeros(len(world))
+        for sign, pts in zip(reflections, _brush_points(world, reflections)):
+            w = _wendland_c2(distance(pts), falloff) if distance else np.ones(len(pts))
+            if normal is not None:
+                w *= (norms > _EPS) & ((gradients @ (normal * sign)) >= threshold * norms)
+            np.maximum(weights, w, out=weights)
+        if z_range is not None:
+            weights *= (world[:, 2] >= z_range[0]) & (world[:, 2] <= z_range[1])
+        if fm is not None:
+            weights *= 1.0 - fm.evaluate(world)
+        for bk, w in zip(batch, weights.reshape(len(batch), -1)):
+            if w.max() > 1e-6:
+                grid.paint_tag_brick(tag, tuple(bk), w, mode="blend", attenuate_others=True)
+                touched += 1
+    return {"op": spec["op"], "tag": tag, "bricks_touched": touched}
 
 
 def _batches(keys):
@@ -1260,6 +1486,8 @@ def apply_sculpt_op(
     *,
     freeze_mask: FreezeMask | None = None,
     input_meshes: dict[str, Mesh] | None = None,
+    mirror_x: bool = False,
+    mirror_y: bool = False,
 ) -> dict[str, Any]:
     """Apply one declarative sculpt brush operation to ``grid`` in place (metres)."""
     if not isinstance(op_spec, dict) or not op_spec.get("op"):
@@ -1269,7 +1497,11 @@ def apply_sculpt_op(
     fm = freeze_mask if (freeze_mask is not None and not freeze_mask.empty) else None
     raw_tag = op_spec.get("tag") or op_spec.get("label") or op_spec.get("weight_name")
     tag = str(raw_tag).strip() if raw_tag else None
+    reflections = np.array(list(product((1, -1) if mirror_x else (1,),
+                                        (1, -1) if mirror_y else (1,), (1,))))
 
+    if op in ("paint_tag", "tag_region"):
+        return _paint_tag(grid, op_spec, raw_tag, fm, reflections)
     if op == "reinitialize":
         return reinitialize_sdf(grid, iterations=op_spec.get("iterations", 6),
                                 cfl=op_spec.get("cfl", .45), freeze_mask=fm)
@@ -1298,23 +1530,37 @@ def apply_sculpt_op(
         pad = grid.band_dist + k + grid.voxel_size * 2.0
         # Allocate bricks overlapping the added/modified region
         if op in ("smooth_union", "union", "smooth_subtract", "subtract"):
-            keys = grid.allocate_bbox(p_lo, p_hi, pad=pad)
+            keys = _brush_keys(grid, p_lo - pad, p_hi + pad, reflections)
         else:
             keys = list(grid.bricks.keys())
+            # An intersection can expose a target wholly inside the coarse
+            # negative region. Retain only tiles along the new boundary.
+            keys.extend(bk for bk, value in grid.brick_signs.items()
+                        if value < 0 and bk not in grid.bricks)
 
         k_tag = max(k, grid.voxel_size * 1.5)
         touched = 0
         for bk in keys:
             pts = grid.brick_world_coords(bk)
+            # Combine copies before blending. A centred target must only
+            # affect the field once, including for subtract and intersect.
+            other = np.minimum.reduce([_eval_primitive_sdf(prim, p, input_meshes)[0]
+                                       for p in _brush_points(pts, reflections)])
+            m = fm.evaluate(pts) if fm is not None else None
+            if bk not in grid.bricks:
+                if other.max() <= -grid.band_dist - k or (m is not None and m.min() == 1):
+                    continue
+                if other.min() > grid.band_dist and (m is None or not m.any()):
+                    del grid.brick_signs[bk]
+                    continue
+                grid.ensure_brick(bk)
             old_v = grid.bricks[bk].ravel().astype(np.float64)
-            other, _, _ = _eval_primitive_sdf(prim, pts, input_meshes)
             if op in ("smooth_union", "union"):
                 res = sdfkit.smooth_union(old_v, other, k) if k > 0 else sdfkit.union(old_v, other)
             elif op in ("smooth_subtract", "subtract"):
                 res = sdfkit.smooth_subtract(old_v, other, k) if k > 0 else sdfkit.subtract(old_v, other)
             else:
                 res = sdfkit.smooth_intersect(old_v, other, k) if k > 0 else sdfkit.intersect(old_v, other)
-            m = fm.evaluate(pts) if fm is not None else None
             if m is not None:
                 res = old_v * m + res * (1.0 - m)
             grid.bricks[bk] = res.reshape(BRICK_SIZE, BRICK_SIZE, BRICK_SIZE).astype(np.float32)
@@ -1330,12 +1576,12 @@ def apply_sculpt_op(
                     w_tag = np.clip(0.5 + 0.5 * (-other - old_v) / k_tag, 0.0, 1.0)
                     if m is not None:
                         w_tag = w_tag * (1.0 - m)
-                    grid.paint_tag_brick(tag, bk, w_tag, mode="max", attenuate_others=False)
+                    grid.paint_tag_brick(tag, bk, w_tag, mode="max", attenuate_others=True)
                 else:
                     w_tag = np.clip(0.5 + 0.5 * (other - old_v) / k_tag, 0.0, 1.0)
                     if m is not None:
                         w_tag = w_tag * (1.0 - m)
-                    grid.paint_tag_brick(tag, bk, w_tag, mode="max", attenuate_others=False)
+                    grid.paint_tag_brick(tag, bk, w_tag, mode="max", attenuate_others=True)
             touched += 1
         rep = {"op": op, "bricks_touched": touched, "blend_mm": round(k * 1000.0, 4)}
         if tag:
@@ -1367,13 +1613,10 @@ def apply_sculpt_op(
         hi = poly.max(axis=0) + pad
         # Allocate bricks inside the tight stroke bbox so deep carves crossing into
         # previously unallocated interior bricks never create brick-boundary seams.
-        keys = _bricks_in_bbox(grid, lo, hi, allocate=True)
+        keys = _brush_keys(grid, lo, hi, reflections)
         sign = +1.0 if op == "curve_carve" else -1.0
 
-        touched = 0
-        for bk in keys:
-            pts = grid.brick_world_coords(bk)
-            old_v = grid.bricks[bk].ravel().astype(np.float64)
+        def stroke_weight(pts, old_v):
             d_curve, t_param, _ = _polyline_closest(pts, poly)
             # Measure cross-sectional distance tangent to the surface so a groove
             # of depth D carves uniformly down to D into the surface!
@@ -1397,17 +1640,26 @@ def apply_sculpt_op(
             if taper_e > 1e-6:
                 te = np.clip((1.0 - t_param) / taper_e, 0.0, 1.0)
                 taper *= te * te * (3.0 - 2.0 * te)
+            return prof * taper
 
+        touched = 0
+        for bk in keys:
+            pts = grid.brick_world_coords(bk)
+            old_v = grid.bricks[bk].ravel().astype(np.float64)
+            # A crossing stroke can be its own reflection with reversed
+            # taper. Combine influences, including both end profiles.
+            weight = np.maximum.reduce([stroke_weight(p, old_v)
+                                        for p in _brush_points(pts, reflections)])
             # Restrict influence along depth envelope so opposite thin wall isn't punctured blindly
             depth_env = _wendland_c2(np.abs(old_v) - depth, max(depth + grid.voxel_size * 2.0, half_w))
-            w_eff = prof * taper * depth_env
+            w_eff = weight * depth_env
             if fm is not None:
                 w_eff = w_eff * (1.0 - fm.evaluate(pts))
             delta = sign * depth * w_eff
             if np.any(delta != 0.0):
                 grid.bricks[bk] = (old_v + delta).reshape(BRICK_SIZE, BRICK_SIZE, BRICK_SIZE).astype(np.float32)
                 if tag:
-                    grid.paint_tag_brick(tag, bk, w_eff, mode="max")
+                    grid.paint_tag_brick(tag, bk, w_eff, mode="max", attenuate_others=True)
                 touched += 1
         rep = {"op": op, "bricks_touched": touched, "width_mm": round(width * 1000.0, 3),
                "depth_mm": round(depth * 1000.0, 3), "profile": profile}
@@ -1434,13 +1686,13 @@ def apply_sculpt_op(
         lo, hi = center - pad, center + pad
         # Allocate bricks for both additive blobs and deep subtractive dents so
         # newly exposed interior surfaces never stop at an unallocated brick wall.
-        keys = _bricks_in_bbox(grid, lo, hi, allocate=True)
+        keys = _brush_keys(grid, lo, hi, reflections)
         touched = 0
         for bk in keys:
             pts = grid.brick_world_coords(bk)
             old_v = grid.bricks[bk].ravel().astype(np.float64)
-            q = (pts - center[None, :]) / radii[None, :]
-            r_norm = np.linalg.norm(q, axis=1)
+            r_norm = np.minimum.reduce([np.linalg.norm((p - center) / radii, axis=1)
+                                        for p in _brush_points(pts, reflections)])
             w = _wendland_c2(r_norm, 1.0)
             if fm is not None:
                 w = w * (1.0 - fm.evaluate(pts))
@@ -1448,7 +1700,7 @@ def apply_sculpt_op(
             if np.any(delta != 0.0):
                 grid.bricks[bk] = (old_v + delta).reshape(BRICK_SIZE, BRICK_SIZE, BRICK_SIZE).astype(np.float32)
                 if tag:
-                    grid.paint_tag_brick(tag, bk, w, mode="max")
+                    grid.paint_tag_brick(tag, bk, w, mode="max", attenuate_others=True)
                 touched += 1
         rep = {"op": op, "bricks_touched": touched, "strength_mm": round(strength * 1000.0, 3)}
         if tag:
@@ -1465,12 +1717,13 @@ def apply_sculpt_op(
         strength = float(op_spec.get("strength", 0.002))
         poly = _curves.catmull_rom(raw_pts, samples_per_seg=8) if len(raw_pts) >= 3 else raw_pts
         pad = width + abs(strength) + grid.band_dist
-        keys = _bricks_in_bbox(grid, poly.min(axis=0) - pad, poly.max(axis=0) + pad, allocate=True)
+        keys = _brush_keys(grid, poly.min(axis=0) - pad, poly.max(axis=0) + pad, reflections)
         touched = 0
         for bk in keys:
             pts = grid.brick_world_coords(bk)
             old_v = grid.bricks[bk].ravel().astype(np.float64)
-            d_curve, _, _ = _polyline_closest(pts, poly)
+            d_curve = np.minimum.reduce([_polyline_closest(p, poly)[0]
+                                         for p in _brush_points(pts, reflections)])
             # Mexican-hat / sharp-ridge kernel: lifts center sharply, pinches flanks slightly inward
             u = np.clip(d_curve / max(width, _EPS), 0.0, 1.0)
             ridge = ((1.0 - u) ** 3) * (1.0 - 2.2 * u)
@@ -1479,7 +1732,7 @@ def apply_sculpt_op(
             if np.any(delta != 0.0):
                 grid.bricks[bk] = (old_v + delta).reshape(BRICK_SIZE, BRICK_SIZE, BRICK_SIZE).astype(np.float32)
                 if tag:
-                    grid.paint_tag_brick(tag, bk, ((1.0 - u) ** 2) * fm_w, mode="max")
+                    grid.paint_tag_brick(tag, bk, ((1.0 - u) ** 2) * fm_w, attenuate_others=True)
                 touched += 1
         rep = {"op": op, "bricks_touched": touched, "width_mm": round(width * 1000.0, 3)}
         if tag:
@@ -1493,15 +1746,7 @@ def apply_sculpt_op(
         mask_spec = op_spec.get("mask")
         if mask_spec is None and ("center" in op_spec or "bbox" in op_spec):
             mask_spec = op_spec
-        if mask_spec and "bbox" in mask_spec:
-            bb = np.asarray(mask_spec["bbox"], dtype=np.float64)
-            keys = _bricks_in_bbox(grid, bb[0] - grid.voxel_size * 2, bb[1] + grid.voxel_size * 2)
-        elif mask_spec and "center" in mask_spec and "radius" in mask_spec:
-            c = np.asarray(mask_spec["center"], dtype=np.float64).reshape(3)
-            r = float(mask_spec["radius"]) + float(mask_spec.get("falloff", grid.voxel_size * 3))
-            keys = _bricks_in_bbox(grid, c - r, c + r)
-        else:
-            keys = list(grid.bricks.keys())
+        keys = _masked_keys(grid, mask_spec, reflections)
 
         local = np.mgrid[0:BRICK_SIZE, 0:BRICK_SIZE, 0:BRICK_SIZE].reshape(3, -1).T
         nbr_offs = np.array([
@@ -1513,7 +1758,7 @@ def apply_sculpt_op(
                 base_ijk = np.array(bk, dtype=np.int64) * BRICK_SIZE + local
                 cur = grid.bricks[bk].ravel().astype(np.float64)
                 pts = grid.origin[None, :] + base_ijk.astype(np.float64) * grid.voxel_size
-                w = _eval_mask_dict(mask_spec, pts, grid)
+                w = _brush_mask(grid, mask_spec, pts, reflections)
                 if fm is not None:
                     w *= (1.0 - fm.evaluate(pts))
                 if not np.any(w > 1e-6):
@@ -1538,25 +1783,26 @@ def apply_sculpt_op(
         if wl <= 0.0:
             raise AttaError("bad_arg", "procedural_micro.wavelength must be > 0",
                             path="wavelength", fix="pass wavelength > 0")
-        keys = list(grid.bricks.keys())
-        if mask_spec and "bbox" in mask_spec:
-            bb = np.asarray(mask_spec["bbox"], dtype=np.float64)
-            keys = _bricks_in_bbox(grid, bb[0] - grid.voxel_size * 2, bb[1] + grid.voxel_size * 2)
-        elif mask_spec and "center" in mask_spec and "radius" in mask_spec:
-            c = np.asarray(mask_spec["center"], dtype=np.float64).reshape(3)
-            r = float(mask_spec["radius"]) + float(mask_spec.get("falloff", grid.voxel_size * 3))
-            keys = _bricks_in_bbox(grid, c - r, c + r)
+        keys = _masked_keys(grid, mask_spec, reflections)
 
+        # Mirrored normal masks must see the same pre-stroke gradients on
+        # either side of a brick boundary, independent of traversal order.
+        defer = len(reflections) > 1 and mask_spec and "normal_dir" in mask_spec
+        updates = {} if defer else grid.bricks
         touched = 0
         for bk in keys:
             pts = grid.brick_world_coords(bk)
             old_v = grid.bricks[bk].ravel().astype(np.float64)
-            w = _eval_mask_dict(mask_spec, pts, grid)
+            w = _brush_mask(grid, mask_spec, pts, reflections)
             if fm is not None:
                 w *= (1.0 - fm.evaluate(pts))
             if not np.any(w > 1e-6):
                 continue
             q = pts / wl
+            if mirror_x:
+                q[:, 0] = np.abs(q[:, 0])
+            if mirror_y:
+                q[:, 1] = np.abs(q[:, 1])
             if pattern == "worley":
                 # Scale-like pebble relief: high in cell centers, grooved at cell walls
                 f1 = _worley_3d(q[:, 0], q[:, 1], q[:, 2], seed=seed)
@@ -1568,10 +1814,13 @@ def apply_sculpt_op(
                 noise = sdfkit.fbm(q[:, 0], q[:, 1], q[:, 2], octaves=octaves, seed=seed)
             # Negative SDF delta pushes surface outward where noise > 0
             delta = -amp * noise * w
-            grid.bricks[bk] = (old_v + delta).reshape(BRICK_SIZE, BRICK_SIZE, BRICK_SIZE).astype(np.float32)
+            updates[bk] = (old_v + delta).reshape(BRICK_SIZE, BRICK_SIZE, BRICK_SIZE).astype(np.float32)
             if tag:
-                grid.paint_tag_brick(tag, bk, np.clip(w * np.abs(noise), 0.0, 1.0), mode="max")
+                grid.paint_tag_brick(tag, bk, np.clip(w * np.abs(noise), 0.0, 1.0),
+                                     attenuate_others=True)
             touched += 1
+        if defer:
+            grid.bricks.update(updates)
         rep = {"op": op, "pattern": pattern, "bricks_touched": touched,
                "amplitude_mm": round(amp * 1000.0, 3)}
         if tag:
@@ -1610,6 +1859,7 @@ def apply_sculpt_op(
         if mapping == "triplanar":
             tile = float(op_spec.get("tile_size", 0.05))
             keys = list(grid.bricks.keys())
+            updates = {} if len(reflections) > 1 else grid.bricks
             touched = 0
             for bk in keys:
                 pts = grid.brick_world_coords(bk)
@@ -1618,17 +1868,25 @@ def apply_sculpt_op(
                 gn = np.linalg.norm(g, axis=1, keepdims=True)
                 nrm = np.abs(g / np.where(gn > _EPS, gn, 1.0)) ** 4.0
                 nrm /= np.maximum(nrm.sum(axis=1, keepdims=True), 1e-6)
-                q = np.mod(pts / max(tile, _EPS), 1.0)
+                q = pts / max(tile, _EPS)
+                if mirror_x:
+                    q[:, 0] = np.abs(q[:, 0])
+                if mirror_y:
+                    q[:, 1] = np.abs(q[:, 1])
+                q = np.mod(q, 1.0)
                 hx = _bilinear_sample(q[:, 1], q[:, 2])
                 hy = _bilinear_sample(q[:, 0], q[:, 2])
                 hz = _bilinear_sample(q[:, 0], q[:, 1])
                 hval = nrm[:, 0] * hx + nrm[:, 1] * hy + nrm[:, 2] * hz
                 fm_w = (1.0 - fm.evaluate(pts)) if fm is not None else 1.0
                 delta = -depth * hval * fm_w
-                grid.bricks[bk] = (old_v + delta).reshape(BRICK_SIZE, BRICK_SIZE, BRICK_SIZE).astype(np.float32)
+                updates[bk] = (old_v + delta).reshape(BRICK_SIZE, BRICK_SIZE, BRICK_SIZE).astype(np.float32)
                 if tag:
-                    grid.paint_tag_brick(tag, bk, np.clip(np.abs(hval) * fm_w, 0.0, 1.0), mode="max")
+                    grid.paint_tag_brick(tag, bk, np.clip(np.abs(hval) * fm_w, 0.0, 1.0),
+                                         attenuate_others=True)
                 touched += 1
+            if len(reflections) > 1:
+                grid.bricks.update(updates)
             rep = {"op": op, "mapping": mapping, "bricks_touched": touched}
             if tag:
                 rep["tag"] = tag
@@ -1650,20 +1908,18 @@ def apply_sculpt_op(
             origin + a * (0.5 * su) * u_ax + b * (0.5 * sv) * v_ax + c * max_n * n_ax
             for a in (-1, 1) for b in (-1, 1) for c in (-1, 1)
         ])
-        keys = _bricks_in_bbox(grid, corners.min(axis=0) - grid.band_dist,
-                               corners.max(axis=0) + grid.band_dist, allocate=True)
-        touched = 0
-        for bk in keys:
-            pts = grid.brick_world_coords(bk)
-            old_v = grid.bricks[bk].ravel().astype(np.float64)
-            rel = pts - origin[None, :]
+        keys = _brush_keys(grid, corners.min(axis=0) - grid.band_dist,
+                           corners.max(axis=0) + grid.band_dist, reflections)
+
+        def projection(points):
+            rel = points - origin[None, :]
             pu = (rel @ u_ax) / max(su, _EPS) + 0.5
             pv = (rel @ v_ax) / max(sv, _EPS) + 0.5
             pn = rel @ n_ax
             inside_uv = (pu >= 0.0) & (pu <= 1.0) & (pv >= 0.0) & (pv <= 1.0) & (np.abs(pn) <= max_n)
+            hval = np.zeros(len(points), dtype=np.float64)
             if not inside_uv.any():
-                continue
-            hval = np.zeros(len(pts), dtype=np.float64)
+                return hval
             hval[inside_uv] = _bilinear_sample(pu[inside_uv], pv[inside_uv])
             # Smooth rectangular/circular border fade
             if edge_fade > 1e-6:
@@ -1673,12 +1929,23 @@ def apply_sculpt_op(
             else:
                 fade = inside_uv.astype(np.float64)
             n_fade = _wendland_c2(np.abs(pn) - 0.5 * max_n, 0.5 * max_n)
+            return hval * fade * n_fade
+
+        touched = 0
+        for bk in keys:
+            pts = grid.brick_world_coords(bk)
+            old_v = grid.bricks[bk].ravel().astype(np.float64)
+            hval = projection(pts)
+            for reflection in reflections[1:]:
+                other = projection(pts * reflection)
+                hval = np.where(np.abs(other) > np.abs(hval), other, hval)
             fm_w = (1.0 - fm.evaluate(pts)) if fm is not None else 1.0
-            delta = -depth * hval * fade * n_fade * fm_w
+            delta = -depth * hval * fm_w
             if np.any(delta != 0.0):
                 grid.bricks[bk] = (old_v + delta).reshape(BRICK_SIZE, BRICK_SIZE, BRICK_SIZE).astype(np.float32)
                 if tag:
-                    grid.paint_tag_brick(tag, bk, np.clip(np.abs(hval) * fade * n_fade * fm_w, 0.0, 1.0), mode="max")
+                    grid.paint_tag_brick(tag, bk, np.clip(np.abs(hval) * fm_w, 0.0, 1.0),
+                                         attenuate_others=True)
                 touched += 1
         rep = {"op": op, "mapping": mapping, "bricks_touched": touched,
                "depth_mm": round(depth * 1000.0, 3)}
@@ -1691,7 +1958,7 @@ def apply_sculpt_op(
         fix="use smooth_union, smooth_subtract, smooth_intersect, curve_carve, "
             "curve_ridge, clay_blob, inflate, dent, pinch_crease, local_smooth, "
             "procedural_micro, relief_2d, reinitialize, morph_offset, morph_open, "
-            "morph_close, or curvature_smooth",
+            "morph_close, curvature_smooth, paint_tag or tag_region",
     )
 
 
@@ -1701,10 +1968,20 @@ def apply_sculpt_ops(
     *,
     freeze_mask: FreezeMask | None = None,
     input_meshes: dict[str, Mesh] | None = None,
+    mirror_x: bool = False,
+    mirror_y: bool = False,
 ) -> list[dict[str, Any]]:
-    """Apply a sequence of declarative sculpt operations to ``grid``."""
+    """Apply declarative sculpt operations to ``grid``, in metres.
+
+    Mirror flags reflect local brush coordinates across the selected world
+    planes. Global operations run once. For semantic paint, supply a string
+    ``tag`` and a sphere, box, cylinder, curve (``points`` and ``radius``),
+    ``normal_dir`` with optional ``normal_min_dot``, or ``z_range``. Direction
+    and height predicates may also restrict a geometric region.
+    """
     return [
-        apply_sculpt_op(grid, op, freeze_mask=freeze_mask, input_meshes=input_meshes)
+        apply_sculpt_op(grid, op, freeze_mask=freeze_mask, input_meshes=input_meshes,
+                        mirror_x=mirror_x, mirror_y=mirror_y)
         for op in (ops or [])
     ]
 
@@ -2156,6 +2433,32 @@ def _fair_dual_contour_verts(
     return cur
 
 
+def _surface_weights(grid, verts):
+    weights = {}
+    remaining = np.ones(len(verts))
+    for name in sorted(grid.tag_fields):
+        if name != grid.base_tag:
+            weights[name] = grid.sample_tag(name, verts)
+            remaining -= weights[name]
+    base = np.maximum(0., remaining)
+    if grid.base_tag in grid.tag_fields:
+        base = np.maximum(base, grid.sample_tag(grid.base_tag, verts))
+    return {grid.base_tag: base, **weights}
+
+
+def _dominant_face_tags(weights, faces=None):
+    """Classify centroid samples or average vertex weights on the final faces."""
+    count = len(next(iter(weights.values()))) if faces is None else len(faces)
+    best = np.full(count, -1.)
+    names = np.empty(count, dtype=object)
+    for name, values in weights.items():
+        score = values if faces is None else values[faces].mean(axis=1)
+        wins = score > best
+        names[wins] = name
+        best[wins] = score[wins]
+    return names.tolist()
+
+
 def dual_contour_extract(
     grid: SparseBrickSDF,
     *,
@@ -2251,36 +2554,19 @@ def dual_contour_extract(
     face_tags: list[str] | None = None
     semantic_summary: dict[str, Any] | None = None
     if grid.tag_fields:
-        sorted_tags = sorted(grid.tag_fields.keys())
-        other_sum = np.zeros(len(verts), dtype=np.float64)
-        for tname in sorted_tags:
-            w_arr = grid.sample_tag(tname, verts)
-            weights_dict[tname] = w_arr
-            if tname != grid.base_tag:
-                other_sum += w_arr
-        if grid.base_tag not in weights_dict:
-            weights_dict[grid.base_tag] = np.clip(1.0 - other_sum, 0.0, 1.0)
-        ordered_names = [grid.base_tag] + [t for t in sorted_tags if t != grid.base_tag]
-        # Per-quad mean weight across its 4 vertices -> dominant semantic face tag
-        q_w_mat = np.column_stack([
-            0.25 * (
-                weights_dict[t][quads[:, 0]]
-                + weights_dict[t][quads[:, 1]]
-                + weights_dict[t][quads[:, 2]]
-                + weights_dict[t][quads[:, 3]]
-            )
-            for t in ordered_names
-        ])
-        dom_idx = np.argmax(q_w_mat, axis=1)
-        face_tags = [ordered_names[int(i)] for i in dom_idx]
+        weights_dict = _surface_weights(grid, verts)
+        face_tags = _dominant_face_tags(weights_dict, quads)
+        tri_mesh.meta["face_tags"] = _dominant_face_tags(weights_dict, tri_mesh.faces)
         face_counts: dict[str, int] = {}
         for t in face_tags:
             face_counts[t] = face_counts.get(t, 0) + 1
         semantic_summary = {
             "base_tag": grid.base_tag,
-            "tags": ordered_names,
+            "tags": list(weights_dict),
             "face_counts": face_counts,
         }
+    else:
+        tri_mesh.meta["face_tags"] = [grid.base_tag] * len(tri_mesh.faces)
 
     quad_faces_list = [tuple(int(x) for x in row) for row in quads]
     quad_mesh_obj = None
@@ -2452,6 +2738,28 @@ def _clip_roi(grid, lo, hi):
         np.maximum(block, wall.reshape(block.shape), out=block)
 
 
+def _transfer_face_tags(mesh, grid):
+    """Recover labels from the nearest input triangle when a resample is necessary."""
+    tags = mesh.meta.get("face_tags")
+    if not isinstance(tags, (list, tuple)) or len(tags) != len(mesh.faces) or not tags:
+        return
+    names, ids = np.unique(np.asarray(tags, dtype=str), return_inverse=True)
+    if len(names) == 1:
+        if names[0] != grid.base_tag:
+            weights = np.ones(BRICK_SIZE ** 3)
+            for key in grid.bricks:
+                grid.paint_tag_brick(names[0], key, weights)
+        return
+    tree = get_bvh(mesh)
+    for batch in _batches(list(grid.bricks)):
+        sites = batch[:, None, :] * BRICK_SIZE + _LOCAL
+        pts = grid.origin + sites.reshape(-1, 3) * grid.voxel_size
+        nearest = tree.closest_points(pts)[2]
+        for key, labels in zip(batch, ids[nearest].reshape(len(batch), -1)):
+            for label in np.unique(labels):
+                grid.paint_tag_brick(names[label], tuple(key), labels == label)
+
+
 def sculpt_mesh_roi(
     base_mesh: Mesh,
     ops: Sequence[dict[str, Any]],
@@ -2466,11 +2774,14 @@ def sculpt_mesh_roi(
     clamp_margin: float = 0.0,
     post_smooth_iters: int = 2,
     reproject_sdf: bool = False,
-    base_tag: str = "base",
+    base_tag: str | None = None,
     band_voxels: int = 3,
     max_bricks: int = DEFAULT_MAX_BRICKS,
     input_meshes: dict[str, Mesh] | None = None,
     port_tol_m: float = 5e-4,
+    reuse_sdf: bool = True,
+    mirror_x: bool = False,
+    mirror_y: bool = False,
 ) -> dict[str, Any]:
     """High-level Scheme 4 sculpting pipeline (full part or local ROI + watertight stitch).
 
@@ -2478,6 +2789,11 @@ def sculpt_mesh_roi(
     ``voxel_size`` with a smooth C2 boundary fade mask, sculpted, extracted via
     QEF Dual Contouring, and stitched back into ``base_mesh`` using exact
     ``manifold3d`` CSG replacement so the outside stays crisp and watertight.
+
+    Full-part edits clone compatible sparse inputs, report ``info["reused_sdf"]``
+    and retain the new grid in ``mesh.meta["_sparse_sdf"]``. A stitched ROI
+    covers only part of the resulting mesh, so its grid stays local.
+    Mirroring reflects brush footprints while keeping freeze regions fixed.
     """
     from . import boolean as _B
     from . import primitives as _P
@@ -2487,7 +2803,13 @@ def sculpt_mesh_roi(
     if diag <= _EPS:
         raise AttaError("bad_arg", "base_mesh has zero extent", path="base_mesh",
                         fix="pass a non-degenerate 3D solid")
-    h = float(voxel_size) if voxel_size is not None else max(diag / 48.0, 2e-4)
+    source = base_mesh.meta.get("_sparse_sdf")
+    requested = float(voxel_size) if voxel_size is not None else None
+    reused = bool(reuse_sdf and roi_bbox is None and isinstance(source, SparseBrickSDF)
+                  and source._matches(base_mesh, requested))
+    h = source.voxel_size if reused else requested
+    if h is None:
+        h = max(diag / 48.0, 2e-4)
 
     roi_fade = None
     roi_arr = None
@@ -2517,11 +2839,19 @@ def sculpt_mesh_roi(
         roi_fade_box=roi_fade,
     )
 
-    grid = mesh_to_sparse_sdf(
-        base_mesh, h, roi_bbox=roi_arr, band_voxels=band_voxels,
-        max_bricks=max_bricks, base_tag=base_tag,
-    )
-    op_reports = apply_sculpt_ops(grid, ops, freeze_mask=fmask, input_meshes=input_meshes)
+    if reused:
+        grid = source.clone(max_bricks=max_bricks)
+        if base_tag:
+            grid.base_tag = str(base_tag).strip() or grid.base_tag
+    else:
+        grid = mesh_to_sparse_sdf(
+            base_mesh, h, roi_bbox=roi_arr, band_voxels=band_voxels,
+            max_bricks=max_bricks, base_tag=base_tag or "base",
+            mirror_x=mirror_x, mirror_y=mirror_y,
+        )
+        _transfer_face_tags(base_mesh, grid)
+    op_reports = apply_sculpt_ops(grid, ops, freeze_mask=fmask, input_meshes=input_meshes,
+                                 mirror_x=mirror_x, mirror_y=mirror_y)
 
     if roi_arr is not None:
         # Close the ROI SDF cleanly slightly outside roi_arr so DC produces a watertight solid
@@ -2549,11 +2879,31 @@ def sculpt_mesh_roi(
         roi_stitched = True
         if extracted["info"].get("semantic_tags"):
             result_mesh.meta["semantic_tags"] = extracted["info"]["semantic_tags"]
+        # Boolean stitching changes the triangle order. A clipped grid cannot
+        # be reused as a complete solid on the next graph node.
+        result_mesh.meta.pop("_sparse_sdf", None)
+        # Coplanar triangles can merge across the entire painted patch.
+        # Sample final centroids even when all three vertices lie outside it.
+        centers = result_mesh.verts[result_mesh.faces].mean(axis=1)
+        outside = ((centers < roi_arr[0]) | (centers > roi_arr[1])).any(axis=1)
+        tags = np.full(len(centers), grid.base_tag, dtype=object)
+        if not outside.all():
+            tags[~outside] = _dominant_face_tags(_surface_weights(grid, centers[~outside]))
+        original = base_mesh.meta.get("face_tags")
+        if outside.any() and isinstance(original, (list, tuple)) and len(original) == len(base_mesh.faces):
+            nearest = get_bvh(base_mesh).closest_points(centers[outside])[2]
+            tags[outside] = np.asarray(original, dtype=object)[nearest]
+        result_mesh.meta["face_tags"] = tags.tolist()
+    else:
+        grid._attach(result_mesh)
 
     drift = port_drift_check(base_mesh, result_mesh, freeze_ports, tol_m=max(port_tol_m, 1.5 * h))
     info = dict(extracted["info"])
     info.update({
         "ops": op_reports,
+        "reused_sdf": reused,
+        "mirror_x": bool(mirror_x),
+        "mirror_y": bool(mirror_y),
         "roi_mode": roi_arr is not None,
         "roi_stitched": roi_stitched,
         "port_drift": drift,

@@ -23,9 +23,19 @@ from ..errors import AttaError
 __all__ = []
 
 
-def _skeleton_op(*, joints, bones=None, segments=32, blend=0.0):
+def _form_options(args, scale, path):
+    voxel = args.get("voxel_size_mm")
+    if voxel is not None:
+        voxel = _F._number(voxel, path + ".args.voxel_size_mm") * scale
+    return {"backend": args.get("backend", "marching_tets"), "voxel_size": voxel,
+            "resolution": int(args.get("resolution", 0))}
+
+
+def _skeleton_op(*, joints, bones=None, segments=32, blend=0.0, pose=None,
+                 backend="marching_tets", voxel_size=None, resolution=0):
     mesh, info = _F.skeleton_solid(joints, bones or [], segments=int(segments),
-                                   blend=float(blend))
+                                   blend=float(blend), pose=pose, backend=backend,
+                                   voxel_size=voxel_size, resolution=resolution)
     mesh.meta.update({"form": "skeleton", **info})
     return mesh
 
@@ -67,6 +77,8 @@ def _skeleton_prepare(args, scale, path):
                             fix="use radius_mm >= 0")
         joints.append({"id": jid, "at": (at * scale).tolist(),
                        "radius": radius * scale})
+        if "tag" in row:
+            joints[-1]["tag"] = row["tag"]
 
     raw_bones = args.get("bones") or []
     if not isinstance(raw_bones, (list, tuple)):
@@ -79,15 +91,35 @@ def _skeleton_prepare(args, scale, path):
                             path=path + ".args.bones[%d]" % i,
                             fix='use {"a":"hip","b":"knee"}')
         out = {"a": row.get("a"), "b": row.get("b")}
-        for key in ("radius_a_mm", "radius_b_mm"):
+        for key in ("radius_a_mm", "radius_b_mm", "radius_mid_mm"):
             if row.get(key) is not None:
-                val = float(row[key])
+                val = _F._number(row[key], path + ".args.bones[%d].%s" % (i, key))
                 if not np.isfinite(val) or val < 0.0:
                     raise AttaError("bad_arg", "bone.%s must be >= 0" % key,
                                     path=path + ".args.bones[%d].%s" % (i, key),
                                     fix="use a non-negative radius in mm")
                 out[key.replace("_mm", "")] = val * scale
+        for key in ("profile_scale", "roll_deg", "bulge", "tag"):
+            if key in row:
+                out[key] = row[key]
         bones.append(out)
+
+    pose = args.get("pose")
+    if pose is not None:
+        if not isinstance(pose, dict):
+            raise AttaError("bad_arg", "pose must map joint ids to transforms",
+                            path=path + ".args.pose")
+        converted = {}
+        for jid, transform in pose.items():
+            where = path + ".args.pose.%s" % jid
+            if not isinstance(transform, dict):
+                raise AttaError("bad_arg", "joint pose must be an object", path=where)
+            converted[jid] = {
+                "rotate_deg": transform.get("rotate_deg", [0, 0, 0]),
+                "translate": _F._as_vec3(transform.get("translate_mm", [0, 0, 0]),
+                                         "translate_mm", where + ".translate_mm", scale).tolist(),
+            }
+        pose = converted
 
     segments = int(round(float(args.get("segments", 32))))
     if segments < 8:
@@ -99,12 +131,14 @@ def _skeleton_prepare(args, scale, path):
                         path=path + ".args.blend_mm",
                         fix="use blend_mm: 0, or a few mm for an organic joint")
     return {"joints": joints, "bones": bones, "segments": segments,
-            "blend": blend}
+            "blend": blend, "pose": pose, **_form_options(args, scale, path)}
 
 
-def _silhouette_op(*, views, height=None):
+def _silhouette_op(*, views, height=None, smooth=0.0, tag=None,
+                   backend="marching_tets", voxel_size=None, resolution=0):
     mesh, info = _F.silhouette_solid(
-        views, height=(float(height) if height is not None else None))
+        views, height=(float(height) if height is not None else None),
+        smooth=smooth, tag=tag, backend=backend, voxel_size=voxel_size, resolution=resolution)
     mesh.meta.update({"form": "silhouette", **info})
     return mesh
 
@@ -143,7 +177,9 @@ def _silhouette_prepare(args, scale, path):
         views[key] = out
     height = args.get("height_mm")
     height = float(height) * scale if height is not None else None
-    return {"views": views, "height": height}
+    smooth = _F._number(args.get("smooth_mm", 0.0), path + ".args.smooth_mm") * scale
+    return {"views": views, "height": height, "smooth": smooth, "tag": args.get("tag"),
+            **_form_options(args, scale, path)}
 
 
 def register():
@@ -153,22 +189,27 @@ def register():
     register_op(
         "skeleton",
         {"required": ("joints",), "arity": 0,
-         "optional": ("bones", "segments", "blend_mm"),
-         "doc": "Grow a solid around a skeleton: joints=[{id,at_mm,radius_mm}], "
-                "bones=[{a,b,radius_a_mm,radius_b_mm}]. Pose and proportion come "
-                "from the skeleton, volume from the radii; blend_mm rounds the "
-                "joint. mm.",
+         "optional": ("bones", "segments", "blend_mm", "pose", "backend",
+                      "voxel_size_mm", "resolution"),
+         "doc": "Grow a tagged solid from joints=[{id,at_mm,radius_mm,tag}] and "
+                "bones=[{a,b,radius_a_mm,radius_b_mm,radius_mid_mm,bulge,profile_scale,"
+                "roll_deg,tag}]. Joint poses use rotate_deg and translate_mm. "
+                "Use sparse_dc for direct sculpting.",
          "args": {"joints": "anything", "bones": "anything",
-                  "segments": ("int", 8), "blend_mm": "length"}},
+                  "segments": ("int", 8), "blend_mm": "length", "pose": "anything",
+                  "backend": "enum:marching_tets|sparse_dc", "voxel_size_mm": "length",
+                  "resolution": ("int", 0)}},
         _skeleton_op,
     )
     register_op(
         "silhouette",
         {"required": ("views",), "arity": 0,
-         "optional": ("height_mm",),
-         "doc": "Visual hull from orthographic outlines: views={front:{outline_mm},"
-                "top:{...},right:{...}} with optional depth_mm per view. mm.",
-         "args": {"views": "anything", "height_mm": "length"}},
+         "optional": ("height_mm", "smooth_mm", "tag", "backend", "voxel_size_mm", "resolution"),
+         "doc": "Visual hull from front, top and right outline_mm and depth_mm. "
+                "Use smooth_mm to round view intersections and sparse_dc for direct sculpting.",
+         "args": {"views": "anything", "height_mm": "length", "smooth_mm": "length",
+                  "tag": "string", "backend": "enum:marching_tets|sparse_dc",
+                  "voxel_size_mm": "length", "resolution": ("int", 0)}},
         _silhouette_op,
     )
     _skeleton_op.prepare = _skeleton_prepare
