@@ -13,6 +13,7 @@ import importlib
 import math
 import time
 from collections.abc import Mapping
+from functools import partial
 from typing import Any
 
 from atta.core.kernel import jsonable
@@ -206,17 +207,24 @@ def _sample_lhs_candidates(
     variables: list[dict[str, Any]],
     count: int,
     seed: int,
+    workers: int | None = None,
 ) -> list[dict[str, Any]]:
     """Pure exploratory Latin-Hypercube sampling when no targets/objective are set."""
+    from atta.solve import _ProcessBatches
+
     samples = _lhs(int(count), len(variables), int(seed))
-    candidates: list[dict[str, Any]] = []
+    points = []
     for row in samples:
         params: dict[str, Any] = {}
         for var, t in zip(variables, row):
             lo, hi = float(var["min"]), float(var["max"])
             val = lo + (hi - lo) * float(t)
             params[var["name"]] = int(round(val)) if var.get("type") == "int" else float(val)
-        res = evaluate(params)
+        points.append(params)
+    with _ProcessBatches(evaluate, workers) as pool:
+        results = pool.map(points)
+    candidates: list[dict[str, Any]] = []
+    for params, res in zip(points, results):
         entry: dict[str, Any] = {
             "ok": bool(res.get("ok")),
             "params": params,
@@ -377,6 +385,7 @@ def _variant_solve(
     free: Any = None,
     fixed: Any = None,
     algebraic_constraints: list[str] | None = None,
+    workers: int | None = None,
 ) -> dict[str, Any]:
     from atta import recipes, solve as solvemod
 
@@ -402,12 +411,15 @@ def _variant_solve(
     need_wall = _mentions(targets, "min_wall_mm") or _mentions(cons, "min_wall_mm")
     need_curv = _mentions(targets, "curvature_p95_deg") or _mentions(cons, "curvature_p95_deg")
 
-    def evaluate(params: dict[str, Any]) -> dict[str, Any]:
-        return _recipe_metrics(r, params, preset, quality, wall=need_wall, curvature=need_curv)
+    # External recipes can exist solely in the parent's registry. Pass the
+    # resolved object so local build functions take the serial fallback.
+    evaluate = partial(_recipe_metrics, r, preset=preset, quality=quality,
+                       wall=need_wall, curvature=need_curv)
 
     budget = int(max_evaluations) if max_evaluations else max(48, min(240, 12 * count))
     report = solvemod.solve(
         evaluate,
+        workers=workers,
         variables=variables,
         targets=targets,
         constraints=cons or None,
@@ -620,6 +632,20 @@ def _assembly_metrics(built: dict[str, Any]) -> dict[str, float]:
     return flat
 
 
+def _evaluate_assembly(params, *, spec, quality, cache):
+    from atta import assembly
+
+    try:
+        patched = _patch_assembly(spec, params)
+        built = assembly.build(patched, quality=quality, cache=cache)
+        return {"ok": True, "metrics": _assembly_metrics(built)}
+    except AttaError as exc:
+        return {"ok": False, "metrics": {}, "error": exc.to_dict()}
+    except Exception as exc:
+        return {"ok": False, "metrics": {}, "error": {
+            "code": "assembly_build_failed", "message": f"{type(exc).__name__}: {exc}"}}
+
+
 def _assembly_variant(
     base_rec: dict[str, Any],
     count: int,
@@ -639,6 +665,7 @@ def _assembly_variant(
     fixed: Any = None,
     solve_flag: bool = True,
     algebraic_constraints: list[str] | None = None,
+    workers: int | None = None,
 ) -> dict[str, Any]:
     from atta import assembly as assemblymod, solve as solvemod
     from atta.locks import project_lock
@@ -705,29 +732,14 @@ def _assembly_variant(
                 "initial", var["min"] + 0.5 * (var["max"] - var["min"])
             )
 
-    def evaluate(params: dict[str, Any]) -> dict[str, Any]:
-        try:
-            patched = _patch_assembly(spec_obj, params)
-            built = assemblymod.build(patched, quality=quality, cache=cache)
-            return {"ok": True, "metrics": _assembly_metrics(built)}
-        except AttaError as exc:
-            return {"ok": False, "metrics": {}, "error": exc.to_dict()}
-        except Exception as exc:  # noqa: BLE001
-            return {
-                "ok": False,
-                "metrics": {},
-                "error": {
-                    "code": "assembly_build_failed",
-                    "message": f"{type(exc).__name__}: {exc}",
-                },
-            }
+    evaluate = partial(_evaluate_assembly, spec=spec_obj, quality=quality, cache=cache)
 
     budget = int(max_evaluations) if max_evaluations else max(48, min(200, 10 * count))
     eff_strategy = _effective_strategy(
         strategy, pareto=pareto, solve_flag=solve_flag, targets=tgt or None
     )
     if eff_strategy == "lhs" and not tgt and not objective and not cons and not algebraic_constraints:
-        candidates = _sample_lhs_candidates(evaluate, variables, count, seed)
+        candidates = _sample_lhs_candidates(evaluate, variables, count, seed, workers)
         ok_rows = [c for c in candidates if c.get("ok")]
         return jsonable({
             "status": "ok" if ok_rows else "failed",
@@ -745,6 +757,7 @@ def _assembly_variant(
         })
     report = solvemod.solve(
         evaluate,
+        workers=workers,
         variables=variables,
         targets=tgt or None,
         constraints=cons,
@@ -907,6 +920,32 @@ def _graph_variables(
     return variables
 
 
+def _evaluate_graph(params, *, graph, wall, curvature, channels):
+    from atta import features, metrology
+
+    merged = dict(graph.get("params") or {})
+    merged.update(params)
+    try:
+        mesh = features.evaluate(
+            graph.get("features") or [], params=merged, units=graph.get("units") or "mm",
+            output=graph.get("output"), vars=graph.get("vars"), macros=graph.get("macros"),
+        )
+        metrics = metrology.measure(mesh, wall=wall, dihedral=True, curvature=curvature)
+        metrics["bbox_mm"] = metrology.bbox_mm(mesh)
+        if channels:
+            importlib.import_module("atta.modules.perception")
+            perc = importlib.import_module("atta.perception")
+            metrics["perception"] = perc.perceive(
+                mesh, views=("front",), res=40, channels=channels
+            )
+        return {"ok": True, "metrics": metrics}
+    except AttaError as exc:
+        return {"ok": False, "metrics": {}, "error": exc.to_dict()}
+    except Exception as exc:
+        return {"ok": False, "metrics": {}, "error": {
+            "code": "graph_build_failed", "message": f"{type(exc).__name__}: {exc}"}}
+
+
 def _graph_variant(
     base_rec: dict[str, Any] | None,
     spec_obj: dict[str, Any],
@@ -927,9 +966,10 @@ def _graph_variant(
     fixed: Any = None,
     solve_flag: bool = True,
     algebraic_constraints: list[str] | None = None,
+    workers: int | None = None,
 ) -> dict[str, Any]:
     """First-class blank-slate parametric graph solver."""
-    from atta import features, metrology, solve as solvemod, spec as specmod
+    from atta import solve as solvemod, spec as specmod
     from atta.core import kernel
 
     t0 = time.perf_counter()
@@ -953,35 +993,8 @@ def _graph_variant(
     for v in variables:
         init.setdefault(v["name"], v["initial"])
 
-    def evaluate(params: dict[str, Any]) -> dict[str, Any]:
-        merged_p = dict(base_params)
-        merged_p.update(params)
-        try:
-            mesh = features.evaluate(
-                graph_model.get("features") or [],
-                params=merged_p,
-                units=graph_model.get("units") or "mm",
-                output=graph_model.get("output"),
-                vars=graph_model.get("vars"),
-                macros=graph_model.get("macros"),
-            )
-            m = metrology.measure(mesh, wall=need_wall, dihedral=True, curvature=need_curv)
-            m["bbox_mm"] = metrology.bbox_mm(mesh)
-            if perc_channels:
-                importlib.import_module("atta.modules.perception")
-                perc = importlib.import_module("atta.perception")
-                m["perception"] = perc.perceive(
-                    mesh, views=("front",), res=40, channels=perc_channels
-                )
-            return {"ok": True, "metrics": m}
-        except AttaError as exc:
-            return {"ok": False, "metrics": {}, "error": exc.to_dict()}
-        except Exception as exc:  # noqa: BLE001
-            return {
-                "ok": False,
-                "metrics": {},
-                "error": {"code": "graph_build_failed", "message": f"{type(exc).__name__}: {exc}"},
-            }
+    evaluate = partial(_evaluate_graph, graph=graph_model, wall=need_wall,
+                       curvature=need_curv, channels=perc_channels)
 
     budget = int(max_evaluations) if max_evaluations else max(48, min(240, 12 * count))
     eff_strategy = _effective_strategy(
@@ -994,7 +1007,7 @@ def _graph_variant(
         and not cons
         and not algebraic_constraints
     ):
-        candidates = _sample_lhs_candidates(evaluate, variables, count, seed)
+        candidates = _sample_lhs_candidates(evaluate, variables, count, seed, workers)
         ok_rows = [c for c in candidates if c.get("ok")]
         return jsonable({
             "status": "ok" if ok_rows else "failed",
@@ -1013,6 +1026,7 @@ def _graph_variant(
         })
     report = solvemod.solve(
         evaluate,
+        workers=workers,
         variables=variables,
         targets=targets,
         constraints=cons or None,
@@ -1096,6 +1110,7 @@ def variant(
     solve: bool = False,
     spec: dict[str, Any] | None = None,
     algebraic_constraints: list[str] | None = None,
+    workers: int | None = None,
 ) -> dict[str, Any]:
     """Explore or inversely solve parametric graphs, assemblies, or recipes."""
     t0 = time.perf_counter()
@@ -1123,6 +1138,7 @@ def variant(
                 fixed=fixed,
                 solve_flag=solve,
                 algebraic_constraints=algebraic_constraints,
+                workers=workers,
             )
         if spec_kind == "assembly":
             return _assembly_variant(
@@ -1143,6 +1159,7 @@ def variant(
                 fixed=fixed,
                 solve_flag=solve,
                 algebraic_constraints=algebraic_constraints,
+                workers=workers,
             )
         if spec_kind == "recipe":
             m_doc = spec.get("model") or {}
@@ -1174,6 +1191,7 @@ def variant(
                 fixed=fixed,
                 solve_flag=solve,
                 algebraic_constraints=algebraic_constraints,
+                workers=workers,
             )
         if base_rec.get("kind") == "graph":
             return _graph_variant(
@@ -1195,6 +1213,7 @@ def variant(
                 fixed=fixed,
                 solve_flag=solve,
                 algebraic_constraints=algebraic_constraints,
+                workers=workers,
             )
         recipe = recipe or base_rec.get("recipe")
 
@@ -1226,6 +1245,7 @@ def variant(
             free=free,
             fixed=fixed,
             algebraic_constraints=algebraic_constraints,
+            workers=workers,
         )
 
     from atta import recipes, state
@@ -1321,6 +1341,7 @@ def solve(
     fixed: Any = None,
     spec: dict[str, Any] | None = None,
     algebraic_constraints: list[str] | None = None,
+    workers: int | None = None,
 ) -> dict[str, Any]:
     """Inverse-solve parameters to satisfy metric targets and constraints."""
     return variant(
@@ -1343,10 +1364,11 @@ def solve(
         solve=True,
         spec=spec,
         algebraic_constraints=algebraic_constraints,
+        workers=workers,
     )
 
 
-def dispatch(op: str | None, args: dict[str, Any]) -> dict[str, Any]:
+def dispatch(op: str | None, args: dict[str, Any], *, workers: int | None = None) -> dict[str, Any]:
     action = str(op or args.get("op") or "").strip().lower()
     solve_flag = bool(args.get("solve", False))
     pareto_flag = bool(args.get("pareto", False))
@@ -1403,4 +1425,5 @@ def dispatch(op: str | None, args: dict[str, Any]) -> dict[str, Any]:
         solve=solve_flag,
         spec=args.get("spec"),
         algebraic_constraints=args.get("algebraic_constraints"),
+        workers=args.get("workers") if workers is None else workers,
     )

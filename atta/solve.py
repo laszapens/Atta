@@ -30,7 +30,9 @@ caller's evaluator.  It never invents a metric.
 from __future__ import annotations
 
 import math
+import os
 import time
+from functools import partial
 from typing import Any, Callable, Iterable, Mapping
 
 import numpy as np
@@ -462,11 +464,109 @@ def _objective_rows(objective=None) -> list[dict]:
 
 # --------------------------------------------------------------------- engine
 
+def _worker_count(workers):
+    """Use the serial path by default, including for invalid environment values."""
+    if workers is None:
+        workers = os.environ.get("ATTA_WORKERS", 1)
+    try:
+        limit = os.cpu_count() or 1
+        if os.name == "nt":
+            limit = min(limit, 61)  # Windows ProcessPoolExecutor handle limit
+        return max(1, min(int(workers), limit))
+    except (TypeError, ValueError, OverflowError):
+        return 1
+
+
+def _init_worker(function):
+    # The pool belongs to one solve. Transfer its (possibly large) graph once
+    # per process, keeping geometry caches private to each worker.
+    global _worker_function
+    _worker_function = function
+
+
+def _worker_call(item):
+    return _worker_function(item)
+
+
+def _can_spawn(function):
+    import __main__
+    import multiprocessing as mp
+    import pickle
+
+    if mp.current_process().daemon:
+        return False
+    # A function in an interactive main module can appear picklable locally
+    # even though a fresh interpreter cannot import it by name.
+    script = getattr(__main__, "__file__", None)
+    if script and str(script).startswith("<"):
+        return False
+    target = function
+    while isinstance(target, partial):
+        target = target.args[0] if target.func is _try_evaluate else target.func
+    if not script and getattr(target, "__module__", None) == "__main__":
+        return False
+    try:
+        pickle.dumps(function)
+    except Exception:  # User-defined state serialization can raise arbitrary errors.
+        return False
+    return True
+
+
+class _ProcessBatches:
+    """Ordered spawn map, opened lazily and shared across NSGA-II generations."""
+
+    def __init__(self, function, workers):
+        self.function = function
+        self.workers = _worker_count(workers)
+        self.pool = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self.pool is not None:
+            self.pool.shutdown(wait=True, cancel_futures=True)
+            self.pool = None
+
+    def map(self, items):
+        if self.workers > 1 and len(items) > 1:
+            import multiprocessing as mp
+            import pickle
+            from concurrent.futures import ProcessPoolExecutor
+
+            if self.pool is None and not _can_spawn(self.function):
+                self.workers = 1
+                return map(self.function, items)
+            try:
+                if self.pool is None:
+                    self.pool = ProcessPoolExecutor(
+                        max_workers=min(self.workers, len(items)), mp_context=mp.get_context("spawn"),
+                        initializer=_init_worker, initargs=(self.function,))
+                chunk = max(1, len(items) // (4 * self.workers))
+                return list(self.pool.map(_worker_call, items, chunksize=chunk))
+            except (pickle.PickleError, TypeError, AttributeError, OSError, RuntimeError):
+                # Local callbacks, untransportable results or unavailable process
+                # resources. No rows have been scored or charged to the budget yet.
+                self.workers = 1
+        # Advance local evaluators a row at a time. A custom callback may
+        # reuse one mutable result buffer across consecutive evaluations.
+        return map(self.function, items)
+
+
+def _try_evaluate(evaluate, params):
+    try:
+        return evaluate(dict(params))
+    except Exception as exc:  # A failed geometry build is solver data.
+        return {"ok": False, "error": {"code": "evaluate_failed",
+                                       "message": "%s: %s" % (type(exc).__name__, exc)}}
+
+
 class _Problem:
     def __init__(self, evaluate: Callable[[dict], dict], variables: list[dict],
                  targets: list[dict], objectives: list[dict], *,
-                 max_evaluations: int, seed: int, trace: bool = False):
+                 max_evaluations: int, seed: int, trace: bool = False, workers: int | None = None):
         self.evaluate = evaluate
+        self.workers = _worker_count(workers)
         self.vars = variables
         self.targets = targets
         self.objectives = objectives
@@ -504,7 +604,37 @@ class _Problem:
         return tuple(out)
 
     # -- evaluation --------------------------------------------------------
-    def run(self, params: dict) -> dict:
+    def batches(self):
+        return _ProcessBatches(partial(_try_evaluate, self.evaluate), self.workers)
+
+    def batch(self, points, pool, *, stop_at_budget=False):
+        """Submit first occurrences in budget order. Replay all cache accounting,
+        scoring and tie breaking in exactly the same order as serial evaluation.
+        """
+        results = None
+        remaining = self.max_evaluations - self.n_eval
+        if pool.workers > 1 and remaining > 1 and len(points) > 1:
+            pending = {}
+            for params in points:
+                key = self.key(params)
+                if key not in self.cache:
+                    pending.setdefault(key, params)
+                    if len(pending) == remaining:
+                        break
+            if len(pending) > 1:
+                results = iter(pool.map(list(pending.values())))
+        rows = []
+        for params in points:
+            if stop_at_budget and self.n_eval >= self.max_evaluations:
+                break
+            rows.append(self.run(params, results=results))
+        return rows
+
+    def sample(self, n):
+        with self.batches() as pool:
+            return self.batch(self.lhs(n), pool)
+
+    def run(self, params: dict, *, results=None) -> dict:
         key = self.key(params)
         if key in self.cache:
             self.n_cache += 1
@@ -517,11 +647,7 @@ class _Problem:
                 "violation": 1e12, "feasible": False, "budget": True}
         self.n_eval += 1
         row: dict[str, Any]
-        try:
-            raw = self.evaluate(dict(params))
-        except Exception as exc:  # noqa: BLE001 - a failed build is a value
-            raw = {"ok": False, "error": {"code": "evaluate_failed",
-                                          "message": "%s: %s" % (type(exc).__name__, exc)}}
+        raw = next(results) if results is not None else _try_evaluate(self.evaluate, params)
         if not isinstance(raw, Mapping):
             raw = {"ok": False, "error": {"code": "bad_evaluate_result",
                                           "message": "evaluator returned %r" % (raw,)}}
@@ -1564,13 +1690,18 @@ def _rbf_surrogate_search(prob: _Problem, *, n_rounds: int = 16,
 
 def _nsga2_pareto(prob: _Problem, *, pop_size: int = 16, generations: int = 6) -> list[dict]:
     """True NSGA-II evolutionary multi-objective search (fast non-dominated sorting + crowding distance)."""
+    with prob.batches() as pool:
+        return _evolve_population(prob, pop_size, generations, pool)
+
+
+def _evolve_population(prob, pop_size, generations, pool):
     d = len(prob.vars)
     if d == 0 or not prob.objectives:
         return []
     rng = np.random.default_rng(prob.seed + 9187)
     pop_n = max(6, min(int(pop_size), max(6, prob.max_evaluations // 3)))
     pop_u = np.array([[prob._u(p, v) for v in prob.vars] for p in prob.lhs(pop_n)], dtype=np.float64)
-    pop_rows = [prob.run(prob.params(u)) for u in pop_u]
+    pop_rows = prob.batch([prob.params(u) for u in pop_u], pool)
 
     pop_values = _objective_matrix(pop_rows, prob.objectives)
 
@@ -1632,10 +1763,7 @@ def _nsga2_pareto(prob: _Problem, *, pop_size: int = 16, generations: int = 6) -
             return i if crowd_of[i] >= crowd_of[j] else j
 
         off_u = []
-        off_rows = []
         for _ in range(pop_n):
-            if prob.n_eval >= prob.max_evaluations:
-                break
             p1, p2 = pop_u[tournament()], pop_u[tournament()]
             # SBX-like blend crossover + polynomial mutation
             alpha = rng.uniform(-0.15, 1.15, size=d)
@@ -1643,11 +1771,11 @@ def _nsga2_pareto(prob: _Problem, *, pop_size: int = 16, generations: int = 6) -
             mut_mask = rng.random(d) < max(0.2, 1.0 / d)
             child[mut_mask] = np.clip(child[mut_mask] + rng.normal(0.0, 0.12, size=int(mut_mask.sum())), 0.0, 1.0)
             off_u.append(child)
-            off_rows.append(prob.run(prob.params(child)))
+        off_rows = prob.batch([prob.params(u) for u in off_u], pool, stop_at_budget=True)
         if not off_rows:
             break
 
-        comb_u = np.vstack([pop_u, np.asarray(off_u, dtype=np.float64)])
+        comb_u = np.vstack([pop_u, np.asarray(off_u[:len(off_rows)], dtype=np.float64)])
         comb_rows = pop_rows + off_rows
         comb_values = np.vstack([pop_values, _objective_matrix(off_rows, prob.objectives)])
         comb_fronts = fast_nondominated_sort(comb_rows, comb_values)
@@ -1731,10 +1859,13 @@ def solve(evaluate: Callable[[dict], dict],
           tolerance: float = 1e-6,
           initial: Mapping[str, Any] | None = None,
           sensitivity: bool = True,
-          trace: bool = False) -> dict:
+          trace: bool = False,
+          workers: int | None = None) -> dict:
     """Solve for parameters that meet metric targets and objectives.
 
     ``evaluate(params)`` must return ``{"ok": bool, "metrics": {...}}``.
+    ``workers`` defaults to ATTA_WORKERS or one. Independent candidate batches
+    can run in spawned processes. Local callbacks and dependent steps run here.
 
     Strategies (Atta 1.3.1beta monster solver):
     * ``auto`` / ``hybrid``: Algebraic pre-solve + LHS + adaptive RBF surrogate +
@@ -1766,7 +1897,7 @@ def solve(evaluate: Callable[[dict], dict],
     reserve = max(12, min(48, full_budget // 4)) if do_polish else 0
     prob = _Problem(evaluate, vars_, tgt, objs,
                     max_evaluations=min(search_budget, max(1, search_budget - reserve)),
-                    seed=seed, trace=trace)
+                    seed=seed, trace=trace, workers=workers)
 
     # Optional fast algebraic warm-start before touching 3D builds
     alg_warmstart = None
@@ -1801,7 +1932,7 @@ def solve(evaluate: Callable[[dict], dict],
 
     if strategy in {"auto", "hybrid", "lhs", "sample"}:
         n = max(2, int(count))
-        candidates = [prob.run(p) for p in prob.lhs(n)]
+        candidates = prob.sample(n)
         if start:
             candidates.append(prob.run(start))
         if strategy in {"lhs", "sample"}:
@@ -1835,19 +1966,19 @@ def solve(evaluate: Callable[[dict], dict],
                 candidates.append(prob.compass(p, budget=allocation))
     elif strategy in {"surrogate", "rbf", "bayesian"}:
         n_init = max(len(vars_) + 3, min(int(count), max(6, prob.max_evaluations // 3)))
-        candidates = [prob.run(p) for p in prob.lhs(n_init)]
+        candidates = prob.sample(n_init)
         if start:
             candidates.append(prob.run(start))
         _rbf_surrogate_search(prob, n_rounds=max(6, prob.max_evaluations - prob.n_eval))
         used = "rbf-surrogate"
     elif strategy in {"compass", "pattern", "hooke", "hooke-jeeves"}:
-        candidates = [prob.run(p) for p in prob.lhs(max(2, int(count)))]
+        candidates = prob.sample(max(2, int(count)))
         start_row = prob.best()
         if start_row:
             candidates.append(prob.compass(start_row["params"]))
         used = "compass"
     elif strategy in {"nelder", "nelder-mead", "simplex"}:
-        candidates = [prob.run(p) for p in prob.lhs(max(2, min(int(count), 8)))]
+        candidates = prob.sample(max(2, min(int(count), 8)))
         start_row = prob.best() or prob.run(prob.params(np.full(len(vars_), 0.5)))
         candidates.append(_nelder_mead(prob, start_row["params"],
                                        maxiter=max(20, prob.max_evaluations // 2)))
@@ -1858,7 +1989,7 @@ def solve(evaluate: Callable[[dict], dict],
         candidates.append(prob.compass(best["params"])) if prob.n_eval < prob.max_evaluations else None
         used = "differential-evolution"
     elif strategy == "slsqp":
-        candidates = [prob.run(p) for p in prob.lhs(max(2, min(int(count), 8)))]
+        candidates = prob.sample(max(2, min(int(count), 8)))
         if start:
             candidates.append(prob.run(start))
         start_row = prob.best()
@@ -1866,7 +1997,7 @@ def solve(evaluate: Callable[[dict], dict],
             candidates.append(_slsqp_polish(prob, start_row["params"], maxiter=max(15, prob.max_evaluations // 2)))
         used = "slsqp"
     elif strategy == "cobyla":
-        candidates = [prob.run(p) for p in prob.lhs(max(2, min(int(count), 8)))]
+        candidates = prob.sample(max(2, min(int(count), 8)))
         if start:
             candidates.append(prob.run(start))
         start_row = prob.best()
@@ -1874,7 +2005,7 @@ def solve(evaluate: Callable[[dict], dict],
             candidates.append(_cobyla_polish(prob, start_row["params"], maxiter=max(20, prob.max_evaluations)))
         used = "cobyla"
     elif strategy in {"local", "least-squares", "lm"}:
-        candidates = [prob.run(p) for p in prob.lhs(max(2, min(int(count), 8)))]
+        candidates = prob.sample(max(2, min(int(count), 8)))
         start_row = prob.best()
         if start_row:
             candidates.append(_local_polish(prob, start_row["params"],
@@ -1887,7 +2018,7 @@ def solve(evaluate: Callable[[dict], dict],
             candidates = _nsga2_pareto(prob, pop_size=pop_n, generations=gens)
             used = "nsga2+pareto"
         else:
-            candidates = [prob.run(p) for p in prob.lhs(max(4, int(count)))]
+            candidates = prob.sample(max(4, int(count)))
             used = "lhs+pareto"
     else:
         raise ValueError("unknown strategy %r; use auto|hybrid|surrogate|lhs|compass|"
