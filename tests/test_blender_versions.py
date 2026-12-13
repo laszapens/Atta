@@ -61,11 +61,20 @@ def test_blender_version_is_parsed_and_cached():
     assert again == info
 
 
-def test_blender_versions_supported_are_declared():
-    """`supported` must be derived from a real floor, not hardcoded to True."""
-    text = (REPO / "atta" / "engine.py").read_text(encoding="utf-8")
-    assert "(3, 6)" in text, (
-        "doctor should express a minimum supported Blender version")
+@pytest.mark.parametrize("version, supported", [
+    ((3, 5, 9), False), ((3, 6, 0), True), ((4, 1, 0), True), ((5, 0, 0), True),
+])
+def test_blender_versions_supported_are_declared(monkeypatch, version, supported):
+    """Probe the version boundary through the optional studio module."""
+    from atta.modules import blender_studio
+    rt = blender_studio._bl_rt()
+    monkeypatch.setattr(rt, "find_blender", lambda: "blender")
+    monkeypatch.setattr(rt, "blender_version", lambda path: {
+        "version_tuple": list(version), "version": ".".join(map(str, version))})
+    status = blender_studio.status()
+    assert status["available"] and not status["required"]
+    assert status["version_tuple"] == list(version)
+    assert status["supported"] is supported
 
 
 # --------------------------------------------------------- render engine

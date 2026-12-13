@@ -1033,10 +1033,10 @@ def _uv_box_world(mesh, tile_mm: float, rotation_deg: float, offset) -> dict:
     # Basis per axis, chosen so u x v == the face normal.
     u = np.zeros(len(pos))
     v = np.zeros(len(pos))
-    for ax, (ui, vi, flip) in {
-            0: (1, 2, "u"),        # n=+X: u=Y, v=Z   (Y x Z = X)
-            1: (2, 0, "u"),        # n=+Y: u=Z, v=X   (Z x X = Y)
-            2: (0, 1, "u"),        # n=+Z: u=X, v=Y   (X x Y = Z)
+    for ax, (ui, vi) in {
+            0: (1, 2),        # n=+X: u=Y, v=Z   (Y x Z = X)
+            1: (2, 0),        # n=+Y: u=Z, v=X   (Z x X = Y)
+            2: (0, 1),        # n=+Z: u=X, v=Y   (X x Y = Z)
     }.items():
         mask = loop_axis == ax
         if not mask.any():
@@ -1297,7 +1297,8 @@ def _uv_island_count(mesh) -> dict:
     labels = np.arange(corner_id.max() + 1, dtype=np.int64)
     converged = False
     passes = 0
-    for passes in range(1, 129):
+    for _ in range(128):
+        passes += 1
         before = labels.copy()
         np.minimum.at(labels, a, labels[b])
         np.minimum.at(labels, b, labels[a])
@@ -4070,12 +4071,12 @@ def _evaluate_freeze_ports(verts: np.ndarray,
         ax_norm = float(np.linalg.norm(axis))
         axis = axis / ax_norm if ax_norm > 1e-12 else np.array(
             [0.0, 0.0, 1.0], dtype=np.float64)
-        radius = max(0.0, float(port.get("radius") or 0.0))
-        height = max(0.0, float(port.get("height") or 0.0))
+        radius = max(0.0, float(port.get("radius", 0.005)))
+        height = max(0.0, float(port.get("height", radius * 2.0)))
         falloff_raw = port.get("falloff")
         falloff = (max(0.0, float(falloff_raw))
                    if falloff_raw is not None
-                   else max(0.001, 0.25 * radius))
+                   else max(0.002, 0.5 * radius))
         delta = verts - origin[None, :]
         t = delta @ axis
         perp = delta - t[:, None] * axis[None, :]
@@ -4092,6 +4093,44 @@ def _evaluate_freeze_ports(verts: np.ndarray,
     return np.clip(weights, 0.0, 1.0)
 
 
+def _support_port_lands(mesh, verts, orig_bvh, freeze_ports, pinned):
+    """Keep quads spanning a planar mounting land flat across the mask rim."""
+    loops = np.empty(len(mesh.loops), dtype=np.int32)
+    starts = np.empty(len(mesh.polygons), dtype=np.int32)
+    if not len(starts):
+        return
+    mesh.loops.foreach_get("vertex_index", loops)
+    mesh.polygons.foreach_get("loop_start", starts)
+    counts = np.diff(np.r_[starts, len(loops)])
+    for port in freeze_ports:
+        if not isinstance(port, dict):
+            continue
+        core = _evaluate_freeze_ports(verts, [port]) >= 0.99
+        if not core.any():
+            continue
+        # Nearest-surface projection alone can select a sidewall at a
+        # rounded rim. Only extend the plane if it exists on the input.
+        origin = Vector(port.get("origin") or (0, 0, 0))
+        axis = Vector(port.get("axis") or (0, 0, 1)).normalized()
+        radius = float(port.get("radius", 0.005))
+        half_height = 0.5 * float(port.get("height", radius * 2.0))
+        anchor, normal, _, distance = orig_bvh.find_nearest(origin)
+        if (anchor is None or distance > half_height
+                or abs(normal.dot(axis)) < 1.0 - 1e-6):
+            continue
+        touched = np.logical_or.reduceat(core[loops], starts)
+        ring = np.unique(loops[np.repeat(touched, counts)])
+        for vid in ring[~pinned[ring]]:
+            p = Vector(verts[vid])
+            if abs((p - origin).dot(axis)) > half_height:
+                continue
+            projected = p - normal * (p - anchor).dot(normal)
+            loc, face_normal, _, gap = orig_bvh.find_nearest(projected)
+            if (loc is not None and gap <= max(1e-9, radius * 1e-5)
+                    and face_normal.dot(normal) > 1.0 - 1e-6):
+                verts[vid] = loc
+
+
 def _snap_freeze_ports(obj, orig_bvh, freeze_ports: list | None, *,
                        write_vgroup: bool = True) -> np.ndarray:
     """Author ``atta_freeze_ports`` vertex group and snap weighted vertices."""
@@ -4104,6 +4143,19 @@ def _snap_freeze_ports(obj, orig_bvh, freeze_ports: list | None, *,
     verts = co.reshape(-1, 3).astype(np.float64)
     weights = _evaluate_freeze_ports(verts, freeze_ports)
 
+    if orig_bvh is not None and np.any(weights > 0.0):
+        pinned = weights >= 0.99
+        for vid in np.flatnonzero(weights > 0.0):
+            p = verts[vid]
+            loc, _, _, _ = orig_bvh.find_nearest(Vector(p))
+            if loc is not None:
+                w = 1.0 if pinned[vid] else float(weights[vid])
+                verts[vid] = (1.0 - w) * p + w * np.asarray(loc)
+        if write_vgroup:
+            _support_port_lands(mesh, verts, orig_bvh, freeze_ports, pinned)
+        mesh.vertices.foreach_set("co", verts.reshape(-1).astype(np.float32))
+        mesh.update()
+
     if write_vgroup and freeze_ports:
         vg = obj.vertex_groups.get("atta_freeze_ports")
         if vg is not None:
@@ -4112,17 +4164,6 @@ def _snap_freeze_ports(obj, orig_bvh, freeze_ports: list | None, *,
         for vid in np.flatnonzero(weights > 0.0):
             vg.add([int(vid)], float(weights[vid]), "REPLACE")
 
-    if orig_bvh is not None and np.any(weights > 0.0):
-        for vid in np.flatnonzero(weights > 0.0):
-            w = float(weights[vid])
-            p = verts[vid]
-            loc, _norm, _idx, _dist = orig_bvh.find_nearest(
-                Vector((float(p[0]), float(p[1]), float(p[2]))))
-            if loc is not None:
-                verts[vid] = (1.0 - w) * p + w * np.array(
-                    [loc.x, loc.y, loc.z], dtype=np.float64)
-        mesh.vertices.foreach_set("co", verts.reshape(-1).astype(np.float32))
-        mesh.update()
     return weights
 
 
@@ -4376,11 +4417,12 @@ def _refine_quad(job: Path, req: dict) -> dict:
     freeze_ports = list(freeze_ports or [])
 
     orig_bvh = None
-    if freeze_ports and len(orig_verts) > 0 and len(init_polys) > 0:
+    if freeze_ports and len(orig_verts) > 0 and len(orig_faces) > 0:
+        # Use the same triangulation as Atta's ruler, even for nonplanar quads.
         orig_bvh = BVHTree.FromPolygons(
             [tuple(float(x) for x in v) for v in orig_verts],
-            [tuple(int(i) for i in f) for f in init_polys],
-            all_triangles=False,
+            [tuple(int(i) for i in f) for f in orig_faces],
+            all_triangles=True,
         )
 
     degraded = []
@@ -4689,13 +4731,14 @@ def _handle(req: dict) -> dict:
     if op == "export":
         return _export(job, req)
     if op == "shoot":
-        return _shoot(job, req)
+        return {"ok": False, "error": "planned camera shots require Basid",
+                "fix": "use atta.look.shoot on an exported mesh or render_parts for studio views"}
     if op in ("bake", "bake_maps"):
         return _bake(job, req)
     if op == "refine_quad":
         return _refine_quad(job, req)
     return {"ok": False, "error": "unknown op %r" % (op,),
-            "fix": "use ping, render, render_parts, shoot, eval, export, bake, "
+            "fix": "use ping, render, render_parts, evaluate, export, bake, "
                    "refine_quad or shutdown"}
 
 

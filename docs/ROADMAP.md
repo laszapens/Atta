@@ -21,7 +21,9 @@ tell shipped capability from aspiration.
 | Local Seed Hub | strong (local) | `ATTA-SEED v1` content-addressed CAS store, dual-segment `AS1:...` DNA codec, bilingual BM25/codon/12-D shape similarity search, `$seed` macro composition, 52 bundled verified seeds (`seeds` module) |
 | Visual | strong | `native_numpy` zero-Blender diagnostics + per-part PBR materials (53) + optional `blender_studio` EEVEE/Cycles studio/catalog/dark/clay presets and Zone/CIELAB image analysis |
 
-## Phase 1 — foundation (`v1.2.x`, done)
+The [kernel workflow](../.github/workflows/kernel.yml) discovers all of `tests/` on Ubuntu with Python 3.10, 3.12 and 3.13, and on Windows with 3.12. The 3.10 job omits optional CAD dependencies. Blender integration tests run when the executable is available. The DSH bridge uses the same four core names and dispatches optional operations through `atta_module(action="call")`.
+
+## Phase 1 — historical foundation (`v1.2.x`)
 
 Shipped the core spec-driven NumPy kernel, three-state verification gate,
 46 curated parametric recipes across 11/12 categories, 56+ feature ops, ASCII
@@ -61,10 +63,10 @@ benches (generic Spec v3 feature graph — shipped recipes never called; op cove
 
 <!-- SHAPE-COVERAGE-TABLE:END -->
 
-All **12/12** corpus categories now clear their substantive targets (`639`
+At that release **12/12** corpus categories cleared their substantive targets (`639`
 substantive / `680` accepted / `692` total records across `304` families), and
-all **11/11** targeted recipe categories ship at least 3 recipes passing
-`safe`/`nominal`/`hero` in CI (`tests/test_preset_matrix.py`). `material_finish`
+all **11/11** targeted recipe categories shipped at least 3 recipes passing
+`safe`/`nominal`/`hero` in the historical preset matrix. `material_finish`
 deliberately has no family (`target_families: 0`). The remaining misses on the
 held-out benches (`3/160` on `v2`, `12/116` on blind `v2_fresh`) are documented
 in [`SHAPE_COVERAGE.md`](SHAPE_COVERAGE.md) — chiefly exact through-hole counts,
@@ -73,10 +75,10 @@ inferred from an op list alone.
 
 ### Perception layer (done)
 
-`atta_describe(perceive=true)` / `python3 -m atta perceive` returns a text and
-ASCII viewfinder in 0.1–0.3 s without Blender: low-resolution silhouettes,
-Z-sections, shape traits, construction trace and silhouette diff. This removes
-the render round-trip from the shape-iteration loop. `verify` remains the gate.
+Use `atta_module(action="call", module="perception", op="perceive", args=...)`
+or the enabled `atta_perceive` tool for ASCII silhouettes, sections and shape
+traits. `trace` and `compare` explain construction and differences. `atta_inspect`
+provides the geometry verdict.
 
 ## Phase 2 — assembly + solver (`v1.2.x` → `v1.3.1beta`, done)
 
@@ -89,7 +91,7 @@ the render round-trip from the shape-iteration loop. `verify` remains the gate.
    `resolve_collisions`).
 
 2. **Parameter solving (done; expanded in `v1.3.1beta`).**
-   `atta_variant` supports blank-slate `kind="graph"`, assemblies (`part.param`),
+   The `solver` module (`atta_solve`) supports blank-slate `kind="graph"`, assemblies (`part.param`),
    and perceptual metrics using algebraic pre-solving, adaptive RBF surrogates,
    LHS, compass, Nelder-Mead, differential evolution, constrained SLSQP/COBYLA,
    LM, and true NSGA-II Pareto + knee extraction.
@@ -158,24 +160,13 @@ the render round-trip from the shape-iteration loop. `verify` remains the gate.
 11. **Exact BVH, Lie Kinematics, Dual Contouring, Interval/OpenVDB SDF & Merkle DAG (`WP1–WP10`).**
     Replaced nested loops and finite-difference bottlenecks across 8 new internal kernel modules (`bvh`, `_mate_math`, `_constraint_graph`, `_polygons`, `_intrinsic`, `_raster`, `_remesh`, `_interval`) with exact pure-NumPy SAH BVH + Barill winding, analytical sparse CSR SE(3) & 2D sketch solvers, Schaefer–Ju–Warren Manifold Dual Contouring + Schur-KKT TPMS + HalfspaceIntersection, conservative interval-arithmetic octree pruning + Russo–Smereka Eikonal & morphological SDF ops, Vector Heat DEM + lock-free `uint64` z-buffer, Garland–Heckbert QEM/Liepa repair, BVH industrial DFM + `structural` section audit, bounded Merkle DAG cache, and $O(F)$ B-Rep history/selectors. See [RELEASE-1.3.6beta.md](RELEASE-1.3.6beta.md).
 
-## Next — scale, polish & ecosystem
+## Next steps
 
-9. **Performance & caching.**
-   Geometry cache by canonical geometry hash, parallel variants in worker
-   processes, optional GPU render, and a warm worker pool to keep iterative
-   loops sub-100 ms.
-10. **Materials and finish receipts.**
-    Thumbnails, material previews, and a finish diff between draft and final.
-11. **Project workspaces & export bundles.**
-    Per-project `ATTA_HOME`, model listing, cleanup, and self-contained export
-    bundles (spec + receipt + manifest).
-12. **Host matrix conformance.**
-    Installers and smoke checks cover Antigravity, ZCode, DSH plugin,
-    Claude/Cursor MCP, and HTTP; add live cross-host conformance tests running
-    the 15-tool script across MCP, DSH, and HTTP.
-13. **Seed ecosystem (deferred until local protocol settles).**
-    Optional signed/federated seed sharing on top of the local `ATTA-SEED v1`
-    gate without sacrificing zero-RCE declarative purity.
+1. **Performance and caching.** Measure reuse of the Merkle DAG cache across processes and evaluate warm workers for repeated solves.
+2. **Materials and finish receipts.** Compare draft and final appearance with material thumbnails and finish differences.
+3. **Project workspaces and export bundles.** Package the spec, receipt and manifest from the existing per-project `ATTA_HOME` together.
+4. **Host compatibility.** Exercise the same four-tool build, inspection and delivery sequence in live MCP, DSH and HTTP hosts. Compare lazy module calls with direct tools where profiles support them.
+5. **Seed sharing.** Explore optional signed sharing once the local `ATTA-SEED v1` protocol settles. Preserve declarative validation and the seed gate.
 
 ## Non-goals
 

@@ -1,38 +1,41 @@
-# Look pipeline: basid
+# Geometry and basid in Atta v1.3.6beta (`gauss-core`)
 
-Atta owns geometry. **basid** owns what the geometry looks like: verified PBR
-texture sets, planned cameras and measured framing, textured renders, and
-textured GLB export. It is a separate MIT-licensed package and MCP server; Atta
-does not vendor it and adds no runtime dependency on it.
+Atta builds geometry, checks dimensions and exports files. **basid** is a separate
+package and MCP server for texture sets, planned cameras, measured framing,
+rendering and textured GLB delivery. Atta can complete its core workflow
+without basid or Blender.
 
-```bash
-# one-time, outside Atta
-pip install -e /path/to/basid      # or install from its repository
-```
+## File handoff
+
+1. Build a Spec v3 graph or assembly with `atta_model`. Inspect its `model_id`
+   with `atta_inspect(verify=true)` and keep the geometry receipt. Use
+   `preview=true` for optional native diagnostic PNGs.
+2. Run `atta_deliver(model_id=..., formats=["glb"])`. Check `status`, then use
+   the GLB path from `files[]`. Keep the source manifest with the original GLB.
+3. Plan cameras, shoot and texture the exported file with basid. Save its output
+   separately. Framing and texture receipts cover visual quality. The geometry
+   verdict remains in `atta_inspect`.
+4. For Atta's optional Blender renderer, use
+   `atta_module(action="call", module="blender_studio", op="render", args=...)`.
+   This module is independent of the basid bridge.
+
+## Optional Python bridge
+
+Install basid in the interpreter used for look development, for example with
+`python -m pip install -e /path/to/basid`. Substitute an exported file and a
+texture identifier from the basid library.
 
 ```python
 from atta import look
 
-look.available()                                     # False when basid is absent
-look.doctor()                                        # Blender / texture library / backend
-look.plan(mesh="model.glb", kit="product_hero")      # numeric cameras, no render
-look.shoot("model.glb", texture="tex_ab12cd34", kit="product_hero")
-look.deliver("model.glb", "tex_ab12cd34", out="out/model.glb")
+if look.available():
+    look.doctor()
+    look.plan(mesh="model.glb", kit="product_hero")
+    look.shoot("model.glb", texture="tex_ab12cd34", kit="product_hero")
+    look.deliver("model.glb", "tex_ab12cd34", out="out/textured.glb")
 ```
 
-The bridge is lazy. A missing or incompatible basid raises `AttaError` with
-`code="look_unavailable"` or `look_incompatible` and a `fix`; it never breaks
-`import atta` or the geometry tools. basid also ships its own MCP tool, so an
-agent can call it directly instead of going through Atta.
-
-## File handoff
-
-1. Build, verify and export geometry with Atta (`atta_deliver --formats glb`).
-2. Plan, shoot and texture that GLB with basid.
-3. If you want Atta's own preview/deliver to use a basid texture set, pass
-   `texture_set` in the material spec. Atta resolves the frozen
-   `atta.texture/v1` layout and can use its scalar or image-based material path;
-   it no longer creates texture sets itself.
-
-Geometry acceptance stays with `atta_verify`. Framing receipts and texture
-verdicts are basid's evidence; a good photograph is not a geometry proof.
+`atta.look` imports basid on demand. A missing installation raises
+`AttaError` with code `look_unavailable` on calls that require it. An
+incompatible API reports `look_incompatible`. Follow the returned `fix`
+and keep the geometry receipt with the source revision.

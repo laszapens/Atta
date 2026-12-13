@@ -3,7 +3,8 @@
 
 No checkout, plugin configuration or external assets are modified. Baseline
 modules are read with git show; their unchanged dependencies use this checkout.
-Peak RSS includes imports and verification. Timings exclude input construction
+RSS includes imports and verification. Windows reports a current RSS sample
+via psutil when available. Timings exclude input construction
 and final fact/hash calculation; they are single-run observations, not CI gates.
 """
 from __future__ import annotations
@@ -14,20 +15,36 @@ import json
 import os
 from pathlib import Path
 import platform
-import resource
 import subprocess
 import sys
 import time
 import types
 
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None
+
+LIMIT_AS = os.name != "nt" and hasattr(resource, "RLIMIT_AS")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 CASES = ("field_sphere", "field_shell", "field_elongated", "field_dense",
          "smooth", "decimate", "decimate_million", "measurement")
 
 
+def rss_mib():
+    if resource is not None:
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return peak / (1024 ** 2 if sys.platform == "darwin" else 1024), "peak"
+    try:
+        import psutil
+    except ImportError:
+        return None, "unavailable"
+    return psutil.Process().memory_info().rss / (1024 ** 2), "current"
+
+
 def baseline_module(path, ref):
-    source = subprocess.check_output(["git", "show", f"{ref}:{path}"], cwd=ROOT, text=True)
+    source = subprocess.check_output(["git", "show", f"{ref}:{path}"], cwd=ROOT, encoding="utf-8")
     # Family modules also register recipes at import time. The benchmark only
     # needs their pure kernel helper; loading decorators would collide with the
     # current registry and would make a baseline measurement non-reproducible.
@@ -48,8 +65,9 @@ def worker(case, implementation, ref):
     from atta.primitives import box, sphere
 
     # BLAS thread limits are set before interpreter startup by the parent.
-    memory_limit = 4 * 1024 ** 3
-    resource.setrlimit(resource.RLIMIT_AS, (memory_limit, memory_limit))
+    if LIMIT_AS:
+        memory_limit = 4 * 1024 ** 3
+        resource.setrlimit(resource.RLIMIT_AS, (memory_limit, memory_limit))
     legacy = implementation == "baseline"
     details = {}
     if case.startswith("field_"):
@@ -111,9 +129,11 @@ def worker(case, implementation, ref):
     else:
         raise ValueError(case)
     topology = result.topology()
+    rss, kind = rss_mib()
     return {
         "status": "ok", "seconds": elapsed,
-        "peak_rss_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024,
+        "rss_mib": rss, "rss_kind": kind,
+        "peak_rss_mib": rss if kind == "peak" else None,
         "faces": len(result.faces), "verts": len(result.verts),
         "mesh_hash": result.hash(), "topology": topology,
         "volume_m3": result.volume(), **details,
@@ -136,11 +156,11 @@ def main():
     report = {
         "schema": "atta.kernel-benchmark/v1", "baseline": args.baseline,
         "current_head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
-        "working_tree_changes": subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).splitlines(),
+        "working_tree_changes": subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, encoding="utf-8").splitlines(),
         "python": platform.python_version(), "platform": platform.platform(),
         "dependencies": {name: importlib.metadata.version(name) for name in ("numpy", "scipy", "manifold3d")},
         "protocol": {
-            "repetitions": 1, "threads": 1, "address_space_limit_gib": 4,
+            "repetitions": 1, "threads": 1, "address_space_limit_gib": 4 if LIMIT_AS else None,
             "rss_includes_imports_and_fact_calculation": True,
             "baseline_modules_share_unchanged_dependencies": True,
             "face_target_best_effort": True,
@@ -171,7 +191,7 @@ def main():
             pair["same_hash"] = pair["baseline"]["mesh_hash"] == pair["current"]["mesh_hash"]
         report["cases"][case] = pair
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"Report: {args.out}")
 
 

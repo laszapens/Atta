@@ -3,7 +3,7 @@
 Atta 1.3.6beta (`gauss-core`) 的 DSH 插件（零 Blender 模块化内核）。插件本身不包含几何内核，只是把 Atta 的工具接口
 包装成 DSH 工具（`atta_*`），所有几何计算都交给 Atta 引擎：
 
-- recipe / Spec v3 / feature graph -> numpy/manifold3d geometry -> 原生导出（GLB/3MF/STL/OBJ/STEP/DXF/SVG）或可选 `blender_studio`
+- Spec v3 的 `graph` 或 `assembly` 建模。内核没有内置配方，可通过 `seeds` 搜索 52 个本地种子。原生导出和诊断图无需 Blender。
 - 结构事实：bbox、体积、质心、拓扑、壁厚、曲率、ray/silhouette/section/clearance 探针与原生 `native_numpy` 多视图诊断图
 - 三态 verify（`pass | degraded | fail`）+ receipt + `issues[].fix`
 - 7 个按需懒加载乐高模块：`assembly`、`solver`、`sculpt`、`perception`、`seeds`、`design`、`blender_studio`
@@ -37,7 +37,7 @@ python3 -m atta.agent.install dsh --create   # 写 profile 的 dependency + bund
 # 或：dsh plugin add /path/to/Atta/plugin
 # 或：dsh plugin add https://github.com/laszapens/Atta.git     <- 仓库根，不是 plugin/
 
-# 3) 重启 DSH，然后先调 atta_doctor
+# 3) 重启 DSH，调用 atta_module(action="doctor")
 ```
 
 > **Git 地址填仓库根。** DSH 判定"是不是插件"看的是**装进来的那个包**的
@@ -49,7 +49,7 @@ python3 -m atta.agent.install dsh --create   # 写 profile 的 dependency + bund
 
 ## 排障：工具不见了
 
-先调 `atta_plugin_status`。它一定在（除非插件连载入都没成功），会直接说明：
+宿主无法注册核心工具时，查看 `atta_plugin_status` 的诊断或 DSH 日志。
 
 | 回执里的现象 | 含义 | 修法 |
 |---|---|---|
@@ -62,24 +62,22 @@ python3 -m atta.agent.install dsh --create   # 写 profile 的 dependency + bund
 `python3` → `python`（Windows 另加 `py -3`）。**显式指定的（前两项）失败时不会回退**，
 因为悄悄换一个环境跑出来的结果可能不对，不如直接报错。
 
-## 工具
+## 四个核心工具
 
-| 工具 | 说明 |
+| 工具 | 用法 |
 |---|---|
-| `atta_doctor` | 引擎 / Blender / recipe 数 / 当前模型 |
-| `atta_catalog` | recipe、feature/constraint schema、工作流 |
-| `atta_spec` | Spec v3 validate / preflight / propose / compile / patch / schema |
-| `atta_model` | recipe / spec / graph 建模；`patches` refine（含 graph/assembly） |
-| `atta_variant` | 采样、targets/constraints 求解、Pareto；`base` 做 fit；装配 `part.param` |
-| `atta_describe` | 结构事实（bbox/体积/拓扑/壁厚/曲率/SIR/DangEL/FluxEE/空间探针 + 3D diff） |
-| `atta_verify` | 三态判决 + receipt |
-| `atta_preview` | studio/catalog/dark/clay/diagnostic 图 + facts + 视觉统计（图片回传） |
-| `atta_deliver` | 非 pass 不写文件；GLB/OBJ/STL/BLEND/DXF/SVG 工程图（图形子集 +STEP）+ manifest |
-| `atta_run` | 一次调用跑多步 |
-| `atta_conjure` | 无数据虚构建模：语义标签 + 原型比例 + 种子 → 可信参数/构建方案；`build=true` 直接建模 |
-| `atta_design` | 设计法则检查：轮廓可读性、负空间、形体层次、比例、对称、稳定性、可打印/脱模/可加工 |
-| `atta_plugin_status` | **仅降级时出现**：诊断占位工具 |
+| `atta_model` | 传 `spec` 校验、预检、编译、求解草图或构建。基于 `model_id` 与 `patches` 重建 |
+| `atta_inspect` | 测量、三态校验、`probe`、`compare_to` 和 `preview=true` 原生 PNG |
+| `atta_deliver` | 重新校验后导出文件和清单。STEP 需要可映射的 B-Rep 和 `build123d` |
+| `atta_module` | 用 `list`、`skill`、`call` 逐步发现并使用模块，用 `doctor` 检查环境 |
 
+DSH 的注册表固定为这四项。每次调用单独启动 CLI，模型记录保存在工作区。需要可选模块时把下面的参数传给 `atta_module`。
+
+```json
+{"action":"call","module":"seeds","op":"search","args":{"kind":"part","limit":3}}
+```
+
+持久 MCP 会话可以通过 `enable` 或 `profile` 增加直接工具。插件的 JavaScript `callTool` 也兼容 `atta_seed` 等直接名称。DSH 中请继续用 `action="call"`。完整步骤见[随附技能](skills/atta/SKILL.md)。
 
 ## 配置
 
@@ -101,33 +99,16 @@ python3 -m atta.agent.install dsh --create   # 写 profile 的 dependency + bund
 python3 -m atta --json tool <name> --args-file <tmp.json>
 ```
 
-stdout 是一个 JSON 信封：
+结果首行是 JSON 信封，包含 `ok`、`tool`、`data`、`error` 和 `ms`，如有参数警告会保留 `warnings`。调用成功后还需查看 `data.verify.verdict` 或 `data.status`。宿主支持附件时，最多附加三张去重后的 PNG。
 
-```json
-{"ok": true, "tool": "atta_doctor", "data": {...}, "error": null, "ms": 12.3}
-{"ok": false, "tool": "atta_model", "data": null,
- "error": {"code": "bad_arguments", "message": "...", "path": "params.height",
-           "fix": "..."}, "ms": 3.1}
-```
+## 默认超时
 
-插件解析 `data`；失败时保留 `data`（若有部分结果）和 `error`。Python 的
-traceback 永远不会出现在工具输出里。
-
-## 超时
-
-| 工具 | 上限 |
+| 工具 | 秒 |
 |---|---|
-| `atta_model` | 600 s |
-| `atta_variant` | 1200 s |
-| `atta_preview` | 3600 s |
-| `atta_deliver` | 600 s |
-| `atta_run` | 1800 s |
-| `atta_conjure` | 600 s |
-| `atta_design` | 300 s |
-| 其余 | 120–600 s |
-
-超时是常量（`defineTool` 只收常量），每个都取引擎自身预算 + 余量，所以先触发的是
-引擎的可读错误，而不是宿主的截止。
+| `atta_model` | 600 |
+| `atta_inspect` | 300 |
+| `atta_deliver` | 1800 |
+| `atta_module` | 1800 |
 
 ## 环境变量
 
@@ -137,32 +118,13 @@ traceback 永远不会出现在工具输出里。
 | `ATTA_ROOT` | 向上查找 | Atta 引擎根（pip 安装时不需要） |
 | `ATTA_HOME` | `cwd` | 模型/产物工作区 |
 
-## 口径
+## 交付依据
 
-- `pass` 只等于 `verdict == "pass"`；`degraded` 不是 pass。
-- 壁厚是射线采样近似（`exact:false`）：standard 是 warn，strict 是 fail。
-- `atta_preview` 是判断图，不是验收。
-- 没有 `atta_verify` 回执，不宣称完成。
-- 交付只导出 verify 通过（或显式 `allow_degraded`）的构建。
+- 以 `atta_inspect` 的 `verify.verdict` 作为判决。`pass`、`degraded`、`fail` 要分别报告。
+- `min_wall_mm` 是射线采样近似。用 `strict` 检查关键壁厚，并确认检查未被跳过。
+- 硬表面使用 B-Rep `fillet` 或 `chamfer`，有机表面用 SDF 过渡。禁止网格倒角。
+- `atta_deliver` 默认只接受通过的模型。允许降级需明确传 `allow_degraded=true`，失败始终阻止交付。
 
-## 开发者：离线自检
+## 自检
 
-不需要 DSH 宿主即可验证插件契约：
-
-```bash
-cd plugin && node test/smoke.mjs      # 或 npm test
-```
-
-覆盖：载入期不抛异常、降级模式、lossless 出口、工具名不冲突、路径/解释器探测
-（含 Windows `py -3`）、打包清单、client-half 陷阱、与 `blender_*` 共存、
-以及**真实宿主** `dsh-tools` / `dsh-util-values` 的校验器。
-
-其他健康检查：
-
-```bash
-python3 -m atta.agent.install zcode --print
-python3 -m atta.agent call atta_doctor
-python3 -m atta.agent mcp          # MCP stdio
-python3 -m atta.agent http --port 0
-node --check lib/index.js
-```
+在仓库根目录运行 `node plugin/test/smoke.mjs`。核心检查可离线运行。引擎可用时会核对 Python 参数、调用种子模块、建模、检查 PNG 附件并导出 GLB。安装了 DSH 宿主包时还会调用真实的 `defineTool` 和 `snapshotJsonValue`。指定 `DSH_HOME` 可以使用独立的测试 profile。CI 设置 `ATTA_REQUIRE_DSH_HOST=1` 来确保宿主校验器可用。

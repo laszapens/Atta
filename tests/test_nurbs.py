@@ -201,7 +201,7 @@ def test_initial_grid_budget_fails_before_evaluation(monkeypatch):
     monkeypatch.setattr(s, '_evaluate_normalized', forbidden)
     for options in ({'u_samples':1025, 'v_samples':1025}, {'max_vertices':4},
                     {'max_evaluations':1}, {'max_faces':2}):
-        assert_actionable(lambda: tessellate(s, **options), 'nurbs_budget')
+        assert_actionable(lambda options=options: tessellate(s, **options), 'nurbs_budget')
 
 
 def test_control_input_budget_precedes_dense_conversion():

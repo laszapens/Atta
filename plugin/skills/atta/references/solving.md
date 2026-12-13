@@ -1,91 +1,29 @@
-# 参数求解（atta_variant）
+# 参数求解
 
-用户给**指标**而不是参数值时用它。不要手调猜参。
+使用 `atta_module` 调用 `solver`。持久 MCP 会话启用该模块后也可直接调用 `atta_solve`。先用 `atta_model` 构建含 `model.params` 的图，将返回的 `model_id` 填入 `base`，也可直接传入 `spec`。
 
-## 两种模式
-
-| 模式 | 触发 | 作用 |
-|---|---|---|
-| 采样 | 无 `targets`、`solve` 不为 true | 在 `ranges` 里采样 `count` 个候选并排序 |
-| 求解 | 有 `targets` 或 `solve=true` | 建真实草稿网格，解约束，给可行解 |
+以下参数用于调整带孔板的孔半径 `r`。把示例 ID 换成实际值。
 
 ```json
-// 采样
-{"recipe": "product.mug", "count": 6,
- "ranges": {"height": [80, 110]},
- "objective": {"volume_mm3": "max"}}
-
-// 求解
-{"recipe": "product.mug",
- "targets": {"bbox_z": 100, "min_wall_mm": {"min": 2.5}},
- "constraints": {"volume_mm3": {"max": 250000}},
- "max_evaluations": 120}
+{
+  "action": "call", "module": "solver", "op": "solve",
+  "args": {
+    "base": "<model_id>",
+    "ranges": {"r":[2,6]},
+    "targets": {"volume_mm3":[18750,18850]},
+    "constraints": {"closed":true,"genus":1},
+    "strategy":"auto", "max_evaluations":40
+  }
+}
 ```
 
-## targets 语法
+## 变量、目标和策略
 
-`metric -> value | [min,max] | {target,tol} | {min,max}`
+- 用 `ranges` 指定区间，`initial` 指定起点，`free` 和 `fixed` 控制变量。装配参数按 `part.param` 寻址。
+- `targets` 接受单值、区间、`{"target":80,"tol":1.5}` 或单边限值。常用指标有 `bbox_x`、`bbox_y`、`bbox_z`、`volume_mm3`、`min_wall_mm`、`genus`、`n_components`。`constraints` 沿用校验语义，例如壁厚是下限。
+- `op="sample"` 用于采样，`"solve"` 用于反求。可选择 `lhs`、`rbf`、`slsqp` 或 `cobyla` 等策略。多目标权衡使用 `op="pareto"` 并给出 `objective`。
+- 每次评估都会构建几何，先限制变量和预算。装配还可检查 `dof`、`collisions`、`interference_mm3`、`min_clearance_mm` 和 `mate_conflicts`。
 
-```jsonc
-{"bbox_z": 100}                      // 目标值
-{"volume_mm3": [200000, 260000]}     // 区间
-{"bbox_x": {"target": 80, "tol": 1.5}}
-{"min_wall_mm": {"min": 2.5}}        // 下界（不改语义）
-```
+## 读结果
 
-可用 metric（实测 `atta_catalog.solve.metrics`）：
-`bbox_x` `bbox_y` `bbox_z` `volume_mm3` `area_mm2` `min_wall_mm` `genus`
-`closed` `n_components` `dihedral_max_deg` `curvature_p95_deg`
-
-`constraints` 用 verify 同口径的键，语义保持不变（`min_wall_mm` 是下界，
-`dihedral_max_deg` 是上界）。
-
-## 求解策略
-
-`strategy`：`auto`（默认推荐）`lhs` `compass` `nelder-mead`
-`differential-evolution` `local` `pareto`
-
-- `auto` 会按变量数与是否有离散指标选。
-- `pareto=true` 出权衡前沿（两个目标冲突时）。
-- `initial` 给起点；`free` / `fixed` 圈定自由变量。
-
-## 返回体怎么读
-
-| 字段 | 含义 |
-|---|---|
-| `feasible` | 是否找到满足全部 targets 的解 |
-| `solution` | 可行解，含 `params` 与 `model_id` |
-| `best` | 目标函数最优的候选（可能不可行） |
-| `closest` | 不可行时最近可达点 |
-| `diagnostics.violation` | 归一化违约量 |
-| `diagnostics.violations` | 每条 target 的违约明细 |
-| `diagnostics.budget_exhausted` | 是否用完评估预算（**true 时结论不可信**） |
-| `sensitivity` | 各参数对目标的敏感度 |
-| `recommendations` | 含 `side_effects`（放松某目标会付出什么） |
-| `pareto` | 前沿点集 |
-| `candidates` | 全部评估过的候选 |
-
-**`feasible=false` 时不返回可用的 `model_id`。** 报告 `closest` + 放松代价，
-绝不编一个"看起来通过"的模型。
-
-`diagnostics.budget_exhausted=true` 时先加大 `max_evaluations` 再下结论——
-预算是瓶颈，不是几何不可能。
-
-## 装配级求解
-
-```json
-{"base": "<assembly model_id>",
- "targets": {"dof": 0, "collisions": 0},
- "free": ["cap.height", "body.wall"]}
-```
-
-变量用 `part.param` 寻址；额外 metric：`dof`、`collisions`、`interference_mm3`、
-`min_clearance_mm`、`mate_conflicts`。
-
-## 成本
-
-求解会建**真实草稿网格**，每次评估都是一次 `model(draft)`。所以：
-
-- 先用小 `count` + 小 `max_evaluations` 探路
-- 变量越少越快：用 `free` 只放开真正要变的 2–4 个
-- 求解完不需要再 `model` 一次，`solution.model_id` 就是可用模型
+找到解时，对 `solution.model_id` 重新调用 `atta_inspect` 检查实际尺寸和判决。如果 `status="infeasible"`，报告最接近的候选、偏差和放宽约束的代价。若耗尽预算，说明当前预算内没有找到可行解。确认最终方案后再用 `atta_deliver`。

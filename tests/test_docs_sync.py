@@ -7,6 +7,8 @@ import json
 import re
 from pathlib import Path
 
+import pytest
+
 from atta import assembly, engine, version
 from atta.agent import tools
 from atta.core.registry import MODULES
@@ -96,3 +98,60 @@ def test_install_and_handoff_guides_match_current():
         assert "atta_model" in text
         assert "atta_inspect" in text
         assert "atta_deliver" in text
+
+
+def test_current_guides_use_progressive_tools_and_geometry_policy():
+    core = {tool["name"] for tool in tools.CORE_TOOLS}
+    obsolete = re.compile(r"\batta_(?:catalog|doctor|spec|verify|describe|preview|variant|run|conjure)\b")
+    for rel in ("docs/QUALITY.md", "docs/ROADMAP.md", "docs/ARCHITECTURE.md",
+                "docs/BASID.md", "docs/SHAPE_COVERAGE.md",
+                "plugin/README.md", "plugin/skills/atta/SKILL.md"):
+        text = _read(rel)
+        assert version.VERSION in text and version.CODENAME in text, rel
+        assert all(name in text for name in core), rel
+        assert not obsolete.search(text) and "15-tool" not in text, rel
+    for rel in ("docs/QUALITY.md", "plugin/skills/atta/SKILL.md"):
+        text = _read(rel)
+        assert "bevel_mm" not in text
+        assert all(term in text for term in ("graph", "assembly", "atta_seed", "fillet", "chamfer", "SDF"))
+    for ref in (REPO / "plugin/skills/atta/references").glob("*.md"):
+        text = ref.read_text(encoding="utf-8")
+        assert not obsolete.search(text) and "bevel_mm" not in text, ref
+
+
+@pytest.mark.parametrize("rel", [
+    "docs/ARCHITECTURE.md",
+    "plugin/skills/atta/SKILL.md",
+    "plugin/skills/atta/references/spec-v3.md",
+    "plugin/skills/atta/references/assembly.md",
+])
+def test_published_spec_examples_build_and_inspect(rel, tmp_path, monkeypatch):
+    monkeypatch.setenv("ATTA_HOME", str(tmp_path))
+    examples = [json.loads(block) for block in re.findall(r"```json\n(.*?)\n```", _read(rel), re.S)]
+    spec, = [doc for doc in examples if doc.get("schema") == "atta.spec/v3"]
+    built = tools.call_tool("atta_model", {"spec": spec})
+    assert built["ok"], built
+    mid = built["data"]["model_id"]
+    result = tools.call_tool("atta_inspect", {"model_id": mid})
+    assert result["ok"], result
+    data = result["data"]
+    assert data["verify"]["verdict"] == "pass", data["verify"]["issues"]
+    if spec["model"]["kind"] == "assembly":
+        assert data["assembly"]["dof"]["dof"] == 1
+        assert not data["assembly"]["collision"]["collisions"]
+    else:
+        assert data["facts"]["closed"] and data["facts"]["n_components"] == 1
+        assert data["facts"]["genus"] == 1
+
+
+def test_sculpt_skill_covers_wp8_field_ops_and_offset_units():
+    from atta.families.surface_sculpt_ops import _scale_sculpt_op
+
+    text = _read("atta/skills/sculpt.md")
+    for op in ("reinitialize", "morph_offset", "morph_open", "morph_close", "curvature_smooth"):
+        assert f"`{op}`" in text
+    # The current adapter scales radius but passes signed offset distances through.
+    example = re.search(r'`(\{"op":"morph_offset",[^}]*\})`', text)
+    assert example and "+0.5 mm" in text
+    operation = _scale_sculpt_op(json.loads(example.group(1)), 1e-3, "ops[0]")
+    assert operation["distance"] == pytest.approx(0.0005)

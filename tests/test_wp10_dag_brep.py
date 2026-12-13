@@ -1,12 +1,15 @@
 """WP10 incremental mesh evaluation and exact OCCT topology regressions."""
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from time import perf_counter
 
 import numpy as np
 import pytest
 
-from atta import brep, features
+from atta import brep, features, state
+from atta.core.kernel import model
 from atta.errors import AttaError
+from atta.spec import preflight_spec, validate_spec
 
 
 @pytest.fixture(autouse=True)
@@ -221,6 +224,103 @@ def test_bad_selectors_fail_closed(b, selector):
         features.evaluate([BOX, dict(id="f", op="fillet", inputs=["box"],
                                      args=dict(radius=0.1, edges=selector))], units="cm")
     assert exc.value.code == "bad_selector"
+
+
+def _selector_spec(selector, *, bracket=False):
+    body = dict(BOX, tags={"top": "lid", "bottom": "base"})
+    if bracket:
+        body = dict(id="L", op="extrude", args=dict(height=8, loop_xy=[
+            [0, 0], [30, 0], [30, 5], [5, 5], [5, 20], [0, 20]]))
+    finish = dict(id="finish", op="chamfer", inputs=[body["id"]],
+                  args=dict(length=0.25, edges=selector))
+    return dict(schema="atta.spec/v3", name="selector",
+                model=dict(kind="graph", features=[body, finish], params={"width": 20}))
+
+
+@pytest.mark.parametrize("selector,lengths", [
+    (dict(concave=True), [8]),
+    (dict(convex=True, parallel="x"), [30] * 4),
+    (dict(not_on_face="lid", parallel="y"), [20] * 2),
+    (dict(not_on_face=["lid", "base"]), [10] * 4),
+    (dict(length_min=25), [30] * 4),
+    (dict(length_min=0, length_max=10), [10] * 4),
+    (dict(length_min=0), [10, 20, 30] * 4),
+    ({"length_min": {"$param": "width"}, "length_max": {"$expr": "width + 1"}}, [20] * 4),
+    (dict(length_min=19, exclude=dict(length_min=25)), [20] * 4),
+    (dict(exclude=[dict(parallel="z")]), [20, 30] * 4),
+    (dict(exclude=[dict(on_face="lid"), dict(on_face="base")]), [10] * 4),
+    (dict(exclude=[dict(on_face="lid"), dict(parallel="z")]), [20, 30] * 2),
+    (dict(exclude=dict(kind="line", exclude=dict(parallel="x"))), [30] * 4),
+])
+def test_selector_spec_builds_exact_edges(b, tmp_path, monkeypatch, selector, lengths):
+    monkeypatch.setenv("ATTA_HOME", str(tmp_path))
+    doc = _selector_spec(dict(selector, expect_count=len(lengths)), bracket="concave" in selector)
+    original = deepcopy(doc)
+    validation = validate_spec(doc)
+    assert validation["ok"], validation["errors"]
+    assert validate_spec(validation["spec"])["spec"] == validation["spec"]
+    result = model(spec=doc)
+    assert doc == original
+    assert result["status"] == "ok" and result["facts"]["closed"]
+    geometry = state.get(result["model_id"])["geometry"]
+    assert geometry["backend"] == "brep"
+    receipt, = geometry["selection_receipts"]
+    assert receipt["selected_count"] == len(lengths)
+    assert sorted(e["length_mm"] for e in receipt["edges"]) == sorted(lengths)
+
+
+@pytest.mark.parametrize("selector,bad_path", [
+    (dict(concave=1), ".concave"), (dict(convex="yes"), ".convex"),
+    (dict(convex=True, concave=True), ""),
+    (dict(not_on_face=" "), ".not_on_face"), (dict(not_on_face=[]), ".not_on_face"),
+    (dict(not_on_face=["lid", False]), ".not_on_face"),
+    (dict(length_min=-1), ".length_min"), (dict(length_max=False), ".length_max"),
+    (dict(length_min=float("nan")), ".length_min"), (dict(length_max=float("inf")), ".length_max"),
+    (dict(length_min=3, length_max=2), ".length_min"),
+    (dict(length_min={"$param": ""}), ".length_min"),
+    (dict(length_min={"$param": "width", "extra": 2}), ".length_min"),
+    (dict(length_max={"$expr": 1}), ".length_max"),
+    (dict(length_max={"$expr": "width +"}), ".length_max"),
+    (dict(length_min={"$param": "width"}, convex=1), ".convex"),
+    (dict(exclude=[]), ".exclude"), (dict(exclude="all"), ".exclude"),
+    (dict(exclude=[dict(on_face="lid"), {}]), ".exclude[1]"),
+    (dict(exclude=[dict(exclude=[dict(length_min=-1)])]), ".exclude[0].exclude[0].length_min"),
+    (dict(exclude=dict(expect_count=1)), ".exclude"),
+    (dict(exclude=dict(unknown=True)), ".exclude"),
+])
+def test_invalid_selector_rejected_before_modeling(selector, bad_path):
+    doc = _selector_spec(selector)
+    result = validate_spec(doc)
+    assert not result["ok"]
+    error = result["errors"][0]
+    assert error["code"] == "bad_selector" and error["fix"]
+    assert error["path"] == "$.model.features[1].args.edges" + bad_path
+    with pytest.raises(AttaError) as exc:
+        model(spec=doc)
+    assert exc.value.code == "spec_invalid"
+    assert exc.value.details[0] == error
+
+
+def test_selector_exclusion_limits_and_nested_references():
+    cyclic = {}
+    cyclic["exclude"] = cyclic
+    deep = dict(convex=True)
+    for _ in range(1100):
+        deep = dict(exclude=deep)
+    for selector in (cyclic, deep, dict(exclude=[dict(kind="line")] * 300)):
+        doc = _selector_spec(selector)
+        for check in (validate_spec, preflight_spec):
+            result = check(doc)
+            assert not result["ok"]
+            assert result["errors"][0]["code"] == "bad_selector"
+        with pytest.raises(AttaError, match="spec_invalid"):
+            model(spec=doc)
+    doc = _selector_spec(dict(exclude=dict(from_feature="missing")))
+    error = validate_spec(doc)["errors"][0]
+    assert error["code"] == "unknown_input" and error["path"].endswith("exclude.from_feature")
+    doc = _selector_spec(dict(exclude=dict(not_on_face="stale")))
+    assert any(w["code"] == "unresolved_selector_tag" and w["path"].endswith("edges.exclude")
+               for w in preflight_spec(doc)["warnings"])
 
 
 def test_patterned_holes(b):

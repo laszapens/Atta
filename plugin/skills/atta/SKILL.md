@@ -1,40 +1,46 @@
 ---
 name: atta
-description: Atta 1.3.6beta (gauss-core) zero-Blender CAD & SDF sculpting kernel. Build Spec v3, inspect/verify with native_numpy PNGs, deliver .glb/.3mf/.stl/.obj/.step/.dxf/.svg_drawing, and lazy-load 7 modules via atta_module.
+description: Atta 1.3.6beta (gauss-core) for Spec v3 CAD, assemblies and SDF sculpting. Use four core tools to build, inspect, export and discover optional modules without starting Blender.
 ---
 
 # Atta 1.3.6beta (`gauss-core`)
 
-Units: **mm + deg**, `+Z` up, `z=0` base. Blank-slate (`recipes == []`): write `kind: "graph"` or `"assembly"` Spec v3. Zero Blender needed for modeling, `native_numpy` previews, or `.glb`/`.3mf`/`.stl`/`.obj`/`.dxf`/`.svg_drawing`/`.step` export.
+Use millimetres and degrees by default, with +Z up. The blank-slate kernel has no built-in recipes. Start from a `graph` or `assembly`, or inspect a local seed. Use the model ID from the latest accepted revision.
 
-## 4 Core Tools (`core` profile)
-1. **`atta_model`**: `op="build"|"validate"|"preflight"|"sketch"`, `spec`, `model_id`, `patches`, `name`, `material`, `finish` -> `model_id` + measured facts.
-2. **`atta_inspect`**: `model_id`, `verify=true` (`pass`/`degraded`/`fail`), `compare_to`, `preview=true`, `preview_modes=["quad","zebra","curvature","normal","depth","matcap"]` (`native_numpy` PNGs).
-3. **`atta_deliver`**: Enforces `verify`; native `formats=["glb","3mf","stl","obj","step","dxf","svg_drawing"]` (`.blend`/`studio_render=true` -> `blender_studio`).
-4. **`atta_module`**: `action="list"|"profile"|"enable"|"disable"|"skill"|"call"|"doctor"`, `module`, `profile`, `op`, `args`.
+## Build and check a part
 
-## Bevel / Fillet Rule (No Mesh Bevel)
-- **Never** use triangle-mesh beveling (`finish.bevel_mm` ignored on meshes).
-- **Hard-surface**: B-Rep `op: "fillet"` / `"chamfer"` (`tags`/`common_edge_of`/`on_face`).
-- **Organic**: SDF blends (`sdf_blend`, `smooth_union`, `sculpt_field`).
+1. `atta_model` takes a Spec v3 object in `spec`. Use `op="validate"` or `"preflight"` to review errors before the default `"build"`. Pass `model_id` and `patches` to rebuild an existing design. `op="patch"` returns the edited spec.
+2. `atta_inspect` measures geometry. Check `facts.bbox_mm.size`, `closed`, `n_components`, `genus` and `verify.verdict`. Request `wall=true` and `level="strict"` for wall constraints. `preview=true` and `preview_modes=["quad","zebra"]` return native PNGs for visual review.
+3. `atta_deliver` repeats standard verification. A failure blocks delivery. Explicit `allow_degraded=true` permits a degraded result only when the user accepts the warning. Report `model_id`, verdict, dimensions, `status`, `files` and `manifest_path`. Keep strict receipts separately.
+4. `atta_module` lists capabilities, loads skills, calls modules and runs diagnostics. Start with `action="doctor"` for environment issues.
 
-## Minimal Spec v3 Example
+Pass this Spec v3 object as `atta_model.spec` to make a plate with a through hole. Expect one closed component of genus 1.
+
 ```json
 {
-  "schema": "atta.spec/v3", "name": "bracket", "material": "aluminum",
+  "schema": "atta.spec/v3",
+  "name": "mount_plate",
   "model": {
-    "kind": "graph", "units": "mm", "output": "out", "params": {"r": 2.0},
+    "kind": "graph",
+    "params": {"r": 4},
     "features": [
-      {"id": "base", "op": "box", "args": {"size": [60, 40, 10], "center": [0, 0, 5]}},
-      {"id": "boss", "op": "cylinder", "args": {"radius": 10, "height": 18, "center": [0, 0, 9]}},
-      {"id": "u", "op": "union", "inputs": ["base", "boss"]},
-      {"id": "out", "op": "fillet", "inputs": ["u"], "args": {"radius": {"$param": "r"}, "edges": {"common_edge_of": ["base", "boss"]}}}
-    ]
+      {"id":"plate","op":"box","args":{"size":[60,40,8],"center":[0,0,4]}},
+      {"id":"hole","op":"cylinder","args":{"radius":{"$param":"r"},"height":12,"center":[0,0,4]}},
+      {"id":"part","op":"difference","inputs":["plate","hole"]}
+    ],
+    "output": "part"
   }
 }
 ```
 
-## Profiles & Lazy Modules
-`--profile` / `ATTA_PROFILE` / `atta_module(action="profile")`:
-`core` (4 tools) | `mechanical` (`assembly`, `solver`, `design`) | `sculpt` (`sculpt`, `perception`) | `studio` (`blender_studio`) | `full` (all 7 incl. `seeds`).
-Read before use: `atta_module(action="skill", module="<name>")` -> `atta/skills/<name>.md`.
+Never bevel a triangle mesh. Use B-Rep `fillet` or `chamfer` with an edge selector on supported CAD graphs. Use SDF `sdf_blend` or `smooth_union` inside `sculpt_field` for organic surfaces. Native `glb`, `3mf`, `stl` and `obj` need no Blender. Check dependencies for `step`, `dxf` and `svg_drawing`. Only request `blend` or `studio_render` with Blender available.
+
+## Optional modules
+
+DSH registers four tools. Each invocation starts a fresh CLI process. Use `atta_module(action="list")`, then `action="skill"` with a module name. Pass module-specific parameters inside `args` for `action="call"`. For example, send the following to `atta_module`.
+
+```json
+{"action":"call","module":"seeds","op":"search","args":{"kind":"part","limit":3}}
+```
+
+Use a returned hash as `args.seed` with `op="inspect"`, then `"sprout"`. The enabled MCP alias is `atta_seed`. The other modules are `assembly`, `solver`, `sculpt`, `perception`, `design` and `blender_studio`. Persistent MCP sessions can enable direct tools or switch profiles. In DSH, keep using `atta_module`.
