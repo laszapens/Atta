@@ -96,8 +96,14 @@ def test_full_handshake_tools_list_and_doctor():
         assert tool["inputSchema"]["type"] == "object"
 
     assert responses[4]["result"] == {}
-    assert responses[5]["result"] == {"resources": []}
-    assert responses[6]["result"] == {"prompts": []}
+    resources = responses[5]["result"]["resources"]
+    assert isinstance(resources, list) and len(resources) >= 2
+    res_uris = {r["uri"] for r in resources}
+    assert {"atta://models", "atta://skills/core"} <= res_uris
+    prompts = responses[6]["result"]["prompts"]
+    assert isinstance(prompts, list) and len(prompts) >= 4
+    prompt_names = {p["name"] for p in prompts}
+    assert {"cad_hard_surface", "organic_sculpt", "se3_assembly", "dfm_review"} <= prompt_names
     assert responses[7]["result"] == {}
     assert responses[8]["error"]["code"] == -32601
 
