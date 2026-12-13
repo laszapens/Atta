@@ -21,11 +21,14 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import json
 import math
+import re
+import tempfile
 import time
 import zipfile
 from collections.abc import Iterable, Mapping
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from xml.sax.saxutils import escape as _xml_escape
 
 import numpy as np
@@ -33,6 +36,7 @@ import numpy as np
 from .. import materials as materials_mod
 from .. import mesh as mesh_mod
 from ..errors import AttaError
+from ..version import SCHEMA_DELIVER, VERSION
 from . import bevel_policy
 
 __all__ = [
@@ -42,7 +46,10 @@ __all__ = [
     "BLENDER_ONLY_FORMATS",
     "ALL_FORMATS",
     "resolve_pbr_material",
+    "delivery_formats",
+    "export_stem",
     "export_mesh",
+    "export_bundle",
     "export_deliverables",
 ]
 
@@ -52,6 +59,7 @@ DRAWING_FORMATS: tuple[str, ...] = ("dxf", "svg_drawing")
 BLENDER_ONLY_FORMATS: tuple[str, ...] = ("blend",)
 ALL_FORMATS: tuple[str, ...] = (
     "glb", "3mf", "stl", "obj", "step", "dxf", "svg_drawing", "blend",
+    "viewer_html", "bundle",
 )
 
 _DEFAULT_RGB = (0.66, 0.62, 0.53)
@@ -69,6 +77,12 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def export_stem(name: str) -> str:
+    """Make a single portable file stem for all sibling artifacts and the ZIP."""
+    stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]|\.\.+', "_", str(name or "")).strip(" .") or "model"
+    return "_" + stem if PureWindowsPath(stem).is_reserved() else stem
 
 
 def _clamp01(value, default: float) -> float:
@@ -750,9 +764,82 @@ def _export_blend(
     }
 
 
+def export_bundle(out_path, *, spec: Mapping, verify_receipt: Mapping, manifest: Mapping) -> dict:
+    """Package this delivery's siblings only. Hash the exact bytes written to the ZIP."""
+    from ..state import safe_child
+
+    t0 = time.perf_counter()
+    path = Path(out_path).expanduser()
+    parent = path.parent.resolve()
+    path = safe_child(parent, path.name)
+    if not isinstance(spec, Mapping) or not isinstance(verify_receipt, Mapping):
+        raise AttaError("missing_evidence", "bundle requires a spec and verification receipt")
+    rows = manifest.get("files") or []
+    if isinstance(rows, Mapping):
+        rows = rows.values()
+    members = {}
+    portable_rows = []
+    reserved = {"spec.json", "verify_receipt.json", "manifest.json", "checksums.sha256",
+                path.name.casefold()}
+    for row in rows:
+        if row.get("format") == "bundle" or row.get("ok") is False:
+            continue
+        source = Path(row["path"])
+        name = source.name
+        local = safe_child(parent, name)
+        if (name.casefold() in reserved or not local.is_file()
+                or (source != Path(name) and source.resolve() != local)):
+            raise AttaError("invalid_bundle_member", "expected a unique sibling file", path=name)
+        reserved.add(name.casefold())
+        members[name] = local
+        portable_rows.append({**row, "path": name})
+    if not members:
+        raise AttaError("empty_bundle", "no successfully exported files to bundle")
+
+    receipt = {**verify_receipt, "receipt_path": "verify_receipt.json"}
+    portable = {
+        "schema": SCHEMA_DELIVER, "version": VERSION, **manifest, "files": portable_rows,
+        "verify": {
+            **(manifest.get("verify") or {}),
+            "verdict": receipt.get("verdict"), "level": receipt.get("level"),
+            "score": receipt.get("score"), "receipt": "verify_receipt.json",
+        },
+    }
+    docs = {"spec.json": spec, "verify_receipt.json": receipt, "manifest.json": portable}
+    sums = {}
+    tmp = tempfile.NamedTemporaryFile(dir=parent, delete=False)
+    try:
+        with tmp, zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for row in portable_rows:
+                name = row["path"]
+                digest = hashlib.sha256()
+                with members[name].open("rb") as src, archive.open(name, "w", force_zip64=True) as dst:
+                    for chunk in iter(lambda: src.read(1 << 20), b""):
+                        digest.update(chunk)
+                        dst.write(chunk)
+                sums[name] = digest.hexdigest()
+                if row.get("sha256") and row["sha256"] != sums[name]:
+                    raise AttaError("bundle_file_changed", "file changed during delivery", path=name)
+                row["sha256"] = sums[name]
+            for name, doc in docs.items():
+                raw = json.dumps(doc, ensure_ascii=False, allow_nan=False, indent=2).encode("utf-8")
+                archive.writestr(name, raw)
+                sums[name] = hashlib.sha256(raw).hexdigest()
+            archive.writestr("CHECKSUMS.sha256", "".join(
+                f"{digest}  {name}\n" for name, digest in sums.items()
+            ))
+        Path(tmp.name).replace(path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+    return {
+        "format": "bundle", "path": str(path), "bytes": path.stat().st_size,
+        "sha256": _sha256_file(path), "backend": "zip", "ms": _ms(t0),
+    }
+
+
 # ------------------------------------------------------- public orchestrator
 
-def _normalize_formats(formats) -> list[str]:
+def delivery_formats(formats) -> list[str]:
     if formats is None:
         return ["glb", "3mf", "stl"]
     if isinstance(formats, str):
@@ -766,6 +853,9 @@ def _normalize_formats(formats) -> list[str]:
         f = item.lower().lstrip(".")
         if f and f not in out:
             out.append(f)
+    if "bundle" in out:
+        out.remove("bundle")
+        return (out or ["glb", "stl"]) + ["bundle"]
     return out or ["glb", "3mf", "stl"]
 
 
@@ -780,16 +870,22 @@ def export_deliverables(
     parts: list[dict] | Mapping | None = None,
     materials: Mapping | object = None,
     finish: Mapping | None = None,
+    metadata: Mapping | None = None,
+    verify_receipt: Mapping | None = None,
+    progress=None,
 ) -> dict:
     """Export one or more CAD/3D deliverables without requiring Blender.
+
+    The kernel supplies the model's receipt. For direct mesh calls, generate
+    a mesh receipt on demand for the viewer and bundle. A bundle requires a spec.
 
     Returns ``{ok, status, files, errors, warnings, bevel_policy, ms}``.
     """
     t0 = time.perf_counter()
-    wanted = _normalize_formats(formats)
+    wanted = delivery_formats(formats)
     out = Path(outdir).expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
-    safe_stem = (str(stem or "model").replace("/", "_").replace("\\", "_").strip()) or "model"
+    safe_stem = export_stem(stem)
 
     effective_finish = finish if finish is not None else (
         spec.get("finish") if isinstance(spec, Mapping) else None
@@ -825,7 +921,9 @@ def export_deliverables(
     files: dict[str, dict] = {}
     errors: dict[str, dict] = {}
 
-    for fmt in wanted:
+    for index, fmt in enumerate(wanted):
+        if progress:
+            progress(50 + 25 * index // len(wanted), f"Exporting {fmt}")
         if fmt not in ALL_FORMATS:
             errors[fmt] = {
                 "code": "unsupported_format",
@@ -836,6 +934,11 @@ def export_deliverables(
             continue
 
         try:
+            if fmt in ("viewer_html", "bundle") and verify_receipt is None and combined_mesh is not None:
+                from ..verify import verify
+
+                verify_receipt = verify(combined_mesh, constraints=(spec or {}).get("constraints"))
+                verify_receipt["mesh_hash"] = combined_mesh.hash()
             if fmt in NATIVE_MESH_FORMATS:
                 fpath = out / ("%s.%s" % (safe_stem, fmt))
                 files[fmt] = export_mesh(
@@ -860,6 +963,22 @@ def export_deliverables(
                         fix="pass a non-empty mesh or parts list",
                     )
                 files[fmt] = _export_drawing(fmt, combined_mesh, spec, out, safe_stem)
+            elif fmt == "viewer_html":
+                from .viewer import export_viewer
+
+                files[fmt] = export_viewer(
+                    combined_mesh, out / "viewer.html",
+                    metadata={"name": safe_stem, "material": effective_material, **(metadata or {})},
+                    verify=verify_receipt,
+                )
+                files[fmt]["sha256"] = _sha256_file(out / "viewer.html")
+            elif fmt == "bundle":
+                files[fmt] = export_bundle(
+                    out / f"{safe_stem}.atta-bundle.zip",
+                    spec=spec, verify_receipt=verify_receipt,
+                    manifest={**(metadata or {}), "name": safe_stem, "units": "mm",
+                              "files": files, "errors": errors},
+                )
             elif fmt in BLENDER_ONLY_FORMATS:
                 files[fmt] = _export_blend(
                     combined_mesh,
