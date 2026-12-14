@@ -23,7 +23,7 @@
 // silently dropped, because a green run must not imply coverage it lacks.
 
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -584,7 +584,11 @@ if (!python) {
       return { data: result.data, blocks: tool.output.render(args, output) }
     }
     const { data: doctor } = await run('atta_module', { action: 'doctor' })
-    check('diagnostics identify the isolated workspace', doctor?.workspace === workspace, doctor?.workspace)
+    check(
+      'diagnostics identify the isolated workspace',
+      Boolean(doctor?.workspace) && realpathSync.native(doctor.workspace) === realpathSync.native(workspace),
+      doctor?.workspace,
+    )
     check('core previews and exports work without Blender',
       doctor?.preview?.backend === 'native_numpy' && doctor?.export?.blender_required === false)
     const { data: list } = await run('atta_module', { action: 'list' })
