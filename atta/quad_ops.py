@@ -1015,7 +1015,7 @@ def _mirror(qm, o):
             xyz = p.copy()
             xyz[axis] *= -1
             reflected[i] = out.vertex(xyz, i)
-    for i, face in enumerate(qm.faces):
+    for i, _face in enumerate(qm.faces):
         if not (remove and i in seam):
             out.copy_face(i)
     for i, face in enumerate(qm.faces):

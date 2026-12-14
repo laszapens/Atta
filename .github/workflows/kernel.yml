@@ -2,7 +2,7 @@ name: geometry kernel
 
 on:
   push:
-    branches: [main, v1.3-beta, v1.3.1beta]
+    branches: [main, v1.3-beta, v1.3.1beta, v1.4beta]
   pull_request:
   workflow_dispatch:
 
@@ -21,7 +21,7 @@ jobs:
       - run: python -m pip install ruff==0.17.7
       - run: ruff check atta tests
 
-  kernel:
+  kernel-matrix:
     strategy:
       fail-fast: false
       matrix:
@@ -72,3 +72,16 @@ jobs:
           DSH_HOME: ${{ runner.temp }}/atta-dsh
           ATTA_REQUIRE_DSH_HOST: '1'
         run: node plugin/test/smoke.mjs
+
+  kernel:
+    name: kernel
+    needs: [lint, kernel-matrix]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify lint and all kernel matrix jobs succeeded
+        run: |
+          echo "lint=${{ needs.lint.result }} kernel-matrix=${{ needs.kernel-matrix.result }}"
+          test "${{ needs.lint.result }}" = "success"
+          test "${{ needs.kernel-matrix.result }}" = "success"
