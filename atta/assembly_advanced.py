@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import math
+import os
 import time
 from collections.abc import Mapping
 from typing import Any
@@ -569,31 +570,64 @@ def sweep_motion(
 
 # ------------------------------------------------------------------ tolerance stack-up
 
-def tolerance_stack(
-    spec: Mapping[str, Any],
-    tolerances: list[Mapping[str, Any]],
-    measurement: Mapping[str, Any],
-    *,
-    monte_carlo: int = 0,
-    seed: int = 42,
-    quality: str = "draft",
-    root=None,
-) -> dict:
-    """Worst-Case + RSS (3-sigma) + optional Monte-Carlo tolerance stack-up.
+class _ToleranceTrials:
+    """Nominal geometry and factorization shared by all trials in one process."""
 
-    Each tolerance row:
-    * Mate tolerance: ``{"id": "t1", "mate_id": "m1", "field": "offset_mm", "tol_mm": 0.2}``
-    * Part param tolerance: ``{"id": "t2", "part": "shaft", "param": "radius", "tol_mm": 0.05}``
+    def __init__(self, spec, tolerances, measurement, quality, root):
+        from . import assembly as asm_mod
 
-    ``measurement``:
-    * Port distance: ``{"kind": "port_distance", "a": "p1", "port_a": "face_z+", "b": "p2", "port_b": "face_z-", "axis": "z"}``
-    * Part clearance: ``{"kind": "clearance", "a": "p1", "b": "p2"}``
-    * Bounding box extent: ``{"kind": "bbox", "axis": "z"}``
-    """
-    from . import assembly as asm_mod
+        cache = {}
+        nominal_build = asm_mod.build(spec, quality=quality, root=root, cache=cache)
+        nominal_parts = nominal_build["parts"]
+        base_mates = nominal_build["_mates"]
+        indices = {str(m.get("id")): i for i, m in enumerate(base_mates)}
+        self.solids = _MotionSolids()
 
-    t0 = time.perf_counter()
+        self.spec, self.quality, self.root = spec, quality, root
+        self.measurement, self.cache = measurement, cache
+        self.nominal_parts, self.base_mates = nominal_parts, base_mates
+        self.nominal = self.measure(nominal_parts)
+        active = []
+        for idx, item in enumerate(tolerances):
+            tol = abs(float(item.get("tol_mm", item.get("tol", 0.))))
+            if tol <= 1e-12:
+                continue
+            mid = item.get("mate_id")
+            mi = indices.get(str(mid)) if mid is not None else None
+            if mid is not None and mi is None:
+                raise AttaError("unknown_mate", f"unknown tolerance mate {mid!r}", path="tolerances",
+                                fix="use an existing mate id")
+            active.append((str(item.get("id") or f"tol_{idx}"), item, tol, mi))
 
+        # Multiple right-hand sides, one factorization: dx/dp = -Jx^+ Jp.
+        # Limits or a parameter changing the row count need a pose-only re-solve.
+        system = asm_mod._MateSystem(nominal_parts.values(), base_mates)
+        free = system.free
+        nominal_t, nominal_R = system.t[free], system.R[free]
+        _, J, spans = system.evaluate(weighted=True, report=True)
+        rhs = np.zeros((J.shape[0], len(active)))
+        implicit = set()
+        for j, (_, item, _, mi) in enumerate(active):
+            if mi is None:
+                continue
+            mate = base_mates[mi]
+            field = str(item.get("field") or "offset_mm")
+            lo, hi = spans[mi]["span"]
+            grad = _parameter_column(system.parts, mate, field, system.L)
+            if grad is not None and len(grad) == hi - lo:
+                rhs[lo:hi, j] = -grad
+                implicit.add(j)
+        slopes = (np.linalg.lstsq(J.toarray(), rhs, rcond=1e-10)[0] if implicit
+                  else np.zeros((J.shape[1], len(active))))
+
+        self.active, self.implicit, self.slopes = active, implicit, slopes
+        self.system, self.nominal_t, self.nominal_R = system, nominal_t, nominal_R
+
+    def __getstate__(self):
+        # Native solid handles are process-local. Recreate them lazily.
+        return dict(vars(self), solids=_MotionSolids())
+
+    @staticmethod
     def _apply_delta(base_spec: Mapping, item: Mapping, delta: float) -> dict:
         doc = copy.deepcopy(dict(base_spec))
         model = doc.setdefault("model", {})
@@ -618,14 +652,10 @@ def tolerance_stack(
                     break
         return doc
 
-    cache = {}
-    nominal_build = asm_mod.build(spec, quality=quality, root=root, cache=cache)
-    nominal_parts = nominal_build["parts"]
-    base_mates = nominal_build["_mates"]
-    indices = {str(m.get("id")): i for i, m in enumerate(base_mates)}
-    solids = _MotionSolids()
+    def measure(self, parts):
+        from . import assembly as asm_mod
 
-    def measure(parts):
+        measurement = self.measurement
         kind = str(measurement.get("kind") or "port_distance").strip().lower()
         ax = measurement.get("axis")
         if kind == "port_distance":
@@ -646,7 +676,9 @@ def tolerance_stack(
         if kind == "clearance":
             a, b = parts[str(measurement["a"])], parts[str(measurement["b"])]
             try:
-                handles = solids if a.mesh is nominal_parts[a.id].mesh and b.mesh is nominal_parts[b.id].mesh else _MotionSolids()
+                unchanged = (a.mesh is self.nominal_parts[a.id].mesh and
+                             b.mesh is self.nominal_parts[b.id].mesh)
+                handles = self.solids if unchanged else _MotionSolids()
                 bound = math.dist(a.pose.point(a.mesh.verts[0]), b.pose.point(b.mesh.verts[0]))
                 return 1000. * _gap(handles.get(a), handles.get(b), bound)
             except (ImportError, RuntimeError, ValueError):
@@ -654,63 +686,62 @@ def tolerance_stack(
         raise AttaError("bad_measurement", "unknown measurement kind %r" % kind,
                         path="measurement.kind", fix="use port_distance, clearance, or bbox")
 
-    nominal = measure(nominal_parts)
-    active = []
-    for idx, item in enumerate(tolerances):
-        tol = abs(float(item.get("tol_mm", item.get("tol", 0.))))
-        if tol <= 1e-12:
-            continue
-        mid = item.get("mate_id")
-        mi = indices.get(str(mid)) if mid is not None else None
-        if mid is not None and mi is None:
-            raise AttaError("unknown_mate", f"unknown tolerance mate {mid!r}", path="tolerances",
-                            fix="use an existing mate id")
-        active.append((str(item.get("id") or f"tol_{idx}"), item, tol, mi))
+    def predicted(self, delta):
+        self.system.perturb(self.system.free, self.nominal_t, self.nominal_R, self.slopes @ delta)
+        return self.system.placed()
 
-    # Multiple right-hand sides, one factorization: dx/dp = -Jx^+ Jp.
-    # Limits or a parameter changing the row count need a pose-only re-solve.
-    system = asm_mod._MateSystem(nominal_parts.values(), base_mates)
-    free = system.free
-    nominal_t, nominal_R = system.t[free], system.R[free]
-    _, J, spans = system.evaluate(weighted=True, report=True)
-    rhs = np.zeros((J.shape[0], len(active)))
-    implicit = set()
-    for j, (_, item, _, mi) in enumerate(active):
-        if mi is None:
-            continue
-        mate = base_mates[mi]
-        field = str(item.get("field") or "offset_mm")
-        lo, hi = spans[mi]["span"]
-        grad = _parameter_column(system.parts, mate, field, system.L)
-        if grad is not None and len(grad) == hi - lo:
-            rhs[lo:hi, j] = -grad
-            implicit.add(j)
-    slopes = (np.linalg.lstsq(J.toarray(), rhs, rcond=1e-10)[0] if implicit
-              else np.zeros((J.shape[1], len(active))))
+    def __call__(self, delta):
+        from . import assembly as asm_mod
 
-    def predicted(delta):
-        system.perturb(free, nominal_t, nominal_R, slopes @ delta)
-        return system.placed()
-
-    def evaluate(delta):
+        active = self.active
         # A geometry change can move ports or change attachment transforms.
         # Only that case requires a rebuild. Unchanged part meshes stay cached.
         if any(mi is None and d != 0 for d, (_, _, _, mi) in zip(delta, active)):
-            doc = spec
+            doc = self.spec
             for d, (_, item, _, _) in zip(delta, active):
                 if d:
-                    doc = _apply_delta(doc, item, d)
-            return measure(asm_mod.build(doc, quality=quality, root=root, cache=cache)["parts"])
-        mates = [dict(m) for m in base_mates]
+                    doc = self._apply_delta(doc, item, d)
+            built = asm_mod.build(doc, quality=self.quality, root=self.root, cache=self.cache)
+            return self.measure(built["parts"])
+        mates = [dict(m) for m in self.base_mates]
         for d, (_, item, _, mi) in zip(delta, active):
             if d and mi is not None:
                 key = str(item.get("field") or "offset_mm")
                 mates[mi][key] = float(mates[mi].get(key, 0.)) + d
-        seed = predicted(delta)
+        seed = self.predicted(delta)
         solved = asm_mod.solve_poses(list(seed.values()), mates, _diagnostics=False,
                                      _allow_conflict_analysis=False, _multi_start=False)
-        return measure(solved["parts"])
+        return self.measure(solved["parts"])
 
+
+def tolerance_stack(
+    spec: Mapping[str, Any],
+    tolerances: list[Mapping[str, Any]],
+    measurement: Mapping[str, Any],
+    *,
+    monte_carlo: int = 0,
+    seed: int = 42,
+    quality: str = "draft",
+    root=None,
+    workers: int | None = None,
+) -> dict:
+    """Worst-Case + RSS (3-sigma) + optional Monte-Carlo tolerance stack-up.
+
+    Set workers (or ATTA_WORKERS) for one independent SeedSequence per
+    trial. Omitting both preserves the original single-stream serial samples.
+
+    Each tolerance row:
+    * Mate tolerance: ``{"id": "t1", "mate_id": "m1", "field": "offset_mm", "tol_mm": 0.2}``
+    * Part param tolerance: ``{"id": "t2", "part": "shaft", "param": "radius", "tol_mm": 0.05}``
+
+    ``measurement``:
+    * Port distance: ``{"kind": "port_distance", "a": "p1", "port_a": "face_z+", "b": "p2", "port_b": "face_z-", "axis": "z"}``
+    * Part clearance: ``{"kind": "clearance", "a": "p1", "b": "p2"}``
+    * Bounding box extent: ``{"kind": "bbox", "axis": "z"}``
+    """
+    t0 = time.perf_counter()
+    trials = _ToleranceTrials(spec, tolerances, measurement, quality, root)
+    nominal, active = trials.nominal, trials.active
     sens_rows = []
     wc_half = rss_sq = 0.
     for j, (tid, item, tol, mi) in enumerate(active):
@@ -719,10 +750,10 @@ def tolerance_stack(
         h = 1e-4 if mi is not None else 1e-3
         delta = np.zeros(len(active))
         delta[j] = h
-        if j in implicit:
-            vp, vm = measure(predicted(delta)), measure(predicted(-delta))
+        if j in trials.implicit:
+            vp, vm = trials.measure(trials.predicted(delta)), trials.measure(trials.predicted(-delta))
         else:
-            vp, vm = evaluate(delta), evaluate(-delta)
+            vp, vm = trials(delta), trials(-delta)
         slope = (vp - vm) / (2. * h)
         contrib = abs(slope) * tol
         wc_half += contrib
@@ -753,11 +784,19 @@ def tolerance_stack(
 
     mc_report = None
     if int(monte_carlo) > 0:
-        rng = np.random.default_rng(int(seed))
-        samples = []
-        for _ in range(int(monte_carlo)):
-            delta = rng.normal(size=len(active)) * np.array([row[2] / 3. for row in active])
-            samples.append(evaluate(delta))
+        count = int(monte_carlo)
+        trial_sigma = np.array([row[2] / 3. for row in active])
+        if workers is None and "ATTA_WORKERS" not in os.environ:
+            rng = np.random.default_rng(int(seed))
+            samples = [trials(rng.normal(size=len(active)) * trial_sigma) for _ in range(count)]
+        else:
+            from .solve import _ProcessBatches
+
+            seeds = np.random.SeedSequence(int(seed)).spawn(count)
+            deltas = [np.random.default_rng(child).normal(size=len(active)) * trial_sigma
+                      for child in seeds]
+            with _ProcessBatches(trials, workers) as pool:
+                samples = list(pool.map(deltas))
         arr = np.asarray(samples, dtype=np.float64)
         mc_report = {
             "n": len(samples),

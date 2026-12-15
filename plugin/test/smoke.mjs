@@ -18,12 +18,12 @@
 //      dsh-blender-plugin) must never be shadowed or broken by us.
 //
 // Run: node plugin/test/smoke.mjs        (exit code 0 = all pass)
-// No network, no npm install, no DSH host required.  Two checks are marked
+// No network, no npm install, no DSH host required.  Optional checks are marked
 // SKIPPED when python/atta is genuinely unavailable — they are reported, not
 // silently dropped, because a green run must not imply coverage it lacks.
 
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -108,13 +108,19 @@ for (const seam of ['losslessSanitize', 'resolveDefineTool', 'resolveRoot', 'res
 describe('2. tool naming (must never collide with another plugin in the profile)')
 
 const specs = typeof I.toolSpecs === 'function' ? I.toolSpecs() : []
-check('declares exactly 15 geometry tools', specs.length === 15,
-  'got ' + String(specs.length))
+const coreNames = ['atta_model', 'atta_inspect', 'atta_deliver', 'atta_module']
+eq('the primary tools match gauss-core in order', specs.map((s) => s.name), coreNames)
+check('the four DSH schemas fit the core context budget', JSON.stringify(specs).length < 4200)
+check('building uses a Spec v3 or model_id and patches', specs[0].parameters.spec?.type === 'object' &&
+  specs[0].parameters.model_id?.type === 'string' && specs[0].parameters.patches?.type === 'object' &&
+  !('recipe' in specs[0].parameters))
+eq('module discovery is progressive', specs[3].parameters.action.enum,
+  ['list', 'profile', 'enable', 'disable', 'skill', 'call', 'doctor'])
 check('every tool name starts with atta_',
   specs.every((s) => s.name.startsWith('atta_')),
   specs.map((s) => s.name).filter((n) => !n.startsWith('atta_')).join(','))
 check('the geometry surface stays in one atta_* namespace',
-  specs.filter((s) => s.name.startsWith('atta_')).length === 15,
+  specs.filter((s) => s.name.startsWith('atta_')).length === coreNames.length,
   'atta=' + String(specs.filter((s) => s.name.startsWith('atta_')).length))
 check('no tool name uses the blender_ prefix (reference plugin owns it)',
   specs.every((s) => !s.name.startsWith('blender_')))
@@ -258,7 +264,7 @@ function fakeDefineTool(options) {
 
 {
   // The critical path: the host package could not be resolved at all.
-  const { ctx, registered, logs } = fakeContext()
+  const { ctx, registered, effects, logs } = fakeContext()
   let threw = null
   try {
     mod.apply(ctx, {}, { defineTool: undefined })
@@ -270,7 +276,7 @@ function fakeDefineTool(options) {
   check('apply() never throws', threw === null, threw ? String(threw.message).slice(0, 160) : '')
   check('apply() registers tools or a diagnostic', registered.length > 0 || logs.length > 0)
   check('every registration is wrapped in ctx.effect',
-    registered.length === 0 || logs.length > 0)
+    effects.length >= registered.length)
 }
 
 {
@@ -278,7 +284,7 @@ function fakeDefineTool(options) {
   const { ctx, registered, logs } = fakeContext()
   const broken = await import(pathToFileURL(ENTRY).href)
   // Simulate the unresolved host by handing apply a resolution that failed.
-  const original = broken.__internals.HOST_API
+  const original = { ...broken.__internals.HOST_API }
   const restore = () => { Object.assign(broken.__internals.HOST_API, original) }
   Object.assign(broken.__internals.HOST_API, {
     ok: false,
@@ -338,7 +344,7 @@ function fakeDefineTool(options) {
   // Double installation: the host already has our tools. Registering twice
   // makes the host reject the second attempt, which looks like a vanished
   // plugin. We must detect it and explain instead.
-  const { ctx, registered } = fakeContext({ existingTool: 'atta_doctor' })
+  const { ctx, registered } = fakeContext({ existingTool: 'atta_module' })
   let threw = null
   try { mod.apply(ctx, {}, { defineTool: fakeDefineTool }) } catch (error) { threw = error }
   check('double installation does not throw', threw === null)
@@ -356,7 +362,7 @@ describe('5. registered surface (through a stand-in host defineTool)')
 {
   const { ctx, registered } = fakeContext()
   mod.apply(ctx, {}, { defineTool: fakeDefineTool })
-  check('all 15 tools registered', registered.length === 15, 'got ' + String(registered.length))
+  check('all four tools registered', registered.length === coreNames.length, 'got ' + String(registered.length))
   check('registered names match the declared specs',
     JSON.stringify(registered.map((t) => t.name).sort()) === JSON.stringify(specs.map((s) => s.name).sort()))
   check('every tool declares an executable execute()',
@@ -368,14 +374,15 @@ describe('5. registered surface (through a stand-in host defineTool)')
     JSON.stringify(registered.map((t) => t.output && t.output.schema && t.output.schema.type)))
   check('every tool is concurrency-annotated',
     registered.every((t) => typeof t.isConcurrencySafe === 'function'))
-  // Model-mutating verbs must NOT advertise concurrency safety.
-  for (const name of ['atta_model', 'atta_variant', 'atta_deliver', 'atta_run', 'atta_verify', 'atta_preview', 'atta_conjure']) {
-    const tool = registered.find((t) => t.name === name)
-    check(name + ' is not advertised as concurrency-safe', tool && tool.isConcurrencySafe({}) === false)
-  }
-  for (const name of ['atta_doctor', 'atta_catalog', 'atta_spec', 'atta_describe', 'atta_design']) {
-    const tool = registered.find((t) => t.name === name)
-    check(name + ' is advertised as concurrency-safe', tool && tool.isConcurrencySafe({}) === true)
+  const probe = registered.find((t) => t.name === 'atta_inspect').parameters.probe
+  eq('the DSH probe union supports names, objects and lists', probe.oneOf.map((v) => v.type),
+    ['string', 'object', 'array'])
+  eq('lists can mix probe forms', probe.oneOf[2].items.oneOf, probe.oneOf.slice(0, 2))
+  check('every DSH property has a type or oneOf', registered.every((tool) =>
+    Object.values(tool.parameters).every((p) => p.type || p.oneOf)))
+  // Even inspection can write a verification receipt in the shared workspace.
+  for (const tool of registered) {
+    check(tool.name + ' is serialized by the host', tool.isConcurrencySafe({}) === false)
   }
 }
 
@@ -383,7 +390,7 @@ describe('5. registered surface (through a stand-in host defineTool)')
 describe('6. render contract (text block first, images forwarded)')
 
 {
-  const tool = I.buildTool(fakeDefineTool, specs.find((s) => s.name === 'atta_doctor'),
+  const tool = I.buildTool(fakeDefineTool, specs.find((s) => s.name === 'atta_inspect'),
     fakeContext().ctx, {})
   const value = { text: 'hello' + String.fromCharCode(10) + 'more' }
   const blocks = tool.output.render({}, value)
@@ -454,6 +461,9 @@ check('plugin does not hard-code the checkout root in the shipped entry', (() =>
   check('Windows does not require python3', !win.some((c) => c.label === 'python3'))
 }
 {
+  const exe = 'C:\\Program Files\\Atta v1.3\\Scripts\\python.exe'
+  const pinned = I.pythonCandidates({ env: { ATTA_PYTHON: exe }, platform: 'win32' })[0]
+  check('a Windows interpreter path containing spaces is one executable', pinned.cmd === exe && pinned.args.length === 0)
   const split = I.pythonCandidates({ env: { ATTA_PYTHON: 'py -3.12' }, root: null, platform: 'win32' })
   check('ATTA_PYTHON with arguments is split into cmd + args',
     split[0].cmd === 'py' && JSON.stringify(split[0].args) === '["-3.12"]')
@@ -468,6 +478,7 @@ check('plugin does not hard-code the checkout root in the shipped entry', (() =>
   check('ATTA_HOME is the user workspace, never the checkout', env.ATTA_HOME === '/ws')
   check('unbuffered + utf8 output is forced (Windows cp1252 breaks JSON)',
     env.PYTHONUNBUFFERED === '1' && env.PYTHONIOENCODING === 'utf-8')
+  check('the same checkout is added only once', I.buildPythonEnv({ env, root: '/repo' }).PYTHONPATH === env.PYTHONPATH)
   const noRoot = I.buildPythonEnv({ env: {}, root: null, workspace: null })
   check('a pip-installed engine needs no PYTHONPATH or ATTA_ROOT',
     noRoot.PYTHONPATH === undefined && noRoot.ATTA_ROOT === undefined)
@@ -511,7 +522,7 @@ check('plugin does not hard-code the checkout root in the shipped entry', (() =>
   // running the engine under a different environment than the user chose is how
   // "works on my machine" geometry bugs happen. Fail loudly instead.
   I.resetPythonCache()
-  const result = await I.callTool('atta_doctor', {}, { workspace: os.tmpdir(), python: '/definitely/missing' })
+  const result = await I.callTool('atta_module', { action: 'doctor' }, { workspace: os.tmpdir(), python: '/definitely/missing' })
   check('callTool with no interpreter returns an envelope', result && typeof result.ok === 'boolean')
   check('the envelope is marked failed', result.ok === false)
   check('the envelope carries a machine-readable code', result.error && typeof result.error.code === 'string',
@@ -525,68 +536,95 @@ check('plugin does not hard-code the checkout root in the shipped entry', (() =>
     /unset it/.test(String(result.error && result.error.message)))
   check('the envelope never leaks a stack trace', !/\n\s+at /.test(String(result.error && result.error.message)))
   check('the envelope is lossless', isLossless(result))
-  // Unpinned, the same call must auto-detect whatever this machine provides.
-  I.resetPythonCache()
-  const auto = await I.callTool('atta_doctor', {}, { workspace: os.tmpdir() })
-  check('without a pin, auto-detection is used and yields an envelope',
-    auto && typeof auto.ok === 'boolean')
-  check('without a pin the engine either runs or reports a readable reason',
-    auto.ok === true || (auto.error && typeof auto.error.code === 'string'),
-    String(auto.error && auto.error.code))
   I.resetPythonCache()
 }
 
 // ── 8. engine round trip (only when a real interpreter + atta exist) ─────────
 describe('8. engine round trip (needs python + importable atta)')
 
-function findWorkingPython() {
-  const probe = 'import atta,atta.cli,numpy,sys;sys.stdout.write(atta.__version__)'
-  for (const cmd of ['python3', 'python']) {
-    try {
-      const out = execFileSync(cmd, ['-c', probe], {
-        cwd: path.dirname(PLUGIN_DIR), stdio: ['ignore', 'pipe', 'ignore'], timeout: 20000,
-      })
-      if (String(out).trim()) return { cmd, version: String(out).trim() }
-    } catch (_error) { /* try the next one */ }
-  }
-  return null
+const root = I.resolveRoot({}).root
+const resolved = await I.resolvePython({ root })
+const python = resolved.python
+const boxSpec = {
+  schema: 'atta.spec/v3',
+  name: 'smoke_box',
+  model: { kind: 'graph', features: [{ id: 'body', op: 'box', args: { size: [20, 12, 8] } }] },
 }
-
-const python = findWorkingPython()
 if (!python) {
-  skip('engine round trip', 'no python interpreter can import atta.cli')
+  if (process.env.ATTA_PYTHON) check('the explicitly pinned engine is available', false, resolved.error)
+  else skip('engine round trip', resolved.error)
 } else {
-  const root = path.dirname(PLUGIN_DIR)
-  I.resetPythonCache()
-  const resolved = await I.resolvePython({
-    root: root, workspace: os.tmpdir(),
-    candidates: [{ cmd: python.cmd, args: [], label: python.cmd, source: 'test' }],
-  })
-  check('resolvePython verifies the engine by importing atta', resolved.ok === true,
-    resolved.ok ? '' : String(resolved.error).slice(0, 200))
-  check('resolvePython reports the engine version', resolved.ok && typeof resolved.version === 'string',
-    String(resolved.ok && resolved.version))
+  check('the engine reports the expected version', resolved.version === '1.4.0beta', resolved.version)
+  const schemas = JSON.parse(execFileSync(python.cmd, [...python.args, '-c',
+    'import json; from atta.agent.tools import CORE_TOOLS; print(json.dumps(CORE_TOOLS))'], {
+    env: I.buildPythonEnv({ root }), timeout: 20000, windowsHide: true, encoding: 'utf8',
+  }))
+  eq('every DSH parameter matches the live Python core schema',
+    specs.map((s) => [s.name, s.parameters]), schemas.map((s) => [s.name, s.inputSchema.properties]))
 
-  // A real CLI call, through the plugin's own path.
-  const doctor = await I.callTool('atta_doctor', {}, { workspace: mkdtempSync(path.join(os.tmpdir(), 'atta-smoke-')) })
-  check('atta_doctor round-trips through the CLI', doctor.ok === true,
-    doctor.ok ? '' : String(doctor.error && doctor.error.message).slice(0, 300))
-  check('atta_doctor returns engine data', doctor.ok && doctor.data && typeof doctor.data === 'object')
-  check('the doctor envelope survives the lossless gate', isLossless(losslessSanitize(doctor).value))
-  check('the doctor envelope names its tool', doctor.tool === 'atta_doctor', String(doctor.tool))
-  check('the doctor envelope reports the workspace, not the checkout',
-    doctor.ok && JSON.stringify(doctor.data).includes('workspace'))
-
-  // A bad tool name must come back as a value with a code, not a crash.
-  const bogus = await I.callTool('atta_not_a_tool', {}, { workspace: mkdtempSync(path.join(os.tmpdir(), 'atta-smoke-')) })
-  check('an unknown verb degrades to an error envelope', bogus.ok === false)
-  check('an unknown verb is lossless', isLossless(losslessSanitize(bogus).value))
-
-  // The full tool surface must produce host-legal envelopes for a cheap call.
-  const catalog = await I.callTool('atta_catalog', {}, { workspace: mkdtempSync(path.join(os.tmpdir(), 'atta-smoke-')) })
-  check('atta_catalog round-trips', catalog.ok === true,
-    catalog.ok ? '' : String(catalog.error && catalog.error.message).slice(0, 200))
-  check('atta_catalog output is lossless', isLossless(losslessSanitize(catalog).value))
+  const workspace = mkdtempSync(path.join(os.tmpdir(), 'atta smoke-'))
+  try {
+    const { ctx, registered } = fakeContext()
+    const pngs = []
+    ctx.get = (service) => service === 'attachments' && {
+      async saveImage({ data, mediaType, name }) {
+        pngs.push(data)
+        // Intentionally omit optional width and height to exercise the exit gate.
+        return { attachmentId: String(pngs.length), mediaType, name, bytes: data.length }
+      },
+    }
+    mod.apply(ctx, { workspace }, { defineTool: fakeDefineTool })
+    const run = async (name, args) => {
+      const tool = registered.find((item) => item.name === name)
+      const output = await tool.execute(args)
+      check(name + ' returns a lossless host value', isLossless(output))
+      const result = JSON.parse(output.text.split('\n')[0])
+      check(name + ' round-trips through the CLI', result.ok && result.tool === name,
+        JSON.stringify(result.error)?.slice(0, 300))
+      return { data: result.data, blocks: tool.output.render(args, output) }
+    }
+    const { data: doctor } = await run('atta_module', { action: 'doctor' })
+    check(
+      'diagnostics identify the isolated workspace',
+      Boolean(doctor?.workspace) && realpathSync.native(doctor.workspace) === realpathSync.native(workspace),
+      doctor?.workspace,
+    )
+    check('core previews and exports work without Blender',
+      doctor?.preview?.backend === 'native_numpy' && doctor?.export?.blender_required === false)
+    const { data: list } = await run('atta_module', { action: 'list' })
+    check('all seven optional tools are discoverable', list?.modules?.length === 7 &&
+      list.modules.some((m) => m.name === 'seeds' && m.tool === 'atta_seed'))
+    const { data: skill } = await run('atta_module', { action: 'skill', module: 'seeds' })
+    check('module instructions load on demand', skill?.skill?.includes('sprout'))
+    const { data: seeds } = await run('atta_module', {
+      action: 'call', module: 'seeds', op: 'search', args: { limit: 1 },
+    })
+    check('a module call can search seeds without registration', seeds?.shown === 1 && seeds.cards[0]?.hash)
+    const direct = await I.callTool('atta_seed', { op: 'search', limit: 1 }, { workspace })
+    check('the direct module alias returns the same seed', direct.ok && direct.data.cards[0].hash === seeds.cards[0].hash)
+    const { data: built } = await run('atta_model', { spec: boxSpec })
+    check('the model has a reusable id and measured topology', built?.model_id && built.facts?.closed)
+    const model_id = built?.model_id
+    const { data: inspected, blocks } = await run('atta_inspect', {
+      model_id, probe: 'bbox', verify: true, preview: true, preview_modes: ['normal'], res: 128,
+    })
+    check('inspection includes a receipt and requested probe',
+      inspected?.model_id === model_id && inspected?.verify?.verdict === 'pass' && inspected?.probes?.bbox)
+    check('each native PNG reaches the host exactly once', pngs.length === 1 &&
+      pngs[0].subarray(0, 8).toString('hex') === '89504e470d0a1a0a' &&
+      blocks.length === 2 && blocks[1].attachment?.mediaType === 'image/png')
+    const { data: delivered } = await run('atta_deliver', { model_id, formats: ['glb'] })
+    check('delivery writes a native GLB and manifest after verification',
+      delivered?.status === 'ok' && delivered.backend === 'native' && delivered.verify.verdict === 'pass' &&
+      existsSync(delivered.manifest_path) && readFileSync(delivered.files[0].path).toString('ascii', 0, 4) === 'glTF')
+    const bogus = await I.callTool('atta_not_a_tool', {}, { workspace })
+    check('an unknown tool is a structured failure', !bogus.ok && bogus.error?.code === 'unknown_tool' && isLossless(bogus))
+    const warn = await I.callTool('atta_module', { action: 'list', bogus: true }, { workspace })
+    check('the bridge preserves argument warnings', warn.ok && warn.warnings?.[0].code === 'ignored_argument')
+  } finally {
+    rmSync(workspace, { recursive: true, force: true })
+    I.resetPythonCache()
+  }
 }
 
 // ── 8b. the REAL host packages (best evidence available without a live host) ──
@@ -604,13 +642,14 @@ const realHost = await (async () => {
     try {
       const tools = await import(pathToFileURL(candidate).href)
       if (typeof tools.defineTool !== 'function') continue
-      const utilsDir = path.resolve(path.dirname(candidate), '..', '..', 'dsh-util-values')
-      for (const rel of ['lib/index.mjs', 'lib/index.js']) {
-        const utils = path.join(utilsDir, rel)
-        if (!existsSync(utils)) continue
-        const values = await import(pathToFileURL(utils).href)
-        if (typeof values.snapshotJsonValue === 'function') {
-          return { tools, values, from: candidate }
+      // The host has shipped its lossless gate in both packages.
+      for (const sibling of ['dsh-util-values', 'dsh-session']) {
+        const dir = path.resolve(path.dirname(candidate), '..', '..', sibling)
+        for (const entry of I.packageEntryCandidates(dir)) {
+          const values = await import(pathToFileURL(entry).href)
+          if (typeof values.snapshotJsonValue === 'function') {
+            return { tools, values, from: candidate }
+          }
         }
       }
       return { tools, values: null, from: candidate }
@@ -619,22 +658,27 @@ const realHost = await (async () => {
   return null
 })()
 
+if (process.env.ATTA_REQUIRE_DSH_HOST === '1') {
+  check('required DSH validators and configuration schema loaded',
+    realHost?.values && I.HOST_API.ok && I.schemaResolve.have)
+}
 if (!realHost) {
   skip('real host validator checks', 'dsh-tools not resolvable in this environment')
 } else {
   check('the real host defineTool was located', typeof realHost.tools.defineTool === 'function',
     realHost.from)
   const realRegistered = []
+  const hostWorkspace = mkdtempSync(path.join(os.tmpdir(), 'atta-host-'))
   const realCtx = {
-    logger: { warn() {}, info() {} },
+    logger: { warn(m) { console.log(m) }, info() {} },
     effect(fn) { fn() },
     tools: { register(d) { realRegistered.push(d); return () => {} }, get() {} },
   }
   let applyThrew = null
-  try { mod.apply(realCtx, {}, { defineTool: realHost.tools.defineTool }) } catch (error) { applyThrew = error }
+  try { mod.apply(realCtx, { workspace: hostWorkspace }, { defineTool: realHost.tools.defineTool }) } catch (error) { applyThrew = error }
   check('apply() registers the surface through the REAL defineTool', applyThrew === null,
     applyThrew ? String(applyThrew.message).slice(0, 200) : '')
-  check('all 15 tools survive real defineTool validation', realRegistered.length === 15,
+  check('all four tools survive real defineTool validation', realRegistered.length === coreNames.length,
     'registered=' + String(realRegistered.length))
   check('the real host compiled a parameter schema for every tool',
     realRegistered.every((t) => t.parameters && t.parameters.type === 'object'))
@@ -654,9 +698,9 @@ if (!realHost) {
     // Real envelopes from real engine calls must also pass.
     if (python) {
       I.resetPythonCache()
-      const envelope = await I.callTool('atta_doctor', {}, { workspace: os.tmpdir() })
+      const envelope = await I.callTool('atta_module', { action: 'doctor' }, { workspace: hostWorkspace })
       const gated = realHost.values.snapshotJsonValue(I.losslessSanitize(envelope).value)
-      check('a real atta_doctor envelope passes the REAL lossless gate', gated !== undefined)
+      check('a real atta_module envelope passes the REAL lossless gate', gated !== undefined)
       if (envelope.ok) {
         const rendered = I.resultEnvelope(I.losslessSanitize(envelope), 'summary', [])
         check('the rendered tool result passes the REAL lossless gate',
@@ -666,24 +710,23 @@ if (!realHost) {
       skip('real envelope gate check', 'no python interpreter can import atta')
     }
   } else {
-    skip('real lossless gate checks', 'dsh-util-values not found next to dsh-tools')
+    skip('real lossless gate checks', 'no snapshotJsonValue export next to dsh-tools')
   }
 
   // The model-facing schemas must accept the arguments a model will really send.
   const argumentCases = [
-    ['atta_doctor', {}],
-    ['atta_doctor', { deep: true }],
-    ['atta_spec', { op: 'validate', spec: { model: { kind: 'recipe' } } }],
-    ['atta_model', { recipe: 'product.mug', params: { height: 90 } }],
-    ['atta_describe', { probe: { op: 'raycast', axis: 'z', res: [32, 32] } }],
-    ['atta_describe', { probe: ['bbox', 'wall'] }],
-    ['atta_describe', { probe: 'bbox' }],
-    ['atta_preview', { materials: { '*': 'ceramic' } }],
-    ['atta_preview', { materials: 'ceramic' }],
-    ['atta_preview', { aspect: 'square' }],
-    ['atta_preview', { aspect: 1.5 }],
-    ['atta_verify', { constraints: { min_wall_mm: 2.5 } }],
-    ['atta_run', { steps: [{ tool: 'atta_model', args: { recipe: 'product.mug' } }] }],
+    ['atta_module', { action: 'doctor', args: { deep: false } }],
+    ['atta_module', { action: 'call', module: 'seeds', op: 'search', args: { limit: 1 } }],
+    ['atta_module', { action: 'skill', module: 'solver' }],
+    ['atta_model', { op: 'validate', spec: boxSpec }],
+    ['atta_model', { spec: boxSpec, quality: 'draft' }],
+    ['atta_inspect', { probe: { op: 'raycast', axis: 'z', res: [32, 32] } }],
+    ['atta_inspect', { probe: ['bbox', 'wall'] }],
+    ['atta_inspect', { probe: ['bbox', { op: 'topology' }] }],
+    ['atta_inspect', { probe: 'bbox' }],
+    ['atta_inspect', { preview: true, preview_modes: ['normal'], res: 128 }],
+    ['atta_inspect', { constraints: { min_wall_mm: 2.5 } }],
+    ['atta_deliver', { formats: ['stl'], allow_degraded: false }],
   ]
   let rejected = 0
   for (const [name, args] of argumentCases) {
@@ -702,6 +745,7 @@ if (!realHost) {
   }
   check('no realistic argument payload is rejected by the real host schemas', rejected === 0,
     'rejected=' + String(rejected))
+  rmSync(hostWorkspace, { recursive: true, force: true })
   I.resetPythonCache()
 }
 
@@ -733,7 +777,7 @@ describe('8c. coexistence with the reference blender plugin (one shared profile)
 
   mod.apply(makeSharedCtx('atta'), {}, { defineTool: fakeDefineTool })
   const attaNames = [...shared.keys()].filter((n) => n.startsWith('atta_'))
-  check('atta registers its 15 atta_* tools into a shared registry', attaNames.length === 15,
+  check('atta registers its four atta_* tools into a shared registry', attaNames.length === coreNames.length,
     'got ' + String(attaNames.length))
 
   // The reference plugin's namespace appears in the same registry.
@@ -750,7 +794,7 @@ describe('8c. coexistence with the reference blender plugin (one shared profile)
   check('a second atta copy in the same profile does not throw', threw === null,
     threw ? String(threw.message).slice(0, 160) : '')
   check('the second copy adds only the diagnostic, not duplicates',
-    [...shared.keys()].filter((n) => n.startsWith('atta_')).length === 16,
+    [...shared.keys()].filter((n) => n.startsWith('atta_')).length === coreNames.length + 1,
     [...shared.keys()].filter((n) => n.startsWith('atta_')).length + ' atta_* names')
   check('the duplicate is explained in the log',
     shared.log.some((line) => /ALREADY LOADED/.test(line)), shared.log.join(' | ').slice(0, 200))
@@ -768,7 +812,7 @@ describe('8c. coexistence with the reference blender plugin (one shared profile)
 // ── 9. package manifest contract ─────────────────────────────────────────────
 describe('9. package manifest (what the DSH plugin manager actually reads)')
 
-check('version is 1.3.6-beta.0', PKG.version === '1.3.6-beta.0' && I.VERSION === PKG.version, String(PKG.version) + ' / ' + String(I.VERSION))
+check('version is 1.4.0-beta.0', PKG.version === '1.4.0-beta.0' && I.VERSION === PKG.version, String(PKG.version) + ' / ' + String(I.VERSION))
 check('package is ESM ("type": "module")', PKG.type === 'module', String(PKG.type))
 check('main points at the shipped entry', PKG.main === './lib/index.js', String(PKG.main))
 check('declares dsh.bundle.patch', Boolean(PKG.dsh && PKG.dsh.bundle && PKG.dsh.bundle.patch))
@@ -903,6 +947,7 @@ describe('11. bundled skill (optional; must never break the tool surface)')
     const detail = await provider.get()
     check('the skill has a valid kebab-case name', /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(detail.name), detail.name)
     check('the skill has a description', typeof detail.description === 'string' && detail.description.length > 20)
+    check('the skill covers the live core', coreNames.every((name) => detail.content.includes(name)))
     check('the skill has body content', typeof detail.content === 'string' && detail.content.length > 100)
     check('the skill declares model + user invocation',
       detail.invocation.modelInvocable === true && detail.invocation.userInvocable === true)
@@ -946,7 +991,7 @@ describe('12. host API resolution (must degrade, never throw)')
   // Explicit `candidates` REPLACE the filesystem ladder (that is the documented
   // contract, and it is what makes this testable), so a bogus list must fail
   // cleanly rather than quietly reaching for the real package.
-  const result = await I.resolvePackage(['@deepseek-ai/dsh-tools'],
+  const result = await I.resolvePackage(['@atta/absent-smoke-module'],
     (m) => (m && typeof m.defineTool === 'function' ? m.defineTool : undefined),
     { candidates: ['/definitely/not/a/module.mjs'] })
   check('resolvePackage returns a result object', result && typeof result.ok === 'boolean')
@@ -997,7 +1042,7 @@ describe('12. host API resolution (must degrade, never throw)')
   const fake = mkdtempSync(path.join(os.tmpdir(), 'atta-fakehost-'))
   const fakeFile = path.join(fake, 'index.mjs')
   writeFileSync(fakeFile, 'export const notDefineTool = 1\n', 'utf8')
-  const result = await I.resolvePackage(['@deepseek-ai/dsh-tools'], (m) => m.defineTool, { candidates: [fakeFile] })
+  const result = await I.resolvePackage(['@atta/absent-smoke-module'], (m) => m.defineTool, { candidates: [fakeFile] })
   check('a module without defineTool is rejected', result.ok === false)
   check('the rejection explains the export shape',
     result.tried.some((t) => t.includes('unexpected export shape')), result.tried.slice(-1).join(''))
@@ -1005,8 +1050,8 @@ describe('12. host API resolution (must degrade, never throw)')
 }
 {
   // packageEntryCandidates must not guess: schemastery ships lib/index.mjs.
-  const smDir = path.join(os.homedir(), '.dsh', 'profiles', 'node_modules', '@deepseek-ai', 'schemastery')
-  if (existsSync(smDir)) {
+  const smDir = I.nodeModulesRoots().map((dir) => path.join(dir, '@deepseek-ai', 'schemastery')).find(existsSync)
+  if (smDir) {
     const entries = I.packageEntryCandidates(smDir)
     check('packageEntryCandidates reads exports from package.json',
       entries.some((e) => e.endsWith('.mjs') || e.endsWith('.js')), entries.join(' | ').slice(0, 160))
@@ -1046,6 +1091,5 @@ if (failures.length) {
   process.exit(1)
 }
 console.log('\nAll smoke checks passed.')
-console.log('NOTE: this suite runs WITHOUT a live DSH host. Tool registration, config')
-console.log('      schema application and the host lossless gate are exercised through')
-console.log('      faithful stand-ins; a real host round trip stays untested here.')
+console.log(realHost ? 'Used installed DSH validators with an isolated test context.'
+  : 'Used a stand-in DSH context. See the optional host checks above.')

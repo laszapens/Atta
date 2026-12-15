@@ -1,35 +1,37 @@
-# Shape coverage
+# Shape coverage in Atta v1.4.0beta (`forma-hands`)
 
-> **v1.3.x Blank-Slate Migration Note (`v1.3.1beta` → `v1.3.2beta`)**: Core Atta is now a
-> blank-slate kernel (`len(recipes.all_recipes()) == 0`, **77** pure geometry ops).
-> All **46** recipes documented below have been migrated into pure declarative
-> `ATTA-SEED v1` seeds bundled in [`seeds/`](../seeds/) alongside 4 reusable `macro`
-> genes and 2 SE(3) `assembly` seeds (**52 total**). Sprout any of them via
-> `atta_seed(op="sprout", seed="<id>")` — see [SEEDS.md](SEEDS.md). The tables below
-> preserve the measured v1.2.3 coverage and held-out generalization baselines.
+The blank-slate kernel has **84** graph operations (77 core/engineering/SDF ops + 4 declarative Quad/SubD modeling ops + 3 spatial layout/scattering ops) and **zero built-in recipes**.
+The [local seed hub](../seeds/) supplies **52** declarative `ATTA-SEED v1`
+objects. The 46 part seeds preserve the designs in the historical tables.
+There are also four reusable macros and two assemblies.
 
-46 recipes across 11 of the 12 shape categories (every category with
-`target_families >= 1` ships at least 3 recipes). Every recipe in this table
-builds a **closed, single-component manifold** at `quality=draft` across all
-three presets (`safe`, `nominal`, `hero`) and passes `atta_verify --level
-standard` against its category acceptance gate and parameter-resolved expected
-genus.
+1. Use `atta_module(action="call", module="seeds", op="stats")` in a fresh
+   workspace to read the counts by kind. Search for candidates, then inspect
+   the returned hash. See [SEEDS.md](SEEDS.md) for the seed format.
+2. Use `atta_seed` when enabled or route the same operation through
+   `atta_module`. Use `sprout` for a part or assembly and `$seed` to compose
+   a macro in a Spec v3 graph. Build edited graphs with `atta_model`.
+3. Check `atta_inspect` for dimensions, topology and `verify.verdict`.
+   Review the receipt before requesting files with `atta_deliver`.
 
-The numbers below are measured, not asserted. Reproduce the whole table and
-preset matrix with:
+Run the current inventory and contract checks with
 
 ```bash
-python3 -m pytest -o addopts='' tests/test_families.py tests/test_coverage_gate.py tests/test_preset_matrix.py -q
+python -m pytest tests/test_docs_sync.py tests/test_seeds.py tests/test_reply_ergonomics.py -q
 ```
 
-## The 46 recipes
+## Historical baseline (v1.2.3)
 
-`params` is the number of typed parameters the recipe exposes (`catalog
---verbose` prints them with bounds, units and defaults). `genus` is the
-**measured** Euler characteristic at `preset=nominal`, which must equal the
-recipe's resolved `expected_genus` (`Recipe.genus_for(values)`). Build time is
-a draft build on a warm process; the verify column is the verdict at
-`standard`.
+All tables and benchmarks below are historical. The v1.2.3 suite measured
+46 recipes across 11 of 12 categories. The original acceptance gate required
+closed, single-component manifolds, expected genus and a standard verification
+pass across `safe`, `nominal` and `hero` draft presets. Build times belong to
+that benchmark environment.
+
+### The 46 recipes
+
+`params` counts typed parameters. `genus` is the surface genus derived from
+the Euler characteristic at the nominal preset. Times are warm draft builds.
 
 | recipe | params | genus | triangles | draft build | verify |
 |---|---|---|---|---|---|
@@ -86,15 +88,12 @@ Total draft-build time for all 46 on one warm process: **6.54 s**.
 `surface.fillet_network` remains the outlier at ~3.8 s because it resamples an
 SDF offset field; every other recipe is under 0.35 s and 40 of them are under
 0.10 s. All **139** cases in `tests/test_preset_matrix.py` (46 recipes ×
-`{safe, nominal, hero}` + preset-advertisement check, zero skips) pass.
+`{safe, nominal, hero}` + preset-advertisement check, zero skips) passed in v1.2.3.
 
-## Categories
+### Historical categories
 
-`docs/coverage_matrix.json` defines the 12 categories and what each one must
-accept. The gate is executable: `tests/test_coverage_gate.py` (nominal) and
-`tests/test_preset_matrix.py` (`safe` / `nominal` / `hero`) read the matrix and
-fail any recipe that violates its category acceptance rule (closed,
-`min_wall_mm`, genus, single component, positive volume).
+The original tests read `docs/coverage_matrix.json` and checked closure,
+minimum wall thickness, genus, component count and positive volume.
 
 | category | recipes shipped | ids |
 |---|---|---|
@@ -114,10 +113,9 @@ fail any recipe that violates its category acceptance rule (closed,
 `material_finish` has `target_families: 0` in the matrix — it asks for reference
 examples, not a family — so it is not a gap and the gate exempts it.
 
-## The 56 feature ops
+### Historical set of 56 feature ops
 
-`atta/families/*.py` registers feature ops without touching the core. The 56
-live ops in `atta.features.FEATURE_OPS` include 9 newly added generic & grammar
+The registry at that release included nine new generic and grammar
 ops (`shape_grammar`, `lsystem`, `hull`, `minkowski`, `polyhedron`,
 `heightmap`, `deform`, `morph`, `projection_extrude`) alongside the core and
 existing family ops:
@@ -136,10 +134,7 @@ existing family ops:
   `capsid`, `diatom_frustule`, `lattice_shell`, `perforated_cylinder`,
   `perforated_valve`, `pore_field_shell`, `pyramidal_neuron`, `ring_stack`.
 
-`python3 -m atta catalog --verbose` prints each op's `required` / `optional`
-arguments, arity and doc string — that output is the authoritative list.
-
-## Held-out generalization benchmarks
+## Historical held-out generalization benchmarks
 
 Three held-out benchmarks live in `corpus/bench/`. Every case is expressed as a
 generic Spec v3 feature graph (`atta.spec`) selected strictly from the record's
@@ -213,7 +208,7 @@ program):
    gyroid, genus `39` vs `0`), and `dotscad_differential_growth_coral` tripped
    `bbox.z` where `offset_solid` clamped a sub-3 mm height floor.
 
-## Known gaps (v1.2.3)
+## Historical gaps (v1.2.3)
 
 Closed since v1.2:
 - Parametric `expected_genus` (`Recipe.genus_for` / `Resolved.expected_genus`)
@@ -230,12 +225,11 @@ Closed since v1.2:
   `polyhedron`, `heightmap`, `deform`, `morph`, `projection_extrude`) feature
   ops landed.
 
-Still open:
+Open at the time of that measurement
 1. **`surface.fillet_network` is slow** (~3.8 s draft from the SDF offset
-   resample). Budget for it in batch pipelines.
-2. **Bevel vs wall budget on tight junctions.** `verify` evaluates wall
-   thickness after beveling; narrow boolean junctions can still measure thin
-   locally (caught by `tests/test_preset_matrix.py`, as happened on
+   resample). This time applies to the original recipe.
+2. **Wall budget on tight junctions.** The previous pipeline measured thin
+   regions near narrow boolean junctions (caught by `tests/test_preset_matrix.py`, as happened on
    `product.mug@safe` before its handle centerline was fixed).
 3. **`text_emboss.at` schema vs runtime arity.** `atta/families/text.py`
    registers `"vectors": ("at",)` (3-vector in `spec.validate_spec`), while the
@@ -246,6 +240,6 @@ Still open:
    only in control flow.
 
 The corpus *counting* data (`corpus/coverage_report.json`,
-`corpus/license_report.json`) is generated reproducibly by
+`corpus/license_report.json`) was generated by
 `scripts/coverage_report.py` (`692` records, `680` accepted, `639` substantive,
 `304` families, `12/12` categories met, `policy=PASS`).

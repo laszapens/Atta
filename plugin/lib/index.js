@@ -8,22 +8,13 @@
 // attach preview PNGs, and surface a compact error envelope ({data, error})
 // instead of a stack trace.
 //
-// Tools (12, all `atta_*` for geometry).  Camera, texture and look work lives
-// in the separate `basid` program, so this plugin only has one namespace and
-// cannot collide with another plugin's tools — e.g. the `blender_*` tools of
-// dsh-blender-plugin, which must be installable in the same DSH profile:
-//   atta_doctor    engine / Blender / catalog self-check
-//   atta_catalog   recipes, feature schema, constraints, workflow
-//   atta_spec      Spec v3 validate / propose / compile / schema
-//   atta_model     recipe | Spec v3 | feature graph build, refine via patches
-//   atta_variant   parameter sampling / solve / fit, ranked candidates
-//   atta_describe  measured facts: bbox, volume, topology, holes, wall, rays
-//   atta_verify    pass | degraded | fail with a receipt
-//   atta_preview   judgement/presentation PNGs + facts + image analysis
-//   atta_deliver   verify gate, then GLB/OBJ/STL + manifest
-//   atta_run       one call, several steps
-//   atta_conjure   datum-free conjure: semantic label -> invented params
-//   atta_design    design-rule check (readability, proportion, printability)
+// gauss-core registers four tools. Each CLI invocation is a fresh process,
+// so use atta_module(action="call") for optional operations. Integrations
+// can still pass direct module names to callTool without host registration.
+//   atta_model     build, patch or check a Spec v3 graph / assembly
+//   atta_inspect   facts, verification receipt, probes, diff and native PNGs
+//   atta_deliver   verify-gated export and manifest
+//   atta_module    module discovery, skills, calls and diagnostics
 //
 // Units: public params/spec are mm; the Blender scene is metres.
 //
@@ -66,51 +57,19 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url)) // .../plugin/lib
 const NL = String.fromCharCode(10)
-const VERSION = '1.3.6-beta.0'
+const VERSION = '1.4.0-beta.0'
 const PLUGIN_NAME = '@atta/dsh-atta'
 const DIAGNOSTIC_TOOL = 'atta_plugin_status'
 
-// Host-side deadlines for the Python CLI.  These are static (defineTool only
-// accepts constants); each one is the engine's own budget plus margin, so the
-// engine's readable error always fires before the host's deadline.
+// Any core call can write workspace state, including inspection receipts.
+// Allow the optional studio renderer enough time via either entry point.
 const TOOL_TIMEOUT_MS = {
-  atta_doctor: 120000,
-  atta_catalog: 120000,
-  atta_spec: 120000,
   atta_model: 600000,
-  atta_variant: 1200000,
-  atta_describe: 300000,
-  atta_verify: 600000,
-  atta_preview: 3600000,
-  atta_deliver: 600000,
-  atta_run: 1800000,
-  atta_conjure: 600000,
-  atta_design: 300000,
-  atta_assembly: 600000,
-  atta_seed: 300000,
-  atta_sculpt: 600000,
+  atta_inspect: 300000,
+  atta_deliver: 1800000,
+  atta_module: 1800000,
 }
 const DIAGNOSTIC_TIMEOUT_MS = 10000
-
-// Modeling is stateful (model -> verify -> preview read the same workspace),
-// so only genuinely read-only verbs are advertised as concurrency-safe.
-const CONCURRENT = {
-  atta_doctor: true,
-  atta_catalog: true,
-  atta_spec: true,
-  atta_model: false,
-  atta_variant: false,
-  atta_describe: true,
-  atta_verify: false,
-  atta_preview: false,
-  atta_deliver: false,
-  atta_run: false,
-  atta_conjure: false,
-  atta_design: true,
-  atta_assembly: false,
-  atta_seed: false,
-  atta_sculpt: false,
-}
 
 const TOOL_NAMES = Object.keys(TOOL_TIMEOUT_MS)
 
@@ -499,9 +458,13 @@ export function resolveRoot(options = {}) {
 function splitInterpreter(value) {
   const raw = String(value || '').trim()
   if (!raw) return null
-  if (raw.includes(' ')) {
-    const parts = raw.split(/\s+/)
-    return { cmd: parts[0], args: parts.slice(1), label: raw }
+  // A pinned executable can contain spaces. The launcher form "py -3"
+  // and an explicitly quoted executable can also carry flags.
+  const quoted = raw.match(/^"([^"]+)"(?:\s+(.+))?$/)
+  if (quoted) return { cmd: quoted[1], args: quoted[2]?.split(/\s+/) || [], label: raw }
+  if (!path.isAbsolute(raw) && !path.win32.isAbsolute(raw) && /\s/.test(raw)) {
+    const [cmd, ...args] = raw.split(/\s+/)
+    return { cmd, args, label: raw }
   }
   return { cmd: raw, args: [], label: raw }
 }
@@ -546,7 +509,8 @@ export function buildPythonEnv(options = {}) {
   if (root) {
     env.ATTA_ROOT = root
     const previous = base.PYTHONPATH
-    env.PYTHONPATH = previous ? root + path.delimiter + previous : root
+    const rest = previous ? previous.split(path.delimiter).filter((dir) => dir !== root) : []
+    env.PYTHONPATH = [root, ...rest].join(path.delimiter)
   }
   if (workspace) env.ATTA_HOME = workspace
   return env
@@ -584,6 +548,8 @@ function probeInterpreter(candidate, env, options = {}) {
       try { child.kill('SIGKILL') } catch (_error) { /* already gone */ }
       finish({ ok: false, code: null, stdout: stdout, stderr: stderr, error: 'probe timed out' })
     }, timeoutMs)
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
     child.stdout.on('data', (chunk) => { stdout += String(chunk) })
     child.stderr.on('data', (chunk) => { stderr += String(chunk) })
     child.on('error', (error) => {
@@ -668,8 +634,10 @@ function cachedPython(rootDir, workspace, override) {
   const pending = resolvePython({ root: rootDir, workspace: workspace, override: override }).then((result) => {
     // Only cache success; a user who installs atta and retries should recover
     // without restarting DSH.
-    if (result.ok && pythonCache.key === key) pythonCache.result = result
-    if (result.ok) pythonCache.key = key
+    if (result.ok) {
+      pythonCache.key = key
+      pythonCache.result = result
+    }
     return result
   })
   return pending
@@ -717,6 +685,7 @@ function normalizeEnvelope(name, envelope, fallback) {
     tool: (isRecord(envelope) && envelope.tool) || name,
     data: data,
     error: error,
+    ...(Array.isArray(envelope?.warnings) ? { warnings: envelope.warnings } : {}),
     ms: isRecord(envelope) && typeof envelope.ms === 'number' ? envelope.ms : null,
   }
 }
@@ -750,6 +719,8 @@ function runProcess(python, args, options) {
       try { child.kill('SIGKILL') } catch (_error) { /* already gone */ }
       finish({ ok: false, code: 'timeout', error: 'python -m atta timed out after ' + timeoutMs + 'ms', stdout: stdout, stderr: stderr })
     }, timeoutMs)
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
     child.stdout.on('data', (chunk) => { stdout += String(chunk) })
     child.stderr.on('data', (chunk) => { stderr += String(chunk) })
     child.on('error', (error) => {
@@ -790,7 +761,7 @@ function runtimeView(config) {
  */
 export async function callTool(name, args, config) {
   const view = runtimeView(config)
-  const timeoutMs = Math.round((TOOL_TIMEOUT_MS[name] || 120000) * view.timeoutScale)
+  const timeoutMs = Math.round((TOOL_TIMEOUT_MS[name] || TOOL_TIMEOUT_MS.atta_module) * view.timeoutScale)
   const pythonResult = await cachedPython(view.root, view.workspace, view.python)
   if (!pythonResult.ok) {
     return {
@@ -802,7 +773,7 @@ export async function callTool(name, args, config) {
         message: pythonResult.error,
         path: 'ATTA_PYTHON',
         fix: view.root
-          ? 'export ATTA_PYTHON=/path/to/python && python -m pip install -e "' + view.root + '"'
+          ? 'Set ATTA_PYTHON and install the kernel with python -m pip install -e "' + view.root + '"'
           : 'pip install atta, or export ATTA_ROOT=/path/to/atta-checkout',
       }),
       ms: null,
@@ -930,7 +901,7 @@ async function attachImages(ctx, records, workspace, max = 3) {
 /** The one place a tool result becomes a content-block payload. */
 export function resultEnvelope(result, human, images) {
   const body = { text: JSON.stringify(result.value) + (human ? NL + human : '') }
-  if (images && images.length) body.images = images
+  if (images && images.length) body.images = losslessSanitize(images).value
   return body
 }
 
@@ -954,385 +925,94 @@ function humanSummary(name, result, attached) {
     ].filter(Boolean).join(NL)
   }
   const data = isRecord(result.data) ? result.data : {}
+  if (data.ok === false && Array.isArray(data.errors)) {
+    return data.errors.slice(0, 6).map((e) => [e.path, e.message].join(' ')).join(NL)
+  }
   switch (name) {
-    case 'atta_doctor': {
-      const status = data.status || data
-      return 'doctor ok; ' + JSON.stringify(status).slice(0, 900)
-    }
-    case 'atta_catalog': {
-      const recipes = data.recipes || (data.catalog && data.catalog.recipes)
-      const count = Array.isArray(recipes)
-        ? recipes.length
-        : (isRecord(recipes) ? Object.keys(recipes).length : null)
-      return count === null ? 'catalog ok' : 'catalog ok; recipes=' + String(count)
-    }
-    case 'atta_spec': {
-      if (data.ok === false) {
-        const errors = (Array.isArray(data.errors) ? data.errors : [])
-          .map((item) => String(item.path || '?') + ' ' + String(item.message || ''))
-          .slice(0, 6)
-        return ['spec rejected', errors.join(' | ')].filter(Boolean).join(NL)
-      }
-      return 'spec ok' + (data.spec_hash ? '; spec_hash=' + String(data.spec_hash).slice(0, 12) : '')
-    }
     case 'atta_model':
+      return data.model_id ? 'model_id=' + data.model_id + ' • next atta_inspect' : String(data.status || '')
+    case 'atta_inspect':
       return [
-        'model ok; model_id=' + String(data.model_id || '?'),
-        Array.isArray(data.parts) ? 'parts=' + String(data.parts.length) : '',
-        'next: atta_describe -> atta_verify',
+        data.verify?.verdict && 'verdict=' + data.verify.verdict,
+        attached.refs.length && 'attached=' + attached.refs.length,
+        ...attached.failed,
       ].filter(Boolean).join(NL)
-    case 'atta_conjure':
-      return [
-        'conjure ok' + (data.model_id ? '; model_id=' + String(data.model_id) : ''),
-        'next: atta_describe -> atta_verify',
-      ].filter(Boolean).join(NL)
-    case 'atta_design': {
-      const summary = isRecord(data.summary) ? data.summary : {}
-      const failed = Array.isArray(summary.failed_ids) ? summary.failed_ids : []
-      return 'design passed=' + String(summary.passed == null ? '?' : summary.passed) +
-        ' failed=' + String(summary.failed == null ? '?' : summary.failed) +
-        ' n/a=' + String(summary.not_applicable == null ? '?' : summary.not_applicable) +
-        (failed.length ? '; failed: ' + failed.join(',') : '')
-    }
-    case 'atta_variant': {
-      const candidates = data.candidates || data.variants || []
-      return 'variant ok; candidates=' + (Array.isArray(candidates) ? String(candidates.length) : '?')
-    }
-    case 'atta_describe':
-      return 'facts: ' + JSON.stringify(data.facts || data).slice(0, 900)
-    case 'atta_verify': {
-      const issues = data.issues || data.checks || []
-      return 'verdict=' + String(data.verdict || '?') +
-        ' score=' + String(data.score == null ? '?' : data.score) +
-        (Array.isArray(issues) ? ' issues=' + String(issues.length) : '')
-    }
-    case 'atta_preview':
-      return 'preview ok; attached=' + String(attached ? attached.refs.length : 0) +
-        (attached && attached.failed.length ? '; failed=' + String(attached.failed.length) : '')
     case 'atta_deliver':
-      return 'deliver status=' + String(data.status || '?') +
-        (Array.isArray(data.files) ? ' files=' + String(data.files.length) : '')
-    case 'atta_run': {
-      const results = Array.isArray(data.results) ? data.results : []
-      const lines = ['run ok=' + String(data.ok) + ' n=' +
-        String(data.n_run == null ? results.length : data.n_run)]
-      for (const item of results.slice(0, 12)) {
-        lines.push('- ' + String(item.name || item.tool || item.op || '?') + ': ' + (item.ok ? 'ok' : 'FAILED'))
-      }
-      return lines.join(NL)
-    }
-    case 'atta_assembly':
-      return 'assembly op=' + String(data.op || '?') + ' status=' + String(data.status || '?') +
-        (data.committed_model_id ? ' committed=' + String(data.committed_model_id) : '')
-    case 'atta_seed':
-      return 'seed op=' + String(data.op || '?') +
-        (data.one_line ? '; ' + String(data.one_line) : (data.name ? ' name=' + String(data.name) : ''))
-    case 'atta_sculpt':
-      return 'sculpt op=' + String(data.op || '?') + ' status=' + String(data.status || '?') +
-        (data.model_id ? ' model_id=' + String(data.model_id) : '')
+      return [data.status, data.verify?.verdict, data.reason, data.fix].filter(Boolean).join(' • ')
+    case 'atta_module':
+      return data.one_line || data.status || (data.modules ? 'modules=' + data.modules.length : '')
     default:
       return ''
   }
 }
 
-// ──────────────────────────────────────────────────────────── tool specs
-//
-// Declared as data, one entry per verb, so the surface is auditable in one
-// screen and the Python engine stays the single source of truth for behaviour.
-// Schemas are the model contract: they mirror atta/agent/tools.py.
-
-const JSON_OBJECT = { type: 'object', additionalProperties: true }
-
+// DSH accepts a map of parameter names. Keep it in sync with the properties
+// of atta.agent.tools.CORE_TOOLS (compared to the live kernel in smoke.mjs).
 function toolSpecs() {
   return [
     {
-      name: 'atta_doctor',
-      description:
-        '[Atta v' + VERSION + '] Engine self-check: version, Blender availability, recipe/spec/feature counts, current model. Run this before modeling; fix the environment first.',
-      parameters: {
-        deep: { type: 'boolean', description: 'true returns a deeper probe (may be slower)' },
-      },
-    },
-    {
-      name: 'atta_catalog',
-      description:
-        '[Atta v' + VERSION + '] Capability catalog: recipe ids and parameter schemas, feature/constraint schemas, recommended workflow. Call it instead of guessing field names.',
-      parameters: {
-        verbose: { type: 'boolean', description: 'true returns the full feature/parameter documentation' },
-      },
-    },
-    {
-      name: 'atta_spec',
-      description:
-        '[Atta v' + VERSION + '] Spec v3 entry: validate (no geometry), preflight (fast lint), propose (deterministic design defaults + assumption_ledger + unresolved), compile (resolved params/features), patch (locate-then-infill edit), schema (field documentation). model.kind may be recipe, graph, or assembly.',
-      parameters: {
-        op: { type: 'string', enum: ['validate', 'propose', 'compile', 'schema', 'patch', 'preflight'], default: 'validate', description: 'validate | propose | compile | schema | patch | preflight' },
-        spec: { ...JSON_OBJECT, description: 'Atta Spec v3 JSON' },
-        patches: { ...JSON_OBJECT, description: 'locate-then-infill patches (used when op=patch)' },
-        assume: { type: 'boolean', description: 'validate with design defaults filled in' },
-      },
-    },
-    {
       name: 'atta_model',
-      description:
-        '[Atta v' + VERSION + '] Build: recipe + params, Spec v3, a feature graph, or a multi-part assembly (model.kind=assembly with parts+mates); patches refine an existing build. Returns model_id + facts. Describe, then verify; never declare done from volume alone.',
+      description: '[Atta v' + VERSION + '] ' +
+        'Build, patch, validate, preflight, or solve a 2D sketch from Spec v3 (mm/deg, +Z up).',
       parameters: {
-        recipe: { type: 'string', description: 'recipe id, e.g. product.mug' },
-        spec: { ...JSON_OBJECT, description: 'Atta Spec v3 JSON' },
-        params: { ...JSON_OBJECT, description: 'recipe parameter overrides (mm / deg)' },
-        patches: { ...JSON_OBJECT, description: 'refine patch applied to the current spec/params' },
-        preset: { type: 'string', description: 'recipe preset (default nominal)' },
-        quality: { type: 'string', enum: ['draft', 'review', 'deliver'], default: 'draft', description: 'draft/review/deliver resolution profile' },
-        name: { type: 'string', description: 'model name' },
-        material: { type: 'string', description: 'material name, e.g. ceramic' },
-        finish: { ...JSON_OBJECT, description: '{"bevel_mm":0.8,"smooth_deg":35}' },
+        op: { type: 'string', enum: ['build', 'validate', 'preflight', 'sketch', 'propose', 'compile', 'patch'], default: 'build' },
+        spec: { type: 'object', additionalProperties: true, description: 'Spec v3 JSON' },
+        model_id: { type: 'string', description: 'Existing model_id to patch' },
+        patches: { type: 'object', additionalProperties: true, description: 'Graph/assembly patch' },
+        params: { type: 'object', additionalProperties: true, description: 'Param overrides (mm/deg)' },
+        name: { type: 'string' },
+        material: { type: 'string' },
+        finish: { type: 'object', additionalProperties: true },
+        quality: { type: 'string', enum: ['draft', 'review', 'deliver'] },
       },
     },
     {
-      name: 'atta_variant',
-      description:
-        '[Atta v' + VERSION + '] Parameter sampling or solving: without targets it samples and ranks candidates; with targets/solve=true it builds real draft meshes, solves constrained targets, and returns a feasible solution plus sensitivity, closest-achievable diagnostics and an optional Pareto front. base may be a recipe model or an assembly model (part params are addressed as part.param).',
+      name: 'atta_inspect',
+      description: '[Atta v' + VERSION + '] ' +
+        'Measure facts, run 3-state verify receipt, probe/diff geometry, or render zero-Blender native PNG previews.',
       parameters: {
-        recipe: { type: 'string', description: 'recipe id; use base for fit/solve' },
-        base: { type: 'string', description: 'reference model id (recipe or assembly)' },
-        count: { type: 'integer', default: 6, description: 'initial sample count' },
-        ranges: { ...JSON_OBJECT, description: '{"height":[80,120]} or {"height":{"min":80,"max":120}}; omitted in solve mode uses full parameter bounds' },
-        strategy: { type: 'string', default: 'lhs', description: 'lhs|auto|compass|nelder-mead|differential-evolution|local|pareto' },
-        seed: { type: 'integer', default: 42, description: 'random seed' },
-        objective: { ...JSON_OBJECT, description: '{"volume_mm3":"min"} or [{metric,direction,weight}]' },
-        targets: { ...JSON_OBJECT, description: '{"bbox_z":100,"volume_mm3":[250000,320000],"min_wall_mm":{"min":2.5}}' },
-        constraints: { ...JSON_OBJECT, description: 'same keys as atta_verify constraints; converted to solver targets' },
-        max_evaluations: { type: 'integer', description: 'solver evaluation budget' },
-        tolerance: { type: 'number', default: 0.000001, description: 'normalized feasibility tolerance' },
-        initial: { ...JSON_OBJECT, description: 'starting parameter values' },
-        pareto: { type: 'boolean', description: 'return a Pareto front' },
-        free: { type: 'array', items: { type: 'string' }, description: 'solve only these parameters' },
-        fixed: { type: 'array', items: { type: 'string' }, description: 'freeze these parameters' },
-        solve: { type: 'boolean', description: 'force solve mode' },
-        quality: { type: 'string', enum: ['draft', 'review', 'deliver'], default: 'draft', description: 'candidate evaluation quality' },
-      },
-    },
-    {
-      name: 'atta_describe',
-      description:
-        '[Atta v' + VERSION + '] Measured structure + text perception: bbox/volume/topology/wall/curvature/SIR/DangEL/FluxEE and probes. perceive=true returns low-power ASCII silhouettes, sections and shape traits without rendering; trace=true returns construction steps; compare_to=<model_id> returns silhouette IoU, +/- diff, and 3D metrics (chamfer_mm, hausdorff_p95_mm, volumetric_iou). Read these before looking at images.',
-      parameters: {
-        model_id: { type: 'string', description: 'model id; current model when omitted' },
-        probe: { description: 'probe name, array, or {"op":"raycast","axis":"z","res":[32,32]}', oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }, JSON_OBJECT] },
-        wall: { type: 'boolean', description: 'run wall-thickness ray sampling (approx)' },
-        curvature: { type: 'boolean', description: 'report curvature statistics' },
-        perceive: { type: 'boolean', description: 'return the text/ASCII perception pack (no render)' },
-        views: { type: 'array', items: { type: 'string' }, description: 'front/top/right/left/back/iso (default front,top,right)' },
-        res: { type: 'integer', description: 'ASCII resolution 8..64 (default 24)' },
-        sections: { description: 'Z fraction or array of fractions (default 0.5)', oneOf: [{ type: 'number' }, { type: 'array', items: { type: 'number' } }] },
-        compare_to: { type: 'string', description: 'reference model id for a silhouette diff' },
-        trace: { type: 'boolean', description: 'return recipe/graph construction steps with per-step volume' },
-      },
-    },
-    {
-      name: 'atta_verify',
-      description:
-        '[Atta v' + VERSION + '] Strict gate: topology + bbox/volume windows + clearance/interference + wall/dihedral/curvature; for assemblies also per-part solids, mate residuals, DOF and broadphase collisions. Verdict is pass | degraded | fail. pass only means verdict==pass.',
-      parameters: {
-        model_id: { type: 'string', description: 'model id; current model when omitted' },
-        level: { type: 'string', enum: ['basic', 'standard', 'strict'], default: 'standard', description: 'gate level' },
-        constraints: { ...JSON_OBJECT, description: 'bbox/volume_mm3/min_wall_mm/genus/clearance/interference/envelope/render' },
-        reference: { type: 'string', description: 'reference model id for deviation/clearance' },
-      },
-    },
-    {
-      name: 'atta_preview',
-      description:
-        '[Atta v' + VERSION + '] Judgement images and visual analysis: multi-view PNG plus facts and a render receipt. mode=beauty keeps the original look; studio/catalog/dark/clay are studio-lit presentation renders with per-part materials; diagnostic renders normal/depth/id/curvature/deviation. Beauty images carry exposure/Zone/CIELAB/contrast/chroma/edge/key-fill statistics. Images and analysis inform judgement; they are not the geometry verdict.',
-      parameters: {
-        model_id: { type: 'string', description: 'model id; current model when omitted' },
-        views: { type: 'array', items: { type: 'string' }, description: 'iso/front/top/left/right/back/hero/hero_l/hero_r' },
-        res: { type: 'integer', description: 'longest-edge pixels' },
-        samples: { type: 'integer', description: 'sample count' },
-        quality: { type: 'string', enum: ['draft', 'review', 'deliver'], description: 'resolution profile' },
-        mode: { type: 'string', enum: ['beauty', 'studio', 'catalog', 'dark', 'clay', 'diagnostic'], description: 'beauty/studio/catalog/dark/clay/diagnostic' },
-        lighting: { type: 'string', enum: ['studio3', 'studio', 'catalog', 'dark', 'clay', 'none'], description: 'lighting preset' },
-        background: { type: 'string', enum: ['transparent', 'dark', 'white', 'gray', 'gradient'], description: 'background' },
-        ground: { type: 'boolean', description: 'ground plane and contact shadow' },
-        lens_mm: { type: 'number', description: 'camera focal length in mm' },
-        exposure: { type: 'number', description: 'exposure compensation in stops' },
-        look: { type: 'string', description: "AgX look, e.g. 'AgX - Medium High Contrast'" },
-        ortho: { type: 'boolean', description: 'orthographic camera' },
-        distance_factor: { type: 'number', description: 'camera distance multiplier (<1 closer)' },
-        materials: { oneOf: [{ type: 'string' }, JSON_OBJECT], description: 'global material or {part_id: material, "*": material}' },
-        passes: { type: 'array', items: { type: 'string' }, description: 'beauty/normal/depth/id/curvature/deviation' },
-        reference: { type: 'string', description: 'reference model id for the deviation pass' },
-        deviation_range_mm: { type: 'number', description: 'deviation colour scale in mm (default p95*2)' },
-        focus: { type: 'string', description: 'part id to frame (macro/detail view)' },
-        focus_padding: { type: 'number', description: 'focus framing padding ratio (default 0.3)' },
-        aspect: { oneOf: [{ type: 'string', enum: ['auto', 'square'] }, { type: 'number' }], description: 'frame aspect; auto follows the projected bbox' },
-        outdir: { type: 'string', description: 'output directory (default _atta/out)' },
+        model_id: { type: 'string' },
+        verify: { type: 'boolean', default: true },
+        level: { type: 'string', enum: ['basic', 'standard', 'strict'], default: 'standard' },
+        constraints: { type: 'object', additionalProperties: true },
+        compare_to: { type: 'string', description: 'Reference model_id for 3D diff' },
+        wall: { type: 'boolean' },
+        curvature: { type: 'boolean' },
+        probe: { description: 'Probe name, object, or array' },
+        preview: { type: 'boolean', default: false },
+        preview_modes: { type: 'array', items: { type: 'string' }, description: 'quad|lit|zebra|curvature|normal|depth|matcap' },
+        views: { type: 'array', items: { type: 'string' } },
+        res: { type: 'integer', default: 512 },
+        outdir: { type: 'string' },
       },
     },
     {
       name: 'atta_deliver',
-      description:
-        '[Atta v' + VERSION + '] Delivery: verify first; fail blocks, degraded needs allow_degraded=true. Exports GLB/OBJ/STL/DXF/SVG drawing plus a manifest with sha256 and the verify receipt. Assembly models export a named-part GLB plus per-part OBJ/STL and an assembly receipt.',
+      description: '[Atta v' + VERSION + '] ' +
+        'Verify-gated native export (glb, 3mf, stl, obj, step, dxf, svg_drawing + manifest; zero Blender).',
       parameters: {
-        model_id: { type: 'string', description: 'model id; current model when omitted' },
-        formats: { type: 'array', items: { type: 'string' }, description: 'glb/obj/stl/blend/step/dxf/svg_drawing; default glb,obj' },
-        outdir: { type: 'string', description: 'output directory (default _atta/out)' },
-        allow_degraded: { type: 'boolean', description: 'permit delivery on degraded' },
-        name: { type: 'string', description: 'export filename stem' },
+        model_id: { type: 'string' },
+        formats: { type: 'array', items: { type: 'string' }, description: 'glb|3mf|stl|obj|step|dxf|svg_drawing|blend|viewer_html|bundle' },
+        outdir: { type: 'string' },
+        name: { type: 'string' },
+        allow_degraded: { type: 'boolean', default: false },
+        material: { type: 'string' },
+        materials: { type: 'object', additionalProperties: true },
+        studio_render: { type: 'boolean', default: false },
       },
     },
     {
-      name: 'atta_run',
-      description:
-        '[Atta v' + VERSION + '] One call, several steps (model -> describe -> verify -> preview -> deliver). Later steps can use {"$prev":"model_id"} or {"$ref":"model_id"} in args. Nested atta_run is not supported. Stops on first error by default.',
+      name: 'atta_module',
+      description: '[Atta v' + VERSION + '] ' +
+        'List modules, read a module skill, or run it with action=\'call\', module, op and args. Use action=\'doctor\' for diagnostics. DSH registrations stay fixed across CLI calls.',
       parameters: {
-        steps: { type: 'array', items: { ...JSON_OBJECT }, description: '[{"tool":"atta_model","args":{...}},{"tool":"atta_verify","args":{"model_id":{"$prev":"model_id"}}}]' },
-        stop_on_error: { type: 'boolean', default: true, description: 'stop on first error (default true)' },
+        action: { type: 'string', enum: ['list', 'profile', 'enable', 'disable', 'skill', 'call', 'doctor'], default: 'list' },
+        module: { type: 'string' },
+        profile: { type: 'string', enum: ['core', 'mechanical', 'sculpt', 'studio', 'full'] },
+        op: { type: 'string' },
+        args: { type: 'object', additionalProperties: true },
       },
     },
-    {
-      name: 'atta_conjure',
-      description:
-        '[Atta v' + VERSION + '] Datum-free conjure: given a semantic label (Chinese or English, e.g. "rifle magazine", "a planet", "fantasy sword"), invent a plausible parameter set and build plan from an archetype table + proportion rules + seed, without researching real dimensions. Every value carries provenance: measured (you supplied) / archetype (prototype ratio) / invented (seeded). build=true models it immediately and returns model_id. Prefer this for fictional/fantasy subjects instead of searching for nonexistent specs.',
-      parameters: {
-        label: { type: 'string', description: 'semantic label, e.g. "a battered rifle magazine" or "一颗星球"' },
-        seed: { type: 'integer', default: 0, description: 'deterministic seed: same label+seed+style gives the same result; change it for a variant' },
-        style: { type: 'string', default: 'neutral', description: 'neutral/brutal/elegant/organic/industrial/scifi/fantasy/ancient' },
-        size_mm: { type: 'array', items: { type: 'number' }, description: 'explicit bounding box [x,y,z] mm (recorded as measured)' },
-        scale: { type: 'number', default: 1, description: 'overall scale factor' },
-        constraints: { ...JSON_OBJECT, description: '{"max_mm":[x,y,z]} or {"min_mm":[...]} clamps the invented bounding box' },
-        build: { type: 'boolean', default: false, description: 'true builds the invented plan immediately and returns model_id' },
-        quality: { type: 'string', enum: ['draft', 'review', 'deliver'], default: 'draft', description: 'resolution profile when build=true' },
-      },
-    },
-    {
-      name: 'atta_design',
-      description:
-        '[Atta v' + VERSION + '] Design-rule check: verify only judges whether the shape is a valid solid; design judges whether the form reads and can be made — silhouette readability at small scale, negative space, three-level form hierarchy, proportion, symmetry, stability (COM vs base support hull), printability (min wall/overhang), moldability (draft angle), machinability (inside corner radius). Each rule returns ok/value/advice; ok=null means not applicable. A model can pass verify and still fail here.',
-      parameters: {
-        model_id: { type: 'string', description: 'model id; current model when omitted' },
-        rules: { type: 'array', items: { type: 'string' }, description: 'readability/negative_space/form_hierarchy/proportion/symmetry/stability/printability/moldability/machinability' },
-        target_size_mm: { type: 'array', items: { type: 'number' }, description: 'target bounding box [x,y,z] mm for the proportion check' },
-        min_wall_mm: { type: 'number', default: 0.8, description: 'minimum printable wall' },
-        max_overhang_deg: { type: 'number', default: 45, description: 'maximum unsupported overhang angle' },
-        min_draft_deg: { type: 'number', default: 1, description: 'minimum draft angle for mold release' },
-        tool_radius_mm: { type: 'number', default: 3, description: 'cutter radius for inside corners' },
-        readability_threshold: { type: 'number', default: 0.9, description: 'silhouette readability threshold' },
-      },
-    },
-    {
-      name: 'atta_assembly',
-      description:
-        '[Atta v' + VERSION + '] Advanced SE(3) assembly analysis and repair: mass_properties (tetrahedral mass/COM/inertia/tip-over stability), sweep_motion (warm-started closed-loop kinematic sweep & dynamic collision), tolerance_stack (WC/RSS 3sigma/Monte-Carlo), seat_contact, and resolve_collisions (commit=true persists repaired model_id).',
-      parameters: {
-        op: { type: 'string', enum: ['mass_properties', 'sweep_motion', 'tolerance_stack', 'seat_contact', 'resolve_collisions'], default: 'mass_properties', description: 'analysis or repair operation' },
-        model_id: { type: 'string', description: 'existing assembly model_id; omits to use current model' },
-        spec: { ...JSON_OBJECT, description: 'optional inline assembly Spec v3' },
-        quality: { type: 'string', enum: ['draft', 'review', 'deliver'], description: 'build quality tier' },
-        densities: { ...JSON_OBJECT, description: 'mass_properties: per-part density override g/cm^3' },
-        gravity_axis: { type: 'array', items: { type: 'number' }, description: 'mass_properties: gravity direction vector' },
-        support_band_mm: { type: 'number', default: 1.0, description: 'mass_properties: ground contact band mm' },
-        driver: { ...JSON_OBJECT, description: 'sweep_motion: mate or part motion driver' },
-        check_collision: { type: 'boolean', default: true, description: 'sweep_motion: exact collision check per frame' },
-        check_clearance: { type: 'boolean', default: true, description: 'sweep_motion: min clearance sampling per frame' },
-        clearance_threshold_mm: { type: 'number', default: 5.0, description: 'sweep_motion: clearance threshold mm' },
-        max_nfev: { type: 'integer', default: 200, description: 'sweep_motion: max solver evaluations per frame' },
-        tol_mm: { type: 'number', default: 0.02, description: 'solver/seating tolerance mm' },
-        tolerances: { type: 'array', items: JSON_OBJECT, description: 'tolerance_stack: tolerance contributors' },
-        measurement: { ...JSON_OBJECT, description: 'tolerance_stack: target measurement spec' },
-        monte_carlo: { type: 'integer', default: 0, description: 'tolerance_stack: Monte-Carlo sample count' },
-        seed: { type: 'integer', default: 42, description: 'tolerance_stack: RNG seed' },
-        fixed_part: { type: 'string', description: 'seat_contact: stationary reference part id' },
-        moving_part: { type: 'string', description: 'seat_contact: sliding part id' },
-        axis: { type: 'array', items: { type: 'number' }, description: 'seat_contact: slide direction vector' },
-        target_gap_mm: { type: 'number', default: 0.0, description: 'seat_contact: target gap mm' },
-        max_travel_mm: { type: 'number', default: 200.0, description: 'seat_contact: max travel distance mm' },
-        target_clearance_mm: { type: 'number', default: 0.2, description: 'resolve_collisions: target clearance mm' },
-        max_iters: { type: 'integer', default: 8, description: 'resolve_collisions: max repair iterations' },
-        commit: { type: 'boolean', default: false, description: 'seat_contact/resolve_collisions: commit repaired assembly as new model_id' },
-      },
-    },
-    {
-      name: 'atta_seed',
-      description:
-        '[Atta v' + VERSION + '] ATTA-SEED v1 local seed hub for parts, SE(3) assemblies, and reusable $seed macros: search (bilingual BM25 + 4-channel phenotype codon + shape-by-shape compact cards), inspect, sprout (instantiate/build), eject (editable Spec v3 with parent lineage), distill/gate (4-stage security/sensitivity/LHS/phenotype quality gate), delete, stats, rebuild_index.',
-      parameters: {
-        op: { type: 'string', enum: ['search', 'inspect', 'sprout', 'eject', 'distill', 'gate', 'delete', 'stats', 'rebuild_index'], default: 'search', description: 'seed hub operation' },
-        query: { type: 'string', description: 'search: English or Chinese keywords' },
-        seed: { type: 'string', description: 'inspect/sprout/eject/delete: 16-hex hash, name, or AS1:... URI' },
-        kind: { type: 'string', enum: ['part', 'assembly', 'macro'], description: 'seed kind filter or target' },
-        domain: { type: 'string', description: 'engineering domain tag' },
-        process: { type: 'string', description: 'manufacturing process tag' },
-        tags: { type: 'array', items: { type: 'string' }, description: 'semantic tags' },
-        genus: { type: 'integer', description: 'search: exact topological genus' },
-        genus_min: { type: 'integer', description: 'search: min genus' },
-        genus_max: { type: 'integer', description: 'search: max genus' },
-        symmetry: { type: 'string', description: 'search: rotational symmetry order (e.g. Cinf, C4, C20)' },
-        cavity: { type: 'string', description: 'search: solid_core | open_cavity | sealed_cavity | through_passage' },
-        wall_min_mm: { type: 'number', description: 'search: min wall lower bound mm' },
-        wall_max_mm: { type: 'number', description: 'search: min wall upper bound mm' },
-        similar_to: { type: 'string', description: 'search: model_id or seed name/hash for shape-by-shape retrieval' },
-        limit: { type: 'integer', default: 8, description: 'search: max cards returned' },
-        params: { ...JSON_OBJECT, description: 'sprout/eject param overrides or distill params' },
-        preset: { type: 'string', description: 'sprout/eject named preset' },
-        build: { type: 'boolean', default: true, description: 'sprout: build and persist model_id immediately' },
-        register: { type: 'boolean', default: false, description: 'sprout: also register part seed in session recipe registry' },
-        quality: { type: 'string', enum: ['draft', 'review', 'deliver'], default: 'draft' },
-        name: { type: 'string', description: 'distill/gate/sprout seed or model name' },
-        spec: { ...JSON_OBJECT, description: 'distill/gate: Spec v3 graph or assembly' },
-        macro: { ...JSON_OBJECT, description: 'distill/gate: macro definition object' },
-        model_id: { type: 'string', description: 'distill/gate: distill from existing workspace model_id' },
-        params_schema: { ...JSON_OBJECT, description: 'distill/gate: explicit parameter bounds schema' },
-        summary: { type: 'string', description: 'distill/gate: concise one-line summary' },
-        constraints: { type: 'array', items: { type: 'string' }, description: 'distill/gate: parameter constraint expressions' },
-        presets: { ...JSON_OBJECT, description: 'distill/gate: named presets map' },
-        parent: { type: 'string', description: 'distill/gate: parent seed hash for lineage' },
-        genus_rules: { type: 'array', items: JSON_OBJECT, description: 'distill/gate: intentional topology change rules' },
-        thin_feature: { type: 'boolean', default: false, description: 'distill/gate: allow <0.35mm thin features' },
-        dry_run: { type: 'boolean', default: false, description: 'distill: run gate without storing' },
-        check_sensitivity: { type: 'boolean', default: true, description: 'distill/gate: run OAT parameter sensitivity check' },
-        n_lhs: { type: 'integer', default: 6, description: 'distill/gate: LHS fuzz sample count' },
-        hub_root: { type: 'string', description: 'optional seed hub directory override' },
-      },
-    },
-    {
-      name: 'atta_sculpt',
-      description:
-        '[Atta v' + VERSION + '] Atta 1.3.2beta sculpt, scientific micro-perception, 2.5D surface canvas, and unified quad asset tool: op=sculpt (Scheme 4 local ROI sparse narrow-band SDF + Hermite QEF Dual Contouring + freeze_ports), canvas_export (STM 2D mm guide PNG), canvas_apply (2D strokes/heightmap/VDM -> 3D), micro_scan (STM microscope + laser curvature comb + 50ms headless MatCap/Zebra PNGs), quad_asset (true QuadMesh + creases + weights + UV + Round-Trip Verify).',
-      parameters: {
-        op: { type: 'string', enum: ['sculpt', 'canvas_export', 'canvas_apply', 'micro_scan', 'quad_asset'], default: 'micro_scan', description: 'sculpt | canvas_export | canvas_apply | micro_scan | quad_asset' },
-        model_id: { type: 'string', description: 'target model id (defaults to latest model)' },
-        spec: { ...JSON_OBJECT, description: 'optional inline Spec v3' },
-        reference_model_id: { type: 'string', description: 'reference model id for STM residual/deviation/round-trip verify' },
-        ops: { type: 'array', items: JSON_OBJECT, description: 'sculpt: declarative brush ops list (mm)' },
-        voxel_size_mm: { type: 'number', description: 'sculpt: sparse narrow-band voxel size mm' },
-        roi_bbox_mm: { type: 'array', description: 'sculpt: local ROI bbox [[xmin,ymin,zmin],[xmax,ymax,zmax]] mm' },
-        freeze_ports: { type: 'array', items: JSON_OBJECT, description: 'assembly port keepout freeze zones (mm)' },
-        freeze_boxes: { type: 'array', items: JSON_OBJECT, description: 'box keepout freeze zones (mm)' },
-        center_mm: { type: 'array', items: { type: 'number' }, description: 'STM/canvas center point mm' },
-        radius_mm: { type: 'number', description: 'STM/canvas flatten radius mm' },
-        canvas_spec: { ...JSON_OBJECT, description: 'canvas_apply: coordinate frame spec from canvas_export' },
-        strokes: { type: 'array', items: JSON_OBJECT, description: 'canvas_apply: 2D vector drawing commands (mm)' },
-        heightmap: { description: 'canvas_apply: PNG path or 2D/3D numeric heightmap/VDM' },
-        depth_mm: { type: 'number', default: 2.0, description: 'canvas_apply: displacement depth mm' },
-        canvas_mode: { type: 'string', enum: ['mesh', 'sdf'], default: 'mesh', description: 'canvas_apply mode' },
-        vdm: { type: 'boolean', default: false, description: 'canvas_apply: interpret RGB as tangent-space VDM' },
-        channels: { description: 'micro_scan: stm | laser | optical | all' },
-        views: { description: 'optical: view list (iso/front/top/...)' },
-        modes: { description: 'optical: matcap | zebra | curvature | deviation' },
-        res: { type: 'integer', default: 384, description: 'optical/canvas image resolution px' },
-        backend: { type: 'string', enum: ['auto', 'native', 'blender'], default: 'auto', description: 'quad_asset backend' },
-        refine: { ...JSON_OBJECT, description: 'quad_asset: OpenVDB/QuadriFlow/Subsurf refine options' },
-        exports: { ...JSON_OBJECT, description: 'quad_asset: export paths map {obj, glb, blend}' },
-        uv_mode: { type: 'string', enum: ['smart', 'angle', 'box', 'none'], default: 'smart', description: 'quad_asset UV mode' },
-        port_tol_mm: { type: 'number', default: 0.5, description: 'port freeze drift tolerance mm' },
-        optical: { type: 'boolean', default: false, description: 'attach 50ms MatCap/Zebra diagnostic PNGs' },
-        commit: { type: 'boolean', default: false, description: 'commit resulting sculpted/quad asset as new model_id' },
-        name: { type: 'string', description: 'committed asset name' },
-        outdir: { type: 'string', description: 'output directory for diagnostic PNGs / exports' },
-      },
-    },
-
   ]
 }
 
@@ -1514,34 +1194,40 @@ try {
 }
 // schemastery is optional: it only shapes the Config schema, so a failure must
 // downgrade the schema, never the plugin.
-let schema
+let configSchema
 try {
-  schema = await resolveSchemastery()
-} catch (_error) {
-  schema = undefined
-}
-
-/**
- * Plugin config.  When schemastery is unavailable this is `undefined` and the
- * host passes the raw config through; `runtimeView` reads it defensively either
- * way (a host may also skip applying schema defaults, so never assume them).
- */
-export const Config = schema
-  ? schema.object({
+  const schema = await resolveSchemastery()
+  if (schema) {
+    configSchema = schema.object({
       python: schema.string().default(''),
       workspace: schema.string().default(''),
       timeoutScale: schema.number().default(1),
     })
-  : undefined
+  }
+} catch (_error) {
+  // Older or absent schema packages leave the raw configuration intact.
+  configSchema = undefined
+}
+export const Config = configSchema
 
 /** Build one host-ready tool definition from a spec + a live host defineTool. */
 export function buildTool(defineTool, spec, ctx, config) {
+  let parameters = spec.parameters
+  if (spec.name === 'atta_inspect') {
+    // DSH needs an explicit type or oneOf. Kernel._run_probe also accepts
+    // mixed lists of names and objects, e.g. ["bbox", {"op":"topology"}].
+    const row = [{ type: 'string' }, { type: 'object', additionalProperties: true }]
+    parameters = {
+      ...parameters,
+      probe: { ...parameters.probe, oneOf: [...row, { type: 'array', items: { oneOf: row } }] },
+    }
+  }
   return defineTool({
     name: spec.name,
     description: spec.description,
-    parameters: spec.parameters,
+    parameters,
     output: { schema: { type: 'object', additionalProperties: true }, render: renderResult },
-    isConcurrencySafe: () => CONCURRENT[spec.name] !== false,
+    isConcurrencySafe: () => false,
     timeoutMs: TOOL_TIMEOUT_MS[spec.name],
     async execute(args) {
       const view = runtimeView(config)
@@ -1555,7 +1241,7 @@ export function buildTool(defineTool, spec, ctx, config) {
           ok: false,
           tool: spec.name,
           data: null,
-          error: normalizeError({ code: 'plugin_error', message: errLine(error), path: null, fix: 'run atta_doctor; if it also fails, check ATTA_PYTHON' }),
+          error: normalizeError({ code: 'plugin_error', message: errLine(error), path: null, fix: 'Run atta_module with action="doctor" and check ATTA_PYTHON' }),
           ms: null,
         }
       }
@@ -1593,7 +1279,7 @@ function buildDiagnostic(lines, name) {
     isConcurrencySafe: () => true,
     timeoutMs: DIAGNOSTIC_TIMEOUT_MS,
     async execute() {
-      return { text: text }
+      return losslessSanitize({ text }).value
     },
   }
 }
@@ -1743,7 +1429,6 @@ export const __internals = {
   HERE: HERE,
   TOOL_NAMES: TOOL_NAMES,
   TOOL_TIMEOUT_MS: TOOL_TIMEOUT_MS,
-  CONCURRENT: CONCURRENT,
   SKILL_DIR: SKILL_DIR,
   SKILL_DIRS: SKILL_DIRS,
   losslessSanitize: losslessSanitize,
@@ -1774,7 +1459,7 @@ export const __internals = {
   parseFrontmatter: parseFrontmatter,
   runtimeView: runtimeView,
   HOST_API: HOST_API,
-  schemaResolve: { have: Boolean(schema), via: schemasteryResolve.via, tried: schemasteryResolve.tried },
+  schemaResolve: { have: Boolean(Config), via: schemasteryResolve.via, tried: schemasteryResolve.tried },
   resetSkillCache: () => { skillCache.clear() },
   resetPythonCache: () => { pythonCache.key = null; pythonCache.result = null },
 }

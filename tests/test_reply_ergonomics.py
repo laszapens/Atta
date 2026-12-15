@@ -1,20 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Reply-ergonomics invariants for the ten agent tools.
-
-These pin the properties that make a tool reply usable by a model rather than
-merely correct:
-
-* ``atta_catalog`` stays small by default and stays *complete through paging*;
-* the targeted ``recipe=`` / ``feature=`` lookups do not disturb that default;
-* payload compression never rewrites ``images`` into a non-list (the DSH plugin's
-  ``collectImages`` and the MCP content-block path both require a list);
-* oversized nested arrays inside ``atta_run`` steps still get an explicit
-  truncation marker instead of flooding the context.
-
-Everything here goes through ``call_tool`` so it exercises the real envelope,
-the real ergonomics pass and the real engine.  No Blender needed: the model is a
-tiny numpy feature graph.
-"""
+"""Progressive discovery, compact replies, attachments and errors for gauss-core."""
 
 from __future__ import annotations
 
@@ -23,69 +8,32 @@ import json
 import pytest
 
 from atta.agent import tools
-
-#: Default catalogue must stay well inside a small context budget.  The measured
-#: figure is ~9.6 KB; 12 KB leaves room for a recipe or two of growth without
-#: letting the payload silently double.
-CATALOG_MAX_BYTES = 12000
-#: Number of ephemeral external recipes registered for paging/lookup tests.
-SYNTH_RECIPES = 18
+from atta.core.registry import MODULES, REGISTRY
 
 
-def _register_ephemeral_recipes(count: int = SYNTH_RECIPES) -> list[str]:
-    from atta import features, recipes
-
-    ids: list[str] = []
-    for i in range(count):
-        rid = f"ext.page_demo_{i:02d}"
-        rec = recipes.Recipe(
-            id=rid,
-            name=f"Demo {i}",
-            description=f"Synthetic external recipe {i} for catalog paging tests.",
-            material="steel",
-            expected_genus=0,
-            params={
-                "height": recipes.ParamSpec("float", 50.0, min=10.0, max=200.0, unit="mm"),
-            },
-            presets={"safe": {}, "nominal": {}, "hero": {}},
-            constraints=[],
-            build=lambda v, q: (features.evaluate([{"id": "b", "op": "box", "args": {"size": [20, 20, v["height"] * 1000.0]}}]), {"material": "steel"}),
-        )
-        recipes.register(rec)
-        ids.append(rid)
-    return ids
-
-
-@pytest.fixture()
-def external_recipes():
-    from atta import recipes
-
-    ids = _register_ephemeral_recipes(SYNTH_RECIPES)
+@pytest.fixture(autouse=True)
+def home(tmp_path, monkeypatch):
+    """Every test starts with a blank workspace and four advertised tools."""
+    monkeypatch.setenv("ATTA_HOME", str(tmp_path))
+    REGISTRY.reset()
     try:
-        yield ids
+        yield tmp_path
     finally:
-        for rid in ids:
-            recipes.unregister(rid)
+        REGISTRY.reset()
 
 
 def _size(value) -> int:
-    """Byte size as a host would receive it (UTF-8, no indentation)."""
     return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
 
 
-@pytest.fixture(scope="module")
-def home(tmp_path_factory):
-    """One workspace for the whole module: builds are cached across tests."""
-    import os
+def _call(tool, **args):
+    result = tools.call_tool(tool, args)
+    assert result["ok"] and result["error"] is None, result
+    return result["data"]
 
-    path = tmp_path_factory.mktemp("ergonomics-home")
-    previous = os.environ.get("ATTA_HOME")
-    os.environ["ATTA_HOME"] = str(path)
-    yield path
-    if previous is None:
-        os.environ.pop("ATTA_HOME", None)
-    else:
-        os.environ["ATTA_HOME"] = previous
+
+def _seeds(op, **args):
+    return _call("atta_module", action="call", module="seeds", op=op, args=args)
 
 
 def _ring_spec(segments: int = 120) -> dict:
@@ -108,122 +56,104 @@ def _ring_spec(segments: int = 120) -> dict:
     }
 
 
-# --------------------------------------------------------------------------- #
-# 1. catalogue: small by default, complete through paging
-# --------------------------------------------------------------------------- #
+def test_default_discovery_is_compact_and_complete():
+    schemas = tools.tool_schemas()
+    assert [tool["name"] for tool in schemas] == [
+        "atta_model", "atta_inspect", "atta_deliver", "atta_module"]
+    assert len(json.dumps(schemas, ensure_ascii=False)) < 4200
+    listing = _call("atta_module", action="list")
+    assert _size(listing) < 4200
+    assert listing["profile"] == "core" and listing["enabled_modules"] == []
+    assert {entry["name"] for entry in listing["modules"]} == set(MODULES)
+    assert all(entry["ops"] and not entry["enabled"] and "skill" not in entry
+               for entry in listing["modules"])
 
 
-def test_catalog_default_payload_stays_small(home):
-    out = tools.call_tool("atta_catalog", {})
-    assert out["ok"] is True, out
-    assert _size(out) < CATALOG_MAX_BYTES, (
-        "default catalog is %d bytes; it must stay under %d"
-        % (_size(out), CATALOG_MAX_BYTES)
-    )
+def test_module_schema_and_skill_arrive_on_demand():
+    before = tools.tool_schemas()
+    enabled = _call("atta_module", action="enable", module="seeds")
+    assert enabled["tools_added"] == ["atta_seed"]
+    assert "sprout" in enabled["skill"] and "search" in enabled["skill"]
+    assert enabled["how_to_call"]["direct_tool"] == "atta_seed"
+    assert _call("atta_module", action="enable", module="seeds")["tools_added"] == []
+    active = tools.tool_schemas()
+    assert active[:-1] == before and active[-1]["name"] == "atta_seed"
+    assert {"op", "query", "seed"} <= active[-1]["inputSchema"]["properties"].keys()
+    assert _call("atta_module", action="disable", module="seeds")["tools_removed"] == ["atta_seed"]
+    assert tools.tool_schemas() == before
 
 
-def test_catalog_default_is_explicitly_truncated(home):
-    data = tools.call_tool("atta_catalog", {})["data"]
-    assert data["kernel_mode"] == "blank_slate"
-    assert data["truncated"] is True
-    assert data["total_recipes"] == 0
-    assert data["returned_recipes"] == 0
-    assert data["omitted"]
-    assert data["hint"]
-    assert "next_offset" not in data
+def test_seed_cards_report_omissions_and_limit():
+    data = _seeds("search", limit=3)
+    assert data["matched"] == data["total_indexed"] == 52
+    assert data["shown"] == len(data["cards"]) == 3
+    assert "3 shown" in data["one_line"] and _size(data) < 4000
+    for card in data["cards"]:
+        assert card["hash"] and card["summary"] and isinstance(card["params"], list)
+        assert "spec" not in card
 
 
-def test_catalog_paging_reaches_every_recipe(home, external_recipes):
-    seen: list[str] = []
-    offset = 0
-    for _ in range(SYNTH_RECIPES + 5):  # hard stop if the loop never ends
-        args = {} if offset == 0 else {"offset": offset}
-        out = tools.call_tool("atta_catalog", args)
-        assert out["ok"] is True, out
-        data = out["data"]
-        assert data["total_recipes"] == SYNTH_RECIPES
-        page = [r["id"] for r in data["recipes"]]
-        assert page, "page at offset %d is empty" % offset
-        seen.extend(page)
-        if "next_offset" not in data:
-            break
-        nxt = data["next_offset"]
-        assert isinstance(nxt, int) and nxt > offset, (
-            "next_offset must advance, got %r after %d" % (nxt, offset)
-        )
-        offset = nxt
-    else:
-        pytest.fail("paging did not terminate")
-
-    assert len(seen) == len(set(seen)), "a recipe was returned twice"
-    assert len(seen) == SYNTH_RECIPES, (
-        "paging reached %d of %d recipes" % (len(seen), SYNTH_RECIPES)
-    )
+def test_seed_facets_reach_every_bundled_object_once():
+    stats = _seeds("stats")
+    assert stats["by_kind"] == {"part": 46, "macro": 4, "assembly": 2}
+    seen = []
+    for kind, count in stats["by_kind"].items():
+        page = _call("atta_seed", op="search", kind=kind, limit=50)
+        assert page["shown"] == page["matched"] == count
+        assert all(card["kind"] == kind for card in page["cards"])
+        seen.extend(card["hash"] for card in page["cards"])
+    assert len(set(seen)) == len(seen) == stats["total"] == 52
 
 
-def test_catalog_recipe_lookup_returns_full_schema(home, external_recipes):
-    rid = external_recipes[0]
-    out = tools.call_tool("atta_catalog", {"recipe": rid})
-    assert out["ok"] is True, out
-    recs = out["data"]["recipes"]
-    assert len(recs) == 1
-    item = recs[0]
-    assert item["id"] == rid
-    assert isinstance(item["params"], dict) and item["params"]
-    assert "height" in item["params"]
+def test_seed_lookup_returns_full_parameter_schema():
+    cards = _seeds("search", query="mug", kind="part", limit=1)["cards"]
+    assert len(cards) == 1 and cards[0]["name"] == "product.mug"
+    item = _call("atta_seed", op="inspect", seed=cards[0]["hash"])
+    assert item["name"] == cards[0]["name"]
+    height = item["params"]["height"]
+    assert height["unit"] == "mm" and height["min"] < height["default"] < height["max"]
+    assert set(item["params"]) == set(cards[0]["params"])
 
 
-def test_catalog_recipe_lookup_accepts_a_list(home, external_recipes):
-    wanted = external_recipes[:2]
-    out = tools.call_tool("atta_catalog", {"recipe": wanted})
-    assert out["ok"] is True, out
-    ids = [r["id"] for r in out["data"]["recipes"]]
-    assert ids == wanted
+def test_unknown_seed_and_module_are_structured_errors():
+    missing = tools.call_tool("atta_seed", {"op": "inspect", "seed": "no.such.seed"})
+    assert not missing["ok"] and missing["error"]["code"] == "seed_not_found"
+    assert missing["error"]["path"] == "seed" and "no.such.seed" in missing["error"]["message"]
+    unknown = tools.call_tool("atta_module", {"action": "enable", "module": "not_a_module"})
+    assert not unknown["ok"] and unknown["error"]["code"] == "unknown_module"
+    assert "seeds" in unknown["error"]["fix"]
 
 
-def test_catalog_unknown_recipe_is_reported_not_raised(home):
-    out = tools.call_tool("atta_catalog", {"recipe": "no.such.recipe"})
-    assert out["ok"] is True, out
-    data = out["data"]
-    assert data["recipes"] == []
-    assert data["missing"] == ["no.such.recipe"]
-    assert data["missing_hint"]
+def test_feature_schema_is_available_in_verbose_compatibility_catalog():
+    data = _call("atta_catalog", verbose=True)
+    assert data["kernel_mode"] == "blank_slate" and data["recipes"] == []
+    revolve = data["features"]["revolve"]
+    assert _size(revolve) < 2000
+    assert "profile_rz" in set(revolve["required"]) | set(revolve["optional"])
+    assert "segments" in revolve["optional"]
 
 
-def test_catalog_feature_lookup_is_tiny_and_specific(home):
-    out = tools.call_tool("atta_catalog", {"feature": "revolve"})
-    assert out["ok"] is True, out
-    assert _size(out) < 2000
-    schema = out["data"]["schema"]
-    assert "profile_rz" in (set(schema["required"]) | set(schema["optional"]))
-    assert "segments" in schema["optional"]
+def test_unknown_feature_validation_is_actionable():
+    spec = {"model": {"kind": "graph", "features": [{"id": "bad", "op": "not_an_op"}]}}
+    data = _call("atta_model", op="validate", spec=spec)
+    assert not data["ok"]
+    error = data["errors"][0]
+    assert error["code"] == "unknown_feature" and error["path"] == "$.model.features[0].op"
+    assert "revolve" in error["fix"]
 
 
-def test_catalog_unknown_feature_is_actionable(home):
-    out = tools.call_tool("atta_catalog", {"feature": "not_an_op"})
-    assert out["ok"] is False
-    assert out["error"]["code"] == "bad_arguments"
-    assert out["error"]["path"] == "feature"
-    # The fix must enumerate the legal ops so the model can self-correct.
-    assert "revolve" in out["error"]["fix"]
-
-
-def test_catalog_lookups_do_not_disturb_the_default_index(home, external_recipes):
-    """A targeted call must not mutate what the next default call returns."""
-    first = tools.call_tool("atta_catalog", {})["data"]
-    assert first["returned_recipes"] < first["total_recipes"]
-    tools.call_tool("atta_catalog", {"recipe": external_recipes[0]})
-    tools.call_tool("atta_catalog", {"feature": "revolve"})
-    again = tools.call_tool("atta_catalog", {})["data"]
-    assert again["returned_recipes"] == first["returned_recipes"]
-    assert again["total_recipes"] == first["total_recipes"]
-    assert [r["id"] for r in again["recipes"]] == [r["id"] for r in first["recipes"]]
-    assert _size(again) < CATALOG_MAX_BYTES
-
-
-# --------------------------------------------------------------------------- #
-# 2. images must survive the ergonomics pass as a list
-# --------------------------------------------------------------------------- #
+def test_seed_lookups_do_not_register_recipes_or_disturb_features():
+    first = _call("atta_catalog")
+    assert first["recipes"] == [] and len(first["features"]) >= 77
+    cards = _seeds("search", limit=2)["cards"]
+    assert len(cards) == 2
+    for card in cards:
+        assert _call("atta_seed", op="inspect", seed=card["hash"])["name"] == card["name"]
+    again = tools.call_tool("atta_catalog", {"recipe": "product.mug", "offset": 10})
+    assert again["ok"] and again["data"]["recipes"] == []
+    assert again["data"]["features"] == first["features"]
+    assert {w["argument"] for w in again["warnings"] if w["code"] == "ignored_argument"} == {
+        "recipe", "offset"}
 
 
 def test_ergonomic_pass_keeps_images_a_list():
@@ -236,7 +166,7 @@ def test_ergonomic_pass_keeps_images_a_list():
         "model_id": "mdl_test",
         "images": [{"view": "iso", "path": "a.png"}],
     }
-    out = tools._ergonomic("atta_preview", payload)
+    out = tools._ergonomic(payload)
     assert isinstance(out["images"], list)
     assert out["images"][0]["path"] == "a.png"
 
@@ -244,14 +174,14 @@ def test_ergonomic_pass_keeps_images_a_list():
 def test_ergonomic_pass_keeps_a_long_images_list_intact():
     """Even past the truncation threshold, ``images`` stays a plain list."""
     payload = {"images": [{"path": "p%d.png" % i} for i in range(tools.MAX_ARRAY + 10)]}
-    out = tools._ergonomic("atta_preview", payload)
+    out = tools._ergonomic(payload)
     assert isinstance(out["images"], list)
     assert len(out["images"]) == tools.MAX_ARRAY + 10
 
 
 def test_ergonomic_pass_keeps_files_a_list():
     payload = {"files": [{"path": "m.glb"}, {"path": "m.obj"}]}
-    out = tools._ergonomic("atta_deliver", payload)
+    out = tools._ergonomic(payload)
     assert isinstance(out["files"], list)
     assert len(out["files"]) == 2
 
@@ -269,7 +199,8 @@ def test_compact_truncates_a_long_array_with_a_marker():
     assert marker["truncated"] is True
     assert marker["n_total"] == tools.MAX_ARRAY + 56
     assert marker["n_shown"] == tools.MAX_ARRAY
-    assert marker["note"]
+    assert marker["head"] == payload["profile"][:len(marker["head"])]
+    assert marker["tail"] == payload["profile"][-len(marker["tail"]):]
     assert len(marker["head"]) + len(marker["tail"]) == tools.MAX_ARRAY
 
 
@@ -295,18 +226,19 @@ def test_atta_run_step_contents_are_truncated(home):
     """
     out = tools.call_tool("atta_run", {"steps": [
         {"tool": "atta_model", "args": {"spec": _ring_spec(120)}},
-        {"tool": "atta_describe",
-         "args": {"model_id": {"$prev": "model_id"}, "trace": True}},
+        {"tool": "atta_module",
+         "args": {"action": "call", "module": "perception", "op": "trace",
+                  "args": {"model_id": {"$prev": "model_id"}}}},
     ]})
     assert out["ok"] is True, out
     data = out["data"]
     assert isinstance(data["steps"], list)
     assert data["status"] == "ok"
 
-    # The describe step carries the construction trace with the full profile.
-    describe_step = data["steps"][1]
-    assert describe_step["ok"] is True, describe_step
-    trace = describe_step["data"]["trace"]
+    # The perception module returns the construction trace.
+    trace_step = data["steps"][1]
+    assert trace_step["ok"] is True, trace_step
+    trace = trace_step["data"]["trace"]
     profile = trace["steps"][0]["args"]["profile_rz"]
     assert isinstance(profile, dict), (
         "a 120-point profile inside atta_run was not compressed"
@@ -315,63 +247,49 @@ def test_atta_run_step_contents_are_truncated(home):
     assert profile["n_total"] == 120
 
 
-# --------------------------------------------------------------------------- #
-# 4. failures always carry an actionable fix
-# --------------------------------------------------------------------------- #
-
-
 @pytest.mark.parametrize("name,args", [
-    ("atta_model", {}),                                  # no recipe/spec
-    ("atta_run", {"steps": []}),                         # empty steps
-    ("atta_verify", {"level": "nonsense"}),              # bad enum
-    ("atta_catalog", {"feature": "not_an_op"}),          # unknown op
-    ("atta_nope", {}),                                   # unknown tool
+    ("atta_model", {}),
+    ("atta_inspect", {"model_id": "missing"}),
+    ("atta_deliver", {"model_id": "missing"}),
+    ("atta_module", {"action": "unknown"}),
+    ("atta_nope", {}),
 ])
-def test_every_failure_carries_an_actionable_fix(name, args, home):
+def test_every_core_failure_carries_an_actionable_fix(name, args):
     out = tools.call_tool(name, args)
     assert out["ok"] is False, out
     error = out["error"]
-    assert error["code"]
-    assert error["message"]
-    assert isinstance(error.get("fix"), str) and error["fix"].strip(), (
-        "%s returned a failure with no usable fix: %r" % (name, error)
-    )
+    assert error["code"] and error["message"]
+    assert isinstance(error.get("fix"), str) and error["fix"].strip()
 
 
-def test_attaerror_without_fix_gets_a_fallback(home, monkeypatch):
-    """An engine error that forgot its fix must still reach the model actionable."""
-    from atta.errors import AttaError
+def test_internal_error_gets_a_fallback(monkeypatch):
+    from atta.core import kernel
 
     def boom(**kwargs):
-        raise AttaError("bad_arguments", "the engine rejected something")
+        raise RuntimeError("unexpected backend failure")
 
-    monkeypatch.setattr(tools, "_engine", lambda: type("E", (), {"doctor": boom})())
-    out = tools.call_tool("atta_doctor", {})
-    assert out["ok"] is False
-    assert out["error"]["code"] == "bad_arguments"
-    assert out["error"]["fix"].strip()
-
-
-# --------------------------------------------------------------------------- #
-# 5. the readable text leads the payload
-# --------------------------------------------------------------------------- #
+    monkeypatch.setattr(kernel, "doctor", boom)
+    out = tools.call_tool("atta_module", {"action": "doctor"})
+    assert out["ok"] is False and out["error"]["code"] == "internal_error"
+    assert "unexpected backend failure" in out["error"]["message"]
+    assert "doctor" in out["error"]["fix"]
 
 
-def test_describe_exposes_one_line_ahead_of_the_blobs(home):
-    tools.call_tool("atta_model", {"recipe": "product.mug", "quality": "draft"})
-    out = tools.call_tool("atta_describe", {"perceive": True, "res": 16})
-    assert out["ok"] is True, out
-    data = out["data"]
-    assert isinstance(data.get("one_line"), str) and data["one_line"].strip()
-    # The one-liner is hoisted near the front, not buried past the big blobs.
-    keys = list(data)
-    assert keys.index("one_line") <= 3, keys
+@pytest.fixture
+def inspected():
+    graph = {"kind": "graph", "features": [
+        {"id": "body", "op": "box", "args": {"size": [12, 8, 5]}}]}
+    model_id = _call("atta_model", spec={"model": graph})["model_id"]
+    return _call("atta_inspect", model_id=model_id, level="basic")
 
 
-def test_verify_verdict_leads_the_payload(home):
-    tools.call_tool("atta_model", {"recipe": "product.mug", "quality": "draft"})
-    out = tools.call_tool("atta_verify", {"level": "basic"})
-    assert out["ok"] is True, out
-    keys = list(out["data"])
-    assert keys.index("verdict") <= 2, keys
-    assert out["data"]["verdict"] in {"pass", "degraded", "fail"}
+def test_inspect_exposes_one_line_ahead_of_the_blobs(inspected):
+    assert inspected["one_line"] == inspected["facts"]["one_line"]
+    assert inspected["one_line"].strip()
+    assert list(inspected).index("one_line") <= 3
+
+
+def test_verify_verdict_leads_the_payload(inspected):
+    assert list(inspected).index("verdict") <= 2
+    assert inspected["verdict"] == inspected["verify"]["verdict"] == "pass"
+    assert list(inspected["verify"])[0] == "verdict"

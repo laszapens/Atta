@@ -38,6 +38,26 @@ __all__ = [
 ]
 
 
+def _port_drift(base, refined, ports, tolerance):
+    """Measure missing material and protrusions, including new remesh vertices."""
+    drift = _sculpt.port_drift_check(base, refined, ports, tol_m=tolerance)
+    if not drift["ports"]:
+        return drift
+    reverse = _sculpt.port_drift_check(refined, base, ports, tol_m=tolerance)
+    drift["passed"] &= reverse["passed"]
+    drift["max_drift_mm"] = max(drift["max_drift_mm"], reverse["max_drift_mm"])
+    for row, back in zip(drift["ports"], reverse["ports"], strict=True):
+        n, m = row["n_samples"], back["n_samples"]
+        row.update(n_base_samples=n, n_refined_samples=m, n_samples=n + m)
+        row["max_drift_mm"] = max(row["max_drift_mm"], back["max_drift_mm"])
+        row["ok"] &= back["ok"]
+        if n + m:
+            row.pop("note", None)
+            row["mean_drift_mm"] = round(
+                (n * row["mean_drift_mm"] + m * back["mean_drift_mm"]) / (n + m), 4)
+    return drift
+
+
 def roundtrip_verify(
     base_mesh: Mesh,
     refined_mesh: Mesh,
@@ -51,11 +71,11 @@ def roundtrip_verify(
     Checks:
       1. Watertight closed 2-manifold topology
       2. 3D geometric deviation (Chamfer, Hausdorff p95/max, Volumetric IoU)
-      3. Assembly port drift guard inside every ``freeze_ports`` keepout zone
+      3. Bidirectional surface drift samples inside every frozen port
     """
     topo = topology(refined_mesh)
     comp = _probe.compare_meshes_3d(refined_mesh, base_mesh)
-    drift = _sculpt.port_drift_check(base_mesh, refined_mesh, freeze_ports, tol_m=port_tol_m)
+    drift = _port_drift(base_mesh, refined_mesh, freeze_ports, port_tol_m)
 
     watertight_ok = bool(topo["closed"] and topo["non_manifold_edges"] == 0)
     port_ok = bool(drift["passed"])
@@ -164,6 +184,9 @@ def build_quad_asset(
                         path="backend", fix="use 'auto', 'native', or 'blender'")
 
     ref_cfg = dict(refine or {})
+    nested_ports = ref_cfg.pop("freeze_ports", None)
+    if freeze_ports is None:
+        freeze_ports = nested_ports
     exp_cfg = dict(exports or {})
     if outdir is not None and "obj" not in exp_cfg:
         out_p = Path(outdir)
@@ -179,9 +202,11 @@ def build_quad_asset(
         or "blend" in exp_cfg
     )
 
-    import importlib
-    _bl_rt = importlib.import_module("atta.blender.runtime")
-    blender_ok = _bl_rt.available()
+    blender_ok = False
+    if mode == "blender" or (mode == "auto" and want_blender):
+        import importlib
+        _bl_rt = importlib.import_module("atta.blender.runtime")
+        blender_ok = _bl_rt.available()
 
     if mode == "blender":
         if not blender_ok:
@@ -237,7 +262,7 @@ def build_quad_asset(
             mesh,
             refine=bl_refine,
             exports=exp_cfg if exp_cfg else None,
-            freeze_ports=list(freeze_ports) if freeze_ports else None,
+            freeze_ports=list(freeze_ports) if freeze_ports is not None else None,
             quad_faces=([list(f) for f in upstream_qm.faces]
                         if (upstream_qm is not None and same_vert_layout) else None),
             vertex_weights=(upstream_weights if upstream_weights else None),
@@ -254,10 +279,9 @@ def build_quad_asset(
             weights_map["atta_freeze_ports"] = np.asarray(fw, dtype=np.float64)
         sem_out_names: list[str] = []
         for wname, warr in (res.get("vertex_weights") or {}).items():
-            if len(warr) == len(res["verts"]):
+            if str(wname) != "atta_freeze_ports" and len(warr) == len(res["verts"]):
                 weights_map[str(wname)] = np.asarray(warr, dtype=np.float64)
-                if str(wname) != "atta_freeze_ports":
-                    sem_out_names.append(str(wname))
+                sem_out_names.append(str(wname))
 
         qfaces = [tuple(int(i) for i in f) for f in (res.get("quad_faces") or [])]
         final_faces = qfaces if qfaces else [tuple(int(i) for i in f) for f in refined_tri.faces]
@@ -348,16 +372,12 @@ def build_quad_asset(
             obj_rep = qmesh.export_obj(exp_cfg["obj"])
             export_receipts["obj"] = obj_rep
 
-    # Compute effective port drift tolerance (allow slightly wider tolerance when voxel remeshing)
-    eff_port_tol = float(port_tol_m)
-    if chosen == "blender" and ref_cfg.get("voxel_size_m"):
-        eff_port_tol = max(eff_port_tol, 1.5 * float(ref_cfg["voxel_size_m"]))
-
+    # A coarse voxel grid must not silently loosen an interface tolerance.
     rt_verify = roundtrip_verify(
         reference_for_ruler,
         refined_tri,
         freeze_ports=freeze_ports,
-        port_tol_m=eff_port_tol,
+        port_tol_m=port_tol_m,
         max_hausdorff_m=max_hausdorff_m,
     )
 

@@ -261,7 +261,7 @@ def test_engine_deliver_dxf_and_svg_drawing_graph_and_mesh_fallback(home, monkey
     assert deliv["status"] == "ok", deliv
     by_fmt = {f["format"]: f for f in deliv["files"]}
     assert set(by_fmt) == {"dxf", "svg_drawing"}
-    for fmt, row in by_fmt.items():
+    for row in by_fmt.values():
         assert row["ok"] is True
         p = Path(row["path"])
         assert p.is_file() and p.stat().st_size > 0
@@ -339,7 +339,7 @@ def test_tool_schemas_expose_patch_preflight_drawings_and_version_tags():
     assert "3mf" in fmt_desc
     assert "glb" in fmt_desc
 
-    assert VERSION == "1.3.6beta"
+    assert VERSION == "1.4.0beta"
     assert [t["name"] for t in tools.CORE_TOOLS] == [
         "atta_model", "atta_inspect", "atta_deliver", "atta_module",
     ]

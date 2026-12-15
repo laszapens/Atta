@@ -94,8 +94,16 @@ def test_trace_graph(home):
 def test_diff_returns_iou_and_ascii(home):
     cup = engine.model(spec=_ring_cup_spec())["model_id"]
     bowl = engine.model(spec=_bowl_spec())["model_id"]
-    out = engine.describe(bowl, compare_to=cup, views=["front", "top"], res=16)
-    diff = out["diff"]
+    core = call_tool("atta_inspect", {"model_id": bowl, "compare_to": cup})
+    assert core["ok"], core
+    metrics = core["data"]["diff"]
+    assert metrics["reference_model_id"] == cup
+    assert metrics["chamfer_mm"] > 0 and metrics["hausdorff_max_mm"] >= metrics["hausdorff_p95_mm"]
+    out = call_tool("atta_module", {"action": "call", "module": "perception", "op": "compare",
+                                    "args": {"model_id": bowl, "compare_to": cup,
+                                             "views": ["front", "top"], "res": 16}})
+    assert out["ok"], out
+    diff = out["data"]["diff"]
     assert set(diff["views"]) == {"front", "top"}
     for row in diff["views"].values():
         assert 0.0 <= row["iou"] <= 1.0
@@ -105,11 +113,11 @@ def test_diff_returns_iou_and_ascii(home):
     assert len(diff["bbox_delta_mm"]) == 3
 
 
-def test_describe_tool_exposes_perception(home):
+def test_module_tool_exposes_perception(home):
     mid = engine.model(spec=_ring_cup_spec())["model_id"]
-    env = call_tool("atta_describe", {
-        "model_id": mid, "perceive": True, "res": 12,
-        "views": ["front"], "sections": 0.5,
+    env = call_tool("atta_module", {
+        "action": "call", "module": "perception", "op": "perceive",
+        "args": {"model_id": mid, "res": 12, "views": ["front"], "sections": 0.5},
     })
     assert env["ok"] is True
     pack = env["data"]["perception"]

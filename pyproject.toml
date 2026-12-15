@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "atta"
-version = "1.3.6b0"
-description = "Atta 1.3.6beta (gauss-core) — Modular, zero-Blender LLM-native parametric CAD & SDF kernel with progressive MCP skill loading."
+version = "1.4.0b0"
+description = "Atta 1.4.0beta (forma-hands) — Modular, zero-Blender LLM-native 3D modeling hands (Quad/SubD, Form-to-SDF, Spatial Layout, Multi-Material) + parametric CAD kernel."
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "Atta contributors" }]
@@ -49,3 +49,32 @@ include = ["atta*"]
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-q"
+
+[tool.ruff]
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E9", "F63", "F7", "F82", "B"]
+# Existing adjacent-pair loops intentionally zip unequal-length slices.
+ignore = ["B905"]
+
+[tool.ruff.lint.per-file-ignores]
+# Existing findings in other packages. Keep these rules active for new files.
+"atta/assembly.py" = ["B023"]
+"atta/assembly_advanced.py" = ["B007"]
+"atta/brep.py" = ["B023"]
+"atta/core/export.py" = ["B007"]
+"atta/curves.py" = ["B023"]
+"atta/families/bio.py" = ["B007", "B023", "B904", "F821"]
+"atta/families/field_ops.py" = ["B904"]
+"atta/families/surface_sculpt_ops.py" = ["B007"]
+"atta/features.py" = ["B904", "F821"]
+"atta/form.py" = ["B007"]
+"atta/kit.py" = ["F821"]
+"atta/nurbs.py" = ["B023"]
+"atta/ops_engineering.py" = ["B023"]
+"atta/quadmesh.py" = ["B007"]
+"atta/sculpt.py" = ["B007"]
+"atta/seed_hub.py" = ["B904"]
+"atta/seeds.py" = ["B904"]
+"atta/solve.py" = ["B023"]

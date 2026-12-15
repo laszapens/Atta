@@ -1,13 +1,13 @@
 # Architecture
 
-> Zero-Blender modular core (`v1.3.6beta` `gauss-core`). LLM-native. Blank-slate geometry kernel + hard receipts. See [V1.3.5_ARCHITECTURE.md](V1.3.5_ARCHITECTURE.md) for the v1.3.5+ module & MCP breakdown.
+> **Atta v1.4.0beta (`forma-hands`)** builds, measures, previews and exports universal 3D assets, scenes, and CAD geometry without Blender. See the [1.4.0beta release notes](RELEASE-1.4.0beta.md), [1.3.6beta release notes](RELEASE-1.3.6beta.md), and the [original module design](V1.3.5_ARCHITECTURE.md) for context.
 
 ## 1. The product decision
 
 Atta is the agent-facing parametric CAD & sculpting kernel of this repository. The design keeps
 the ideas that survived contact with real work:
 
-* a minimal progressive MCP surface (**4 core tools** `atta_model`, `atta_inspect`, `atta_deliver`, `atta_module` ~1,000 schema tokens + **7 on-demand lazy Lego modules** via `atta_module`);
+* a progressive MCP interface with **4 core tools** under 4,200 JSON characters and **7 lazy modules**
 * a **zero-Blender core (`atta/core/`)**: modeling, metrology, 3-state verification, `native_numpy` PNG previews (`quad`, `zebra`, `curvature`, `normal`, `depth`, `matcap`), and `.glb`/`.3mf`/`.stl`/`.obj`/`.step`/`.dxf`/`.svg_drawing` export run 100% in Python without Blender;
 * the **No-Mesh-Bevel Iron Law** (`atta/core/bevel_policy.py`): generic `finish.bevel_mm` mesh beveling is skipped in core; hard-surface parts use B-Rep `fillet`/`chamfer`, organic parts use SDF transitions;
 * a **blank-slate kernel** (`0` hard-coded built-in recipes) paired with **52 verified local `ATTA-SEED v1` seeds** (`seeds/`);
@@ -74,7 +74,9 @@ Rule: **bpy never leaks upward**. Geometry, sculpting, measurement, perception,
 export, and verdicts are 100% computable without Blender. Blender is strictly isolated
 inside optional `blender_studio`.
 
-## 3. Core 4 Tools + 7 Lazy Module Tools
+## 3. Four core tools and seven optional modules
+
+MCP starts with the `core` profile. A persistent MCP session can enable or disable a module and receive `notifications/tools/list_changed`. The DSH plugin registers the four core tools once. Each call runs in a fresh CLI process, so use `atta_module(action="skill", module=...)` for instructions and `action="call"` with `module`, `op` and `args` to invoke an optional tool. Model records persist in `ATTA_HOME`.
 
 | tool | role | question it answers |
 |---|---|---|
@@ -106,7 +108,7 @@ are preserved as pure declarative seeds in `seeds/` and can be sprouted or eject
     "features": [
       {"id": "plate", "op": "box", "args": {"size": [80, 50, 6]}},
       {"id": "holes", "op": "cylinder",
-       "args": {"radius": 4, "height": 20, "center": [15, 25, 3]}},
+       "args": {"radius": 4, "height": 20, "center": [15, 10, 3]}},
       {"id": "cut", "op": "difference", "inputs": ["plate", "holes"]}
     ]
   },
@@ -120,7 +122,7 @@ are preserved as pure declarative seeds in `seeds/` and can be sprouted or eject
 Feature arguments are in **mm**; the evaluator converts to metres. Graph specs also support:
 * `{"$param": "name"}` and safe AST-whitelisted `{"$expr": "w/2 + 4"}` expressions;
 * topological `vars`, conditional `when`, declarative `repeat` loops, reusable `macros` (including `{"$seed": "..."}` local seed imports), and safe bounded curve expressions;
-* native **2D constraint sketches** (`atta/sketch2d.py`: `point`/`line`/`circle`/`arc`, construction geometry, **21** constraint types, sparse TRF multi-start solve, SVD DOF & conflict attribution) wired into `extrude`/`revolve`/`sweep` and `atta_spec(op="sketch")`.
+* native **2D constraint sketches** (`atta/sketch2d.py`: `point`/`line`/`circle`/`arc`, construction geometry, **21** constraint types, sparse TRF multi-start solve, SVD DOF & conflict attribution) wired into `extrude`/`revolve`/`sweep` and `atta_model(op="sketch", spec=...)`.
 
 Graph ops total **77**:
 * core primitives (`box`, `cylinder`, `sphere`, `cone`, `torus`, `polyhedron`, `heightmap`);
@@ -143,9 +145,7 @@ only warn-level fails    -> degraded
 no failed check          -> pass
 ```
 
-`deliver` is blocked unless `pass`, or `degraded` with an explicit
-`allow_degraded=true` and a reason. Assumptions never change the verdict;
-they are attached to the receipt as provenance.
+`atta_inspect` returns a `verify` receipt when `verify=true`. `atta_deliver` repeats standard verification. A failure blocks export. A degraded model needs explicit `allow_degraded=true`. Save any additional strict or custom inspection receipt separately.
 
 A verify receipt contains: `spec_hash`, `mesh_hash`, `level`, `verdict`,
 `score`, `checks[]`, `issues[]`, `metrics` (including `self_intersection` /
@@ -155,10 +155,9 @@ evaluates 3D chamfer/Hausdorff/IoU agreement against a reference `target_model_i
 
 ## 6. Perception layer (no render)
 
-Rendering is the slow loop. Atta ships **four-channel non-visual 3D perception**
-(`atta_describe(perceive=true)` / `python3 -m atta perceive`) plus **scientific
-micro-perception** (`atta_sculpt(op="micro_scan")`), all in pure NumPy/SciPy
-without starting Blender:
+`atta_module(action="call", module="perception", op="perceive", args=...)` or
+`python -m atta module call perception --op perceive` requests non-visual inspection.
+Use `atta_sculpt(op="micro_scan")` in the sculpt profile for local surface measurements.
 
 ```
 Channel 1 — SEM & X-Ray CT (atta/perception_xray.py)
@@ -184,20 +183,13 @@ Diff & Trace (atta/perception.py)
   hausdorff_p95_mm / volumetric_iou
 ```
 
-Cost is typically 0.05–0.3 s and never starts Blender. Perception is a
-**viewfinder & diagnostic instrument**, not a verdict: `verify` still decides.
-The intended loop is:
-
-```
-model(draft) -> describe(perceive=true) -> model(patches) -> sculpt(micro_scan)
-             -> verify -> preview -> deliver
-```
+Perception helps locate problems and choose edits. Run `atta_inspect` again on the rebuilt model to obtain its verification receipt.
 
 ## 7. Parameter solving
 
 `atta/solve.py` is a constrained optimization engine over **measured** mesh and
 perceptual metrics, supporting blank-slate `kind="graph"` specs, `assembly`
-models (`part.param`), and runtime recipes via `atta_variant`.
+models (`part.param`), and registered runtime extensions. Use `atta_solve` when enabled or `atta_module(action="call", module="solver", op="solve", args=...)`.
 
 * Variables are normalized to `[0,1]`; integers are rounded.
 * Targets: `metric -> value | [min,max] | {target,tol} | {min,max}`.
@@ -217,7 +209,7 @@ models (`part.param`), and runtime recipes via `atta_variant`.
   `status="infeasible"` and do not commit a model.
 
 Assembly parameters use the same engine through
-`atta_variant(base=<assembly model_id>)`; variables are addressed as
+`atta_solve(op="solve", base=<assembly model_id>)`. Variables are addressed as
 `part.param`, and the metric set includes `dof`, `collisions`,
 `interference_mm3`, `min_clearance_mm`, `mate_conflicts` and `worst_residual_mm`.
 
@@ -240,7 +232,7 @@ port is a local frame; a mate is a residual equation in SE(3).
 * Solve: sparse Lie-algebra SE(3) closed-loop solver (`scipy.optimize.least_squares`,
   TRF, soft-L1, weak prior; scales cleanly beyond 10 free parts and closed-loop
   linkages). Free parts have 6 pose variables; fixed parts are excluded.
-* DOF & collision: finite-difference Jacobian SVD rank (`dof = 6*n_free - rank`),
+* DOF & collision: Jacobian rank (`dof = 6*n_free - rank`),
   redundant/conflicting mates, AABB sweep-and-prune broadphase, exact manifold
   boolean intersection, and sampled clearance.
 * Advanced analysis (`atta_assembly`): `mass_properties` (CoM, inertia tensor,
@@ -250,7 +242,7 @@ port is a local frame; a mate is a residual equation in SE(3).
 * Delivery: named-part GLB scene + per-part OBJ/STL + optional mixed exact STEP
   compound + manifest with placements, mates, DOF, collisions, and verify receipt.
 
-## 8a. QuadMesh, SubD, Scheme 4 Sparse SDF Sculpting & QuadAsset (`v1.3.2beta`)
+## 8a. QuadMesh, SubD, Scheme 4 Sparse SDF Sculpting & QuadAsset
 
 To support organic/Class-A sculpting without corrupting exact CAD metrology,
 Atta separates the **triangle ruler** (`atta.mesh.Mesh`) from **quad authoring**
@@ -266,10 +258,11 @@ Atta separates the **triangle ruler** (`atta.mesh.Mesh`) from **quad authoring**
   `stitch_nurbs_patches`.
 * **Scheme 4 Local ROI Sparse SDF Sculpting (`atta/sculpt.py`)**: 8×8×8
   `SparseBrickSDF` narrow-band hash grid, `FreezeMask` (Wendland $C^2$ keepout
-  for `freeze_ports`/`freeze_boxes`/`freeze_spheres`), 12 declarative brush ops
+  for `freeze_ports`/`freeze_boxes`/`freeze_spheres`), declarative brushes and WP8 field operations
   with sparse semantic `tag` weight diffusion, batched 3×3 SVD Hermite QEF Dual
   Contouring with feature-preserving pure tangential fairing, local ROI
-  watertight stitching, and `port_drift_check`.
+  watertight stitching, and `port_drift_check`. The [sculpt skill](../atta/skills/sculpt.md)
+  covers `reinitialize`, `morph_offset`, `morph_open`, `morph_close` and `curvature_smooth`.
 * **2.5D Surface Sculpting Canvas (`atta/canvas2d.py`)**: calibrated mm STM
   guide PNG (`export_stm_canvas`), vector stroke rasterizer
   (`rasterize_2d_strokes`), and crack-free 1-2-3 Red-Green ROI local
@@ -280,7 +273,9 @@ Atta separates the **triangle ruler** (`atta.mesh.Mesh`) from **quad authoring**
   QuadriFlow, UV unwrap, `atta_freeze_ports` BVH snap, barycentric semantic
   Vertex Group transfer) and enforces mandatory `roundtrip_verify` (3D
   Hausdorff/Chamfer/IoU + Port Drift Guard + watertight topology). Exposed
-  through **`atta_sculpt`**.
+  through **`atta_sculpt`**. Frozen port vertices are projected onto the original
+  surface after topology changes. The round trip evaluates both directions
+  against the requested port tolerance, independent of voxel size.
 
 ## 8b. Local `ATTA-SEED v1` Seed Hub (`atta/seeds.py`, `atta/seed_hub.py`)
 
@@ -309,48 +304,29 @@ the part downstream.
   `extrude` (including typed `segments` with circular arcs), `union`,
   `difference`, `intersection`, `transform`, `mirror`, `pattern_linear`,
   `pattern_polar`, and `fillet`/`chamfer` (including topological edge
-  selectors `common_edge_of`, `on_face`, `from_feature`).
+  selectors `common_edge_of`, `on_face`, `from_feature`). Spec v3 also checks
+  `concave`, `convex`, `not_on_face`, `length_min`, `length_max` and nested `exclude`
+  criteria before the optional CAD backend runs.
 * Unsupported ops raise `brep_unsupported` with a `fix`; there is no silent
   tessellated fallback.
-* `deliver(formats=["glb","obj","step","dxf","svg_drawing"])` writes the mesh
-  exports through Blender, STEP through build123d, and 2D multi-view
-  drawings through `atta.drawing` (OCCT `HLRBRep_Algo` when B-rep applies,
-  mesh HLR fallback otherwise). The manifest records `backend`
-  (`mesh` or `brep+mesh`), the B-rep volume and the ops used.
-* The verdict is still the mesh `verify` receipt. STEP is a delivery format, not
-  a second acceptance path; a future B-rep-native verify can be added behind the
-  same spec without changing the tools.
+* `atta_deliver(formats=["glb","obj","step","dxf","svg_drawing"])` routes mesh
+  files to the native exporters, STEP to `build123d` and drawings to `atta.drawing`.
+  The result reports `backend="native"` or `"brep+mesh"` when STEP succeeds.
+  Inspect `status`, `files`, `errors` and `manifest_path` for partial exports.
+* The verification receipt applies to the measured mesh. Check the STEP
+  report for analytic geometry coverage and any omitted assembly parts.
 
 ## 10. Visual pipeline
 
-`preview` has two rendering paths and one analysis layer:
+`atta_inspect(preview=true, preview_modes=["quad","zebra"])` calls
+`atta/core/preview.py`. The native NumPy renderer also supports `curvature`,
+`normal`, `depth` and `matcap`. Each saved PNG has a file path and dimensions.
+The MCP and DSH bridges attach images when the host supports them.
 
-* **Beauty / studio** — EEVEE with per-part materials, a named-part scene, an
-  area-light preset (`studio3`, `studio`, `catalog`, `dark`, `clay`), optional
-  ground and contact shadow, 50–85 mm lens, orthographic option, exposure and
-  AgX look. `focus=<part_id>` frames one part for a macro/detail view.
-* **Diagnostic** — Workbench with vertex colours, flat light, transparent
-  background: `normal` (RGB = n·0.5+0.5), `depth` (near white, far black),
-  `id` (one colour per part), `curvature` (log mean-curvature magnitude), and
-  `deviation` (nearest reference-surface distance, blue=0 → red=range).
-  Deviation uses a numpy voxel hash, not scipy/rtree, because Blender's Python
-  does not ship scipy.
-* **Analysis** — `atta/vision.py` linearizes sRGB, converts to CIELAB and
-  OKLab, and reports luminance percentiles, Adams zones 0–X, clipping, RMS and
-  Michelson contrast, Shannon entropy, Hasler–Süsstrunk colourfulness, chroma
-  and hue, a gray-world illuminant estimate, Sobel edge density and a
-  key-to-fill ratio in stops. It returns warnings, never `pass`/`fail`.
-
-The lineage is explicit: Adams' Zone System for exposure placement, CIE 1931 /
-CIELAB for colour, Weber–Fechner and Stevens for ratio perception, Land–McCann
-Retinex and Buchsbaum gray-world for illuminant normalization, Hasler–Süsstrunk
-for colourfulness, Gershun's light field and Ramamoorthi–Hanrahan spherical
-harmonics for irradiance thinking, Cook–Torrance/Schlick for PBR material
-readability, Koenderink–van Doorn shape index/curvedness for surface shape,
-Marr's primal sketch and Canny/Sobel for edges, and ISO 14253-1/JCGM 106 for
-the rule that a near-limit measurement is indeterminate rather than a verdict.
-A rendered image is not traceable metrology; the analysis flags, ranks and
-localizes.
+The optional `blender_studio` module handles EEVEE or Cycles rendering,
+`.blend` export and quad refinement. `atta/vision.py` reports exposure, contrast,
+colour and edge statistics as visual diagnostics. Geometry acceptance relies
+on `verify.verdict`. See [basid](BASID.md) for a separate look-development workflow.
 
 ## 11. Units and coordinate conventions
 
@@ -358,32 +334,14 @@ localizes.
 * Geometry kernel: **metres**, **degrees at the boundary**.
 * Blender scene: metres.
 * Feature graph args: mm.
-* `+Z` is up unless a recipe says otherwise. `+X` is right, `+Y` is back.
+* `+Z` is up. `+X` is right, `+Y` is back.
 
 ## 12. Loop design
 
-Fast loop (agent, sub-second):
-
-```
-catalog -> spec(propose) -> model(draft) -> describe -> refine
-variant(targets) -> feasible? -> model_id : closest + side_effects
-```
-
-Slow loop (proof):
-
-```
-verify -> preview -> deliver
-```
-
-Assembly loop:
-
-```
-spec(kind=assembly) -> model -> describe(dof) -> verify(mates/collisions) -> deliver
-```
-
-Draft geometry, metrology, `native_numpy` previews, and `.glb`/`.3mf`/`.stl`/`.obj`/`.step`/`.dxf`/`.svg_drawing`
-deliverables are 100% pure Python/NumPy (`atta/core/`). Optional Blender finishing/studio
-rendering runs only when `blender_studio` is explicitly invoked.
+1. Start a Spec v3 graph or assembly. To reuse a design, search `seeds` and inspect the matching seed before sprouting it.
+2. Run `atta_model` with `validate` and `preflight`, then build a draft. Keep the returned `model_id`.
+3. Use `atta_inspect` to measure dimensions, topology and constraints. For assemblies also review DOF, mate residuals and collisions. Call `solver` or `perception` through `atta_module` when needed.
+4. Rebuild with `atta_model(model_id=..., patches=...)` and inspect the new revision. Run `atta_deliver` for the accepted version and check its manifest against the requested files.
 
 ## 13. Non-goals
 

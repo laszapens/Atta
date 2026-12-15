@@ -5,9 +5,10 @@ Atta core never runs a generic triangle-mesh bevel algorithm: post-hoc mesh
 beveling on arbitrary triangulations causes non-manifold pinches, self-
 intersections, and destroys exact CAD dimensions.
 
-Instead, edge transitions live in the exact geometry layer:
+Edge transitions are authored on the source geometry:
 * Hard-surface industrial parts -> B-Rep ``fillet`` / ``chamfer`` ops
   (``atta.brep`` / OpenCASCADE).
+* Quad/SubD cages -> ``quad_bevel`` strips or DeRose semi-sharp creases.
 * Organic sculpted parts -> SDF smooth transitions (``smooth_union`` /
   ``sdf_blend`` / ``sculpt_field``).
 """
@@ -28,7 +29,8 @@ __all__ = [
 BEVEL_POLICY_SUMMARY: str = (
     "No-Mesh-Bevel Iron Law: Atta core never performs generic triangle-mesh "
     "beveling. Use B-Rep fillet/chamfer ops (atta.brep / OpenCASCADE) for "
-    "hard-surface industrial parts, or SDF smooth transitions (smooth_union / "
+    "hard-surface industrial parts, quad_bevel or DeRose semi-sharp crease_edges "
+    "on Quad/SubD cages (quad_edit / subd_cage), or SDF transitions (smooth_union / "
     "sdf_blend / sculpt_field) for organic sculpted parts."
 )
 
@@ -36,6 +38,12 @@ _HARD_SURFACE_REC = (
     "Use exact B-Rep feature ops in your graph: 'fillet' (radius in mm) or "
     "'chamfer' (length in mm) with geometric or face-tag edge selectors "
     "(atta.brep / OpenCASCADE)."
+)
+
+_QUAD_REC = (
+    "Use quad_edit on a polygon cage for quad_bevel strips (width in mm) or "
+    "crease_edges (DeRose sharpness 0..10). Apply Catmull-Clark subdivision "
+    "after editing, or supply an explicit cage with creases to subd_cage."
 )
 
 _ORGANIC_REC = (
@@ -50,6 +58,14 @@ _DOMAIN_ALIASES = {
     "mechanical": "hard_surface",
     "cad": "hard_surface",
     "brep": "hard_surface",
+    "quad": "quad_subd",
+    "quad_subd": "quad_subd",
+    "quad/subd": "quad_subd",
+    "subd": "quad_subd",
+    "subdivision": "quad_subd",
+    "quad_edit": "quad_subd",
+    "subd_cage": "quad_subd",
+    "asset": "quad_subd",
     "organic": "organic",
     "sculpt": "organic",
     "sdf": "organic",
@@ -113,6 +129,21 @@ def recommend_edge_strategy(domain: str = "auto") -> dict:
             },
         },
     }
+    quad_subd = {
+        "domain": "quad_subd",
+        "backend": "QuadMesh / Catmull-Clark (quad_edit / subd_cage)",
+        "ops": ["quad_bevel", "crease_edges"],
+        "guidance": _QUAD_REC,
+        "example": {
+            "op": "quad_edit",
+            "inputs": ["cage"],
+            "args": {
+                "ops": [{"op": "quad_bevel", "select": {"tag": "top"},
+                         "width": 1.0, "segments": 2}],
+                "subdivide_levels": 1,
+            },
+        },
+    }
     organic = {
         "domain": "organic",
         "backend": "SDF / implicit field",
@@ -124,33 +155,23 @@ def recommend_edge_strategy(domain: str = "auto") -> dict:
         },
     }
 
-    if key == "hard_surface":
+    strategies = {"hard_surface": hard_surface, "quad_subd": quad_subd, "organic": organic}
+    if key in strategies:
         return {
             "policy": "no_generic_mesh_bevel",
-            "domain": "hard_surface",
+            "domain": key,
             "summary": BEVEL_POLICY_SUMMARY,
-            "recommended": hard_surface,
-        }
-    if key == "organic":
-        return {
-            "policy": "no_generic_mesh_bevel",
-            "domain": "organic",
-            "summary": BEVEL_POLICY_SUMMARY,
-            "recommended": organic,
+            "recommended": strategies[key],
         }
     return {
         "policy": "no_generic_mesh_bevel",
         "domain": "auto",
         "summary": BEVEL_POLICY_SUMMARY,
         "decision_rule": (
-            "Choose hard_surface for prismatic/machined/sheet/CAD solids with "
-            "analytic edges; choose organic for sculpted/blended/anatomical "
-            "forms."
+            "Choose hard_surface for analytic CAD edges, quad_subd for editable "
+            "polygon cages, and organic for sculpted or blended fields."
         ),
-        "strategies": {
-            "hard_surface": hard_surface,
-            "organic": organic,
-        },
+        "strategies": strategies,
     }
 
 
@@ -173,7 +194,8 @@ def check_finish_bevel(finish: dict | None, *, strict: bool = False) -> dict:
     bevel_mm_r = round(float(bevel_mm), 6)
     fix = (
         "Remove finish.bevel_mm (set to 0). For hard-surface CAD parts add a "
-        "B-Rep 'fillet' or 'chamfer' feature op in the model graph; for "
+        "B-Rep 'fillet' or 'chamfer' feature op in the model graph. For "
+        "Quad/SubD use 'quad_edit' with 'quad_bevel' or 'crease_edges'. For "
         "organic shapes use SDF 'smooth_union' / 'sdf_blend' / 'sculpt_field'."
     )
     warning = (
@@ -183,6 +205,7 @@ def check_finish_bevel(finish: dict | None, *, strict: bool = False) -> dict:
     )
     recommendations = {
         "hard_surface": _HARD_SURFACE_REC,
+        "quad_subd": _QUAD_REC,
         "organic": _ORGANIC_REC,
     }
 

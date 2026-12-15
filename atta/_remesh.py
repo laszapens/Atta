@@ -254,12 +254,51 @@ def _placements(edit, quadrics, edges):
     return np.maximum(cost, 0), point, _dot(delta, delta)
 
 
+def _patch_height_bound(edit, a, b, point, patch, limit):
+    """Bound both surface distances when two stars project onto the same disk.
+
+    The new patch is a fan. Along each projected ray from its rim to the
+    apex, both heights agree at the rim. Each old triangle interpolates
+    between the previous height and its plane extrapolated to the apex.
+    Thus the largest plane gap there bounds the entire ray, in both
+    directions. Reject folds, multiple winding and moving boundaries.
+    """
+    if edit.boundary[a] or edit.boundary[b] or limit <= 0:
+        return np.inf
+    faces = edit.f[patch]
+    tri = edit.v[faces] - point
+    normals = _normals(tri)
+    axis = normals.sum(axis=0)
+    axis /= max(np.linalg.norm(axis), 1e-30)
+    projected = normals @ axis
+    if np.any(projected <= 0):
+        return np.inf
+    gap = np.max(np.abs(_dot(normals, tri[:, 0])) / projected)
+    if gap > limit:
+        return np.inf
+
+    # The two shared triangles disappear. Every other triangle has
+    # a directed rim edge opposite its moving vertex.
+    moving = (faces == a) | (faces == b)
+    rows = np.flatnonzero(moving.sum(axis=1) == 1)
+    corners = moving[rows].argmax(axis=1)
+    u = tri[rows, (corners + 1) % 3]
+    v = tri[rows, (corners + 2) % 3]
+    area = np.cross(u, v) @ axis
+    if np.any(area <= 0):
+        return np.inf
+    dot = _dot(u, v) - (u @ axis) * (v @ axis)
+    if not np.isclose(np.arctan2(area, dot).sum(), 2 * np.pi):
+        return np.inf
+    return float(gap)
+
+
 def qem_simplify(mesh, target, budget):
     """Lazy min-heap over edge contractions. Reprice only incident edges."""
     edit = EdgeMesh(mesh)
     quadrics = _quadrics(edit)
     version = np.zeros(len(edit.v), dtype=np.int64)
-    radius = np.zeros(len(edit.v))
+    face_error = np.zeros(len(edit.f))
     heap = []
 
     def enqueue(edges):
@@ -281,11 +320,14 @@ def qem_simplify(mesh, target, budget):
         if version[a] != va or version[b] != vb:
             continue
         point = np.asarray(xyz)
-        # QEM cost ranks candidates. For a requested metric budget bound
-        # the actual motion of all original vertices by the triangle inequality.
-        bound = max(radius[a] + np.linalg.norm(point - edit.v[a]),
-                    radius[b] + np.linalg.norm(point - edit.v[b]))
-        if budget is not None and bound > budget:
+        # QEM ranks candidates. Vertex motion is a cheap sufficient bound,
+        # but overestimates tangential moves on finely sampled surfaces.
+        patch = list(edit.star[a] | edit.star[b])
+        prior = face_error[patch].max()
+        step = max(np.linalg.norm(point - edit.v[a]), np.linalg.norm(point - edit.v[b]))
+        if budget is not None and prior + step > budget:
+            step = _patch_height_bound(edit, a, b, point, patch, budget - prior)
+        if budget is not None and not prior + step <= budget:
             limited = True
             continue
         removed = edit.contract(a, b, point)
@@ -293,7 +335,9 @@ def qem_simplify(mesh, target, budget):
             continue
         contractions += 1
         remaining -= removed
-        radius[a] = bound
+        # The correspondence can cross old triangle boundaries. Charge
+        # every surviving face for the worst history in the entire patch.
+        face_error[patch] = prior + step
         quadrics[a] += quadrics[b]
         version[a] += 1
         version[b] += 1
@@ -303,4 +347,4 @@ def qem_simplify(mesh, target, budget):
     result = edit.export() if contractions else mesh
     reason = ("target_reached" if remaining <= target else
               "error_budget_limited" if limited else "topology_guard")
-    return result, reason, contractions, float(radius.max())
+    return result, reason, contractions, float(face_error.max(initial=0.0))

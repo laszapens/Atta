@@ -13,7 +13,6 @@ code path on this machine or asserts a property of the source tree.
 from __future__ import annotations
 
 import importlib
-import json
 import os
 import pathlib
 import re
@@ -91,7 +90,7 @@ def test_lock_backend_is_platform_appropriate():
         assert kind == "fcntl", "POSIX should use the real advisory lock"
 
 
-def test_locks_module_imports_without_fcntl(monkeypatch):
+def test_locks_module_imports_without_fcntl(tmp_path):
     """The original bug: module-scope ``import fcntl`` made every build fail
     on Windows with ImportError.  Simulate by blocking fcntl and importing."""
     code = (
@@ -109,7 +108,7 @@ def test_locks_module_imports_without_fcntl(monkeypatch):
         "        print('reentrant-ok')\n"
     )
     env = dict(os.environ)
-    env["ATTA_HOME"] = "/tmp/atta-lock-portability-test"
+    env["ATTA_HOME"] = str(tmp_path)
     proc = subprocess.run([sys.executable, "-c", code], cwd=str(REPO),
                           capture_output=True, text=True, timeout=120, env=env)
     assert proc.returncode == 0, proc.stderr[-2000:]
@@ -251,21 +250,27 @@ def test_windows_subprocess_flags_are_guarded():
 
 # --------------------------------------------------------------- blender
 
-def test_blender_absence_is_a_value_not_an_exception(monkeypatch):
+def test_blender_absence_is_a_value_not_an_exception(monkeypatch, tmp_path):
     """With no Blender, every entry point must report, not raise."""
     rt = importlib.import_module("atta.blender.runtime")
+    monkeypatch.setenv("ATTA_HOME", str(tmp_path))
+    monkeypatch.setenv("ATTA_BLENDER", str(tmp_path / "missing-blender"))
+    monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setattr(rt, "find_blender", lambda: None)
     monkeypatch.setattr(rt, "_VERSION_CACHE", {})
     from atta import blender
     assert blender.available() is False
     assert blender.blender_version() is None
-    # doctor still answers
     from atta import engine
+    from atta.modules import blender_studio
     report = engine.doctor()
-    assert report["blender"]["available"] is False
-    assert report["blender"]["version"] is None
-    check = [c for c in report["checks"] if c["id"] == "blender"][0]
-    assert check["ok"] is False and check["severity"] == "warn"
+    assert report["ok"] and report["optional_studio_plugin"]["installed"] is False
+    assert report["optional_studio_plugin"]["required"] is False
+    assert report["export"]["blender_required"] is report["preview"]["blender_required"] is False
+    assert all(check["ok"] for check in report["checks"] if check["severity"] == "error")
+    studio = blender_studio.status()
+    assert not studio["available"] and studio["version"] is None
+    assert studio["optional_plugin"] and not studio["required"]
 
 
 def test_blender_version_is_reported_when_present():
@@ -279,15 +284,21 @@ def test_blender_version_is_reported_when_present():
     assert all(isinstance(n, int) for n in info["version_tuple"])
 
 
-def test_doctor_reports_blender_version_not_null():
-    """Regression: doctor reported version=null even with Blender present."""
+def test_studio_reports_version_and_core_only_probes_path(monkeypatch, tmp_path):
+    """Only the optional studio status query needs a Blender version probe."""
     from atta import blender, engine
+    from atta.modules import blender_studio
     if not blender.available():
         pytest.skip("Blender not installed on this machine")
-    report = engine.doctor()
-    assert report["blender"]["available"] is True
-    assert report["blender"]["version"], "doctor must surface the detected version"
-    assert re.match(r"^\d+\.\d+\.\d+", report["blender"]["version"])
+    rt = importlib.import_module("atta.blender.runtime")
+    monkeypatch.setenv("ATTA_HOME", str(tmp_path))
+    monkeypatch.setenv("ATTA_BLENDER", rt.find_blender())
+    report = engine.doctor()["optional_studio_plugin"]
+    assert report["installed"] and not report["required"]
+    studio = blender_studio.status()
+    assert studio["available"] and studio["path"] == report["path"]
+    assert studio["version"] == blender.blender_version()["version"]
+    assert re.match(r"^\d+\.\d+\.\d+", studio["version"])
 
 
 def test_blender_worker_only_imports_bpy_inside_blender():
@@ -298,14 +309,14 @@ def test_blender_worker_only_imports_bpy_inside_blender():
     assert imports, "worker.py is expected to import bpy"
 
 
-def test_deliver_reports_what_works_without_blender(monkeypatch):
-    """The no-Blender error must name the formats that still work."""
+def test_deliver_reports_what_works_without_blender(monkeypatch, tmp_path):
+    """Native delivery succeeds and only the optional .blend export fails."""
     from atta import engine
-    from atta.errors import AttaError
 
     rt = importlib.import_module("atta.blender.runtime")
     monkeypatch.setattr(rt, "find_blender", lambda: None)
     monkeypatch.setattr(rt, "_VERSION_CACHE", {})
+    monkeypatch.setenv("ATTA_HOME", str(tmp_path))
     box_spec = {
         "schema": "atta.spec/v3",
         "name": "no_blender_box",
@@ -315,8 +326,12 @@ def test_deliver_reports_what_works_without_blender(monkeypatch):
     }
     out = engine.model(spec=box_spec, quality="draft")
     result = engine.deliver(model_id=out["model_id"], formats=["glb"])
-    # deliver returns a structured failure value for a missing backend
-    assert result.get("ok") is False or result.get("status") in ("failed", "partial")
-    blob = json.dumps(result, ensure_ascii=False).lower()
-    assert "blender_unavailable" in blob
-    assert "glb" in blob
+    assert result["status"] == "ok" and result["backend"] == "native"
+    assert result["verify"]["verdict"] == "pass" and not result["errors"]
+    assert pathlib.Path(result["files"][0]["path"]).read_bytes()[:4] == b"glTF"
+    mixed = engine.deliver(model_id=out["model_id"], formats=["glb", "blend"])
+    assert mixed["status"] == "partial"
+    assert [row["format"] for row in mixed["files"]] == ["glb"]
+    error, = mixed["errors"]
+    assert error["format"] == "blend" and error["code"] == "blender_studio_unavailable"
+    assert "glb" in error["fix"] and "ATTA_BLENDER" in error["fix"]

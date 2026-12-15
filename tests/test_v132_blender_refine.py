@@ -7,9 +7,8 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from scipy.spatial import cKDTree
 
-from atta import boolean, primitives
+from atta import boolean, primitives, quad_pipeline
 from atta.blender.runtime import BlenderRuntime, available
 from atta.mesh import Mesh, topology
 
@@ -40,34 +39,12 @@ def _point_to_mesh_surface_dist(pts: np.ndarray, ref: Mesh) -> np.ndarray:
     """Exact point-to-triangle distance from ``pts`` (K,3) to ``ref`` (metres)."""
     if len(pts) == 0:
         return np.zeros(0, dtype=np.float64)
-    tris = ref.verts[ref.faces]  # (M, 3, 3)
-    # Use dense triangle centroids + vertices for fast nearest candidates, then exact tri distance.
-    v0 = tris[:, 0, :]
-    v1 = tris[:, 1, :]
-    v2 = tris[:, 2, :]
-    # Sample 7 barycentric points per tri for tight candidate shortlist via cKDTree.
-    samples = np.concatenate(
-        [
-            v0,
-            v1,
-            v2,
-            (v0 + v1 + v2) / 3.0,
-            0.5 * (v0 + v1),
-            0.5 * (v1 + v2),
-            0.5 * (v2 + v0),
-        ],
-        axis=0,
-    )
-    tree = cKDTree(samples)
-    _, idx = tree.query(pts, k=min(12, len(samples)))
-    if idx.ndim == 1:
-        idx = idx[:, None]
-    tri_idx = idx % len(tris)  # (K, k)
-
+    # An interior point of a long, thin cap triangle can be far from all
+    # seven of its vertex/edge/centroid samples. Check every input triangle
+    # independently of both the Blender BVH and the Atta round-trip ruler.
     best = np.full(len(pts), np.inf, dtype=np.float64)
-    for col in range(tri_idx.shape[1]):
-        t = tris[tri_idx[:, col]]
-        d = _points_to_tris_dist(pts, t[:, 0], t[:, 1], t[:, 2])
+    for tri in ref.verts[ref.faces]:
+        d = _points_to_tris_dist(pts, *(np.broadcast_to(v, pts.shape) for v in tri))
         best = np.minimum(best, d)
     return best
 
@@ -139,8 +116,45 @@ def test_refine_quad_validates_inputs(tmp_path):
         inst.refine_quad(empty)
 
 
+def test_port_guard_detects_new_protrusion_and_keeps_requested_tolerance(monkeypatch):
+    """A small port inside a coarse face can have only refined samples."""
+    from importlib import import_module
+
+    runtime = import_module("atta.blender.runtime")
+
+    base = primitives.box((0.04, 0.04, 0.01), center=(0, 0, 0.005))
+    top = np.flatnonzero(np.all(np.isclose(base.verts[base.faces, 2], 0.01), axis=1))[0]
+    a, b, c = base.faces[top]
+    origin = np.array([0.58, 0.27, 0.15]) @ base.verts[[a, b, c]]
+    ports = [{"origin": origin.tolist(), "radius": 0.001, "height": 0.002}]
+    # Add a 0.4 mm bump, away from the original vertices, midpoints and centroid.
+    i = len(base.verts)
+    refined = Mesh(np.vstack([base.verts, origin + [0, 0, 0.0004]]),
+                   np.vstack([np.delete(base.faces, top, axis=0), [a, b, i], [b, c, i], [c, a, i]]))
+
+    def remesh(mesh, *, freeze_ports, **kwargs):
+        assert mesh is base and freeze_ports == ports
+        return {"mesh": refined, "verts": refined.verts, "freeze_weights": np.ones(i + 1),
+                "vertex_weights": {"atta_freeze_ports": np.zeros(i + 1)}}
+
+    monkeypatch.setattr(runtime, "available", lambda: True)
+    monkeypatch.setattr(runtime, "refine_quad", remesh)
+    asset = quad_pipeline.build_quad_asset(
+        base, backend="blender", port_tol_m=2e-4, uv_mode="none",
+        refine={"voxel_size_m": 0.002, "freeze_ports": ports})
+    assert np.all(asset["quad_mesh"].weights["atta_freeze_ports"] == 1)
+    report = asset["roundtrip"]
+    assert report["watertight"] and report["verdict"] == "fail"
+    assert report["issues"][0]["code"] == "port_drift_exceeded"
+    assert report["port_drift"]["tol_mm"] == 0.2
+    port, = report["port_drift"]["ports"]
+    assert port["n_base_samples"] == 0 and port["n_refined_samples"] > 0
+    assert not port["ok"] and port["max_drift_mm"] == pytest.approx(0.4)
+
+
 @needs_blender
-def test_refine_quad_end_to_end_bracket_with_port_freeze(rt, tmp_path):
+@pytest.mark.parametrize("subsurf_levels", [0, 1])
+def test_refine_quad_end_to_end_bracket_with_port_freeze(rt, tmp_path, subsurf_levels):
     bracket = _bracket_mesh()
     assert topology(bracket)["closed"] is True
 
@@ -161,6 +175,7 @@ def test_refine_quad_end_to_end_bracket_with_port_freeze(rt, tmp_path):
         refine={
             "voxel_size_m": 0.002,
             "smooth_iters": 2,
+            "subsurf_levels": subsurf_levels,
             "quadriflow": True,
             "target_faces": 800,
             "uv_mode": "smart",
@@ -197,7 +212,7 @@ def test_refine_quad_end_to_end_bracket_with_port_freeze(rt, tmp_path):
     f_lines = [ln for ln in obj_lines if ln.startswith("f ")]
     quad_f_lines = [ln for ln in f_lines if len(ln.split()) == 5]
     assert len(vt_lines) > 0
-    assert len(quad_f_lines) >= int(0.80 * len(f_lines))
+    assert len(quad_f_lines) >= 0.80 * len(f_lines)
 
     # Frozen port vertices must remain dimensionally faithful to original surface.
     fw = res["freeze_weights"]
@@ -207,6 +222,14 @@ def test_refine_quad_end_to_end_bracket_with_port_freeze(rt, tmp_path):
     frozen_verts = refined_mesh.verts[frozen_idx]
     surf_err = _point_to_mesh_surface_dist(frozen_verts, bracket)
     assert float(surf_err.max()) < 2e-4  # < 0.2 mm surface drift inside frozen port
+    np.testing.assert_allclose(frozen_verts[:, 2], 0.028, atol=2e-4, rtol=0)
+    report = quad_pipeline.roundtrip_verify(
+        bracket, refined_mesh, freeze_ports=freeze_ports, port_tol_m=2e-4)
+    assert report["verdict"] == "pass", report
+    assert report["port_drift"]["ports"][0]["n_samples"] > 0
+    assert report["port_drift"]["ports"][0]["n_base_samples"] > 0
+    assert report["port_drift"]["ports"][0]["n_refined_samples"] > 0
+    assert report["port_drift"]["max_drift_mm"] < 0.2
 
 
 @needs_blender

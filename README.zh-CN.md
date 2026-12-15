@@ -4,16 +4,15 @@
 
 **[English](README.md) | 中文**
 
-Atta 是一个**零 Blender 依赖**、面向 LLM Agent 设计的参数化 CAD 与 SDF 雕刻内核。零件用一份声明式 JSON Spec v3 描述，Atta 在纯 Python（`numpy` / `scipy` / `manifold3d` / `trimesh`）中算出几何、做完测量与三态验收回执、原生渲染多视图诊断图，并直接导出 `.glb` / `.3mf` / `.stl` / `.obj` / `.step` / `.dxf` / `.svg_drawing` —— 全程**无需安装或启动 Blender**。
+Atta 是一个**零 Blender 依赖**、面向 LLM Agent 设计的通用 3D 建模双手与参数化 CAD / SDF 雕刻内核，覆盖道具资产、角色有机雕刻、空间场景构图与工业工程零件。模型用声明式 JSON Spec v3 描述，Atta 在纯 Python（`numpy` / `scipy` / `manifold3d` / `trimesh`）中算出几何、按 `intent`（`manufacture` | `asset` | `scene` | `concept`）完成测量与三态验收回执、原生渲染彩色/诊断视图，并直接导出 `.glb` / `.3mf` / `.stl` / `.obj` / `.step` / `.dxf` / `.svg_drawing` / 离线 `viewer_html` / `.atta-bundle.zip` —— 全程**无需安装或启动 Blender**。
 
-**当前版本：atta-1.3.6beta（`gauss-core`）**（Python 侧 `1.3.6b0`，插件包 `1.3.6-beta.0`）。默认仅暴露 **4 个核心 MCP 工具**（`atta_model`、`atta_inspect`、`atta_deliver`、`atta_module`，约 1,000 schema token）+ **7 个按需懒加载乐高模块**（`assembly`、`solver`、`sculpt`、`perception`、`seeds`、`design`、`blender_studio`），0 个内核硬编码配方（纯白板内核），**随仓附带 52 个本地 `ATTA-SEED v1` 认证种子**，77 个纯几何算子、20 种工业装配副、21 种 2D 约束草图约束、53 种材质、10 项 DFM/设计规则。**Blender 彻底降级为严格可选插件**（隔离在 `blender_studio` 懒加载模块中）。
+**当前版本：atta-1.4.0beta（`forma-hands`）**（Python 侧 `1.4.0b0`，插件包 `1.4.0-beta.0`）。默认仅暴露 **4 个核心 MCP 工具**（`atta_model`、`atta_inspect`、`atta_deliver`、`atta_module`，约 1,000 schema token）+ **7 个按需懒加载乐高模块**（`assembly`、`solver`、`sculpt`、`perception`、`seeds`、`design`、`blender_studio`），0 个内核硬编码配方（纯白板内核），**随仓附带 52 个本地 `ATTA-SEED v1` 认证种子**，84 个纯几何算子（含 Quad/SubD 造型与空间构图）、20 种工业装配副、21 种 2D 草图约束、53 种材质、10 项 DFM/设计规则。**Blender 彻底降级为严格可选插件**（隔离在 `blender_studio` 懒加载模块中）。
 
-**1.3.6beta（`gauss-core`）核心升级（WP1–WP10 底层算法全面重写）**：
-- **底层几何与求解器重构**：纯 NumPy 8-bin SAH `MeshBVH` + 二阶 Barill 快速环绕数；解析稀疏 CSR 李代数 SE(3) 雅可比与闭式运动学链（**371×**）+ 21 约束高斯-牛顿 2D 草图求解（**29×**）；Schaefer–Ju–Warren 256 构型流形 Dual Contouring（0 非流形边）+ `HalfspaceIntersection` 精确凸包偏置（**401×**）+ Schur-KKT TPMS（**17×**）；CSR 稀疏矩阵 SubD、可分离 NURBS 与 Piegl–Tiller Gordon 曲面（`9e-16 m`）；Vector Heat Method 测地线与 `uint64` 无锁零 SciPy 预览光栅器；QEM/Liepa 网格修复与解析梯度 RBF + 向量化 NSGA-II（**10.6×**）。
-- **`libfive`/`Fidget` 区间八叉树裁剪与 `OpenVDB` 窄带水平集算子（`_interval.py`、`fieldtree.py`、`sculpt.py`）**：保守区间算术两级分块裁剪（**8.57×**，裁剪 **93.99%–99.24%** 体素且网格逐字节哈希完全一致）+ Russo–Smereka 子像素 Eikonal 重初始化（梯度误差 `8.9824 -> 0.0291`）及 `morph_offset`/`open`/`close`/曲率平滑。
-- **BVH 工业级 DFM、Merkle 增量缓存与 B-Rep 工业选择器（`design.py`、`features.py`、`brep.py`）**：`printability` 悬空孤岛检测、`moldability` 双向 BVH 倒扣射线检测、`machinability` 有符号凹凸边 + 3/6 轴刀具可达性、第 10 项 `structural` 截面惯性矩/颈缩/长细比审计；`features.py` 线程安全 Merkle 增量 DAG 缓存（**5.85×–6.10×**）；`brep.py` $O(F)$ 拓扑追踪与 `concave`/`convex`/`not_on_face`/`length_min`/`length_max`/`exclude` 选择器。
+**1.4.0beta（`forma-hands`）核心升级**：
+- **通用 3D 建模双手（`intent`、Quad/SubD、Form-to-SDF、空间构图与多材质外观）**：`intent` 意图分级门禁（`manufacture` | `asset` | `scene` | `concept`）；声明式全四边面原语 `quad_box`/`quad_cylinder`/`quad_grid`/`quad_edit`（9 种拓扑编辑算子 + DeRose 半锐利 SubD）；表达力骨骼（`profile_scale`/肌肉隆起/FK `pose`）与光滑视觉壳无损接力稀疏 SDF 双侧对称雕刻及 `paint_tag`；BVH 语义构图与曲面散布（`place_on`/`scatter_on`/`distribute_along_curve`）；`material_map`/`bake_ao` 原生多材质 `.glb`、`lit` 彩色预览与着色离线 3D 审阅页。
+- **底层内核与协议加固（承接 `v1.3.6beta`–`v1.3.7beta`）**：跨进程 L2 Merkle 磁盘 DAG 缓存（`_dag_cache.py`）、确定性多进程 `solver`/`tolerance_stack`、MCP 进度通知/`resources`/`prompts`、HTTP DNS 重绑定/CORS/Bearer 安全加固与工作区 `gc`/归档包。
 
-完整说明见 [RELEASE-1.3.6beta.md](docs/RELEASE-1.3.6beta.md)、[RELEASE-1.3.5beta.md](docs/RELEASE-1.3.5beta.md)、[HANDOFF_ATTA_1.3.5BETA.md](HANDOFF_ATTA_1.3.5BETA.md) 与 [V1.3.5_ARCHITECTURE.md](docs/V1.3.5_ARCHITECTURE.md)。
+完整说明见 [RELEASE-1.4.0beta.md](docs/RELEASE-1.4.0beta.md)、[RELEASE-1.3.6beta.md](docs/RELEASE-1.3.6beta.md)、[RELEASE-1.3.5beta.md](docs/RELEASE-1.3.5beta.md)、[HANDOFF_ATTA_1.3.5BETA.md](HANDOFF_ATTA_1.3.5BETA.md) 与 [V1.3.5_ARCHITECTURE.md](docs/V1.3.5_ARCHITECTURE.md)。
 
 ## 基本思路
 
@@ -173,7 +172,7 @@ python3 -m atta.agent.install zcode-plugin
 # 根据 .mcp.json.example 生成 plugins/atta/.mcp.json（本机专用，已加入 gitignore）
 ```
 
-在 ZCode 中：**插件市场 → 添加 → 添加插件市场**，粘贴本仓库的 `plugins/` 目录，再选 **个人 → dev-atta-local → Atta 1.3.6beta → 安装**。
+在 ZCode 中：**插件市场 → 添加 → 添加插件市场**，粘贴本仓库的 `plugins/` 目录，再选 **个人 → dev-atta-local → Atta 1.4.0beta → 安装**。
 
 ### HTTP 接口
 
@@ -218,7 +217,7 @@ Atta 仅在显式调用 `blender_studio` 时才会查找 `PATH` 或 `ATTA_BLENDE
 ## 文档与历史版本
 
 - **Agent 入口**：[`llms.txt`](llms.txt) · [`SKILL.md`](SKILL.md) · [`atta/skills/`](atta/skills/)
-- **当前版本（`v1.3.6beta`）**：[`RELEASE-1.3.6beta.md`](docs/RELEASE-1.3.6beta.md) · [`INSTALL_ANTIGRAVITY.md`](INSTALL_ANTIGRAVITY.md) · [`V1.3.5_ARCHITECTURE.md`](docs/V1.3.5_ARCHITECTURE.md)
+- **当前版本（`v1.4.0beta`）**：[`RELEASE-1.4.0beta.md`](docs/RELEASE-1.4.0beta.md) · [`RELEASE-1.3.6beta.md`](docs/RELEASE-1.3.6beta.md) · [`INSTALL_ANTIGRAVITY.md`](INSTALL_ANTIGRAVITY.md) · [`V1.3.5_ARCHITECTURE.md`](docs/V1.3.5_ARCHITECTURE.md)
 - **架构与规范**：[`ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`LLM_NATIVE.md`](docs/LLM_NATIVE.md) · [`INTERFACES.md`](docs/INTERFACES.md) · [`PYTHON_SDK.md`](docs/PYTHON_SDK.md) · [`SEEDS.md`](docs/SEEDS.md) · [`QUALITY.md`](docs/QUALITY.md) · [`ROADMAP.md`](docs/ROADMAP.md) · [`SHAPE_COVERAGE.md`](docs/SHAPE_COVERAGE.md)
 - **历史版本归档**：[`RELEASE-1.3.5beta.md`](docs/RELEASE-1.3.5beta.md)（[交接文档](HANDOFF_ATTA_1.3.5BETA.md)） · [`RELEASE-1.3.2beta.md`](docs/RELEASE-1.3.2beta.md)（[交接文档](HANDOFF_ATTA_1.3.2BETA.md)） · [`RELEASE-1.3.1beta.md`](docs/RELEASE-1.3.1beta.md)（[交接文档](HANDOFF_ATTA_1.3.1BETA.md)） · [`RELEASE-1.2.3beta.md`](docs/RELEASE-1.2.3beta.md) · [`RELEASE-1.2.2beta.md`](docs/RELEASE-1.2.2beta.md)
 

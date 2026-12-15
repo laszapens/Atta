@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -305,13 +306,20 @@ def test_engine_assembly_deliver_writes_scene_and_parts(home, tmp_path):
     delivered = engine.deliver(out["model_id"], formats=["glb", "obj"],
                                outdir=str(tmp_path / "export"))
     assert delivered["status"] == "ok"
-    formats = [f["format"] for f in delivered["files"]]
-    assert "glb" in formats
-    assert formats.count("obj") == 2
+    files = {f["format"]: f for f in delivered["files"]}
+    assert len(delivered["files"]) == 2 and set(files) == {"glb", "obj"}
+    assert all(row["ok"] and row["n_parts"] == 2 for row in files.values())
+    # Each format stores both named parts in one scene.
+    obj = Path(files["obj"]["path"]).read_text(encoding="utf-8")
+    assert {line[2:] for line in obj.splitlines() if line.startswith("o ")} == {"plate", "pin"}
+    import trimesh
+    scene = trimesh.load(files["glb"]["path"], force="scene")
+    assert len(scene.geometry) == 2
     assert delivered["verify"]["verdict"] == "pass"
-    manifest = json.loads(open(delivered["manifest_path"], encoding="utf-8").read())
-    assert manifest["kind"] == "assembly"
-    assert len(manifest["parts"]) == 2
+    manifest = json.loads(Path(delivered["manifest_path"]).read_text(encoding="utf-8"))
+    assert manifest["model_id"] == out["model_id"]
+    assert manifest["schema"] == "atta.deliver/v3"
+    assert manifest["files"] == delivered["files"] and not manifest["errors"]
 
 
 def test_assembly_parameter_solve_hits_a_composite_target(home):

@@ -7,6 +7,10 @@ Examples::
     python3 -m atta model --spec-file part.json
     python3 -m atta inspect --verify --preview --preview-modes quad,zebra
     python3 -m atta deliver --formats glb,3mf,step
+    python3 -m atta models stats
+    python3 -m atta gc --keep-last 20 --dry-run
+    python3 -m atta bundle --formats glb,stl,viewer_html
+    python3 -m atta viewer --outdir review
     python3 -m atta module list
     python3 -m atta module enable assembly
     python3 -m atta --profile mechanical mcp
@@ -84,8 +88,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="activate module profile before executing")
     sub = p.add_subparsers(dest="verb")
 
-    def cmd(name: str, help_text: str):
-        sp = sub.add_parser(name, help=help_text)
+    def cmd(name: str, help_text: str, **options):
+        sp = sub.add_parser(name, help=help_text, **options)
         _add_common(sp)
         return sp
 
@@ -97,6 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
                     choices=["build", "validate", "preflight", "sketch", "propose", "compile", "patch", "schema"])
     sp.add_argument("--spec", default=None)
     sp.add_argument("--spec-file", default=None)
+    sp.add_argument("--recipe", help="recipe ID for a Spec v3 recipe model")
     sp.add_argument("--model-id", default=None)
     sp.add_argument("--patches", default=None)
     sp.add_argument("--patches-file", default=None)
@@ -107,7 +112,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--finish", default=None)
     sp.add_argument("--quality", default=None, choices=["draft", "review", "deliver"])
 
-    sp = cmd("inspect", "measure facts, verify, probe/diff, and render native_numpy previews")
+    sp = cmd("inspect", "measure facts, verify, probe/diff, and render native_numpy previews",
+             aliases=["describe"])
     sp.add_argument("--model-id", default=None)
     sp.add_argument("--no-verify", action="store_true")
     sp.add_argument("--level", default="standard", choices=["basic", "standard", "strict"])
@@ -121,6 +127,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--views", default=None)
     sp.add_argument("--res", type=int, default=512)
     sp.add_argument("--outdir", default=None)
+
+    sp = cmd("perceive", "show text silhouettes and sections through the perception module")
+    sp.add_argument("--model-id")
+    sp.add_argument("--res", type=int, default=24)
+    sp.add_argument("--views", help="comma-separated views")
+    sp.add_argument("--sections", help="comma-separated height fractions")
 
     sp = cmd("verify", "three-state geometry verification gate with receipt")
     sp.add_argument("--model-id", default=None)
@@ -136,15 +148,38 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--outdir", default=None)
     sp.add_argument("--studio", action="store_true", help="use optional Blender studio plugin")
 
-    sp = cmd("deliver", "verify-gated native export (glb, 3mf, stl, obj, step, dxf, svg_drawing)")
-    sp.add_argument("--model-id", default=None)
-    sp.add_argument("--formats", default="glb",
-                    help="comma list: glb,3mf,stl,obj,step,dxf,svg_drawing,blend")
-    sp.add_argument("--outdir", default=None)
-    sp.add_argument("--name", default=None)
-    sp.add_argument("--material", default=None)
-    sp.add_argument("--allow-degraded", action="store_true")
-    sp.add_argument("--studio-render", action="store_true")
+    for verb, description in (
+        ("deliver", "verify and export CAD, mesh, viewer or bundle files"),
+        ("bundle", "package exports with a spec, receipt, manifest and checksums"),
+        ("viewer", "write an offline interactive 3D viewer.html"),
+    ):
+        sp = cmd(verb, description)
+        sp.add_argument("--model-id")
+        sp.add_argument("--outdir")
+        sp.add_argument("--name")
+        sp.add_argument("--material")
+        sp.add_argument("--allow-degraded", action="store_true")
+        if verb != "viewer":
+            sp.add_argument("--formats", default="glb" if verb == "deliver" else "",
+                            help="comma list of glb,3mf,stl,obj,step,dxf,svg_drawing,blend,viewer_html,bundle")
+        if verb == "deliver":
+            sp.add_argument("--studio-render", action="store_true")
+
+    sp = cmd("models", "list workspace models, show stats or delete a model")
+    sp.add_argument("action", nargs="?", choices=["list", "stats", "delete"])
+    sp.add_argument("target", nargs="?", help="model ID for delete")
+    sp.add_argument("--model-id")
+    sp.add_argument("--limit", type=int, help="show the newest N models")
+    group = sp.add_mutually_exclusive_group()
+    group.add_argument("--stats", action="store_true", help="show disk usage")
+    group.add_argument("--delete", metavar="MODEL_ID", help="remove a model and its local output")
+
+    sp = cmd("gc", "collect old models and orphaned workspace output")
+    sp.add_argument("--keep-last", type=int, default=20, help="protect the newest N models")
+    sp.add_argument("--max-age-days", type=float, help="only collect older models beyond the protected set")
+    sp.add_argument("--keep-orphan-out", action="store_true")
+    sp.add_argument("--clear-mesh-cache", action="store_true", help="remove unreferenced cached meshes")
+    sp.add_argument("--dry-run", action="store_true", help="report planned deletions without writing")
 
     sp = cmd("module", "manage progressive Lego modules and profiles")
     sp.add_argument("action", nargs="?", default="list",
@@ -165,13 +200,41 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--profile", dest="mcp_profile", default=None,
                     choices=["core", "mechanical", "sculpt", "studio", "full"])
 
-    sp = cmd("http", "run the loopback HTTP/JSON bridge")
+    sp = cmd("http", "run the HTTP/JSON bridge (loopback by default)")
     sp.add_argument("--host", default="127.0.0.1")
     sp.add_argument("--port", type=int, default=8765)
+    sp.add_argument("--cors-origin", action="append", default=[], help="exact allowed origin, repeatable")
+    auth = sp.add_mutually_exclusive_group()
+    auth.add_argument("--auth-token", help="require a Bearer token (default ATTA_HTTP_TOKEN)")
+    auth.add_argument("--generate-token", action="store_true", help="print a random token to stderr")
     sp.add_argument("--profile", dest="http_profile", default=None,
                     choices=["core", "mechanical", "sculpt", "studio", "full"])
 
     return p
+
+
+def _models(args) -> dict:
+    from . import state
+
+    if args.action and (args.stats or args.delete is not None):
+        raise AttaError("bad_arguments", "choose one models action")
+    action = args.action or ("stats" if args.stats else "delete" if args.delete is not None else "list")
+    ids = [v for v in (args.target, args.model_id, args.delete) if v is not None]
+    if action == "delete":
+        if len(ids) != 1 or not ids[0]:
+            raise AttaError("bad_arguments", "delete requires one model ID", fix="atta models delete ID")
+        result = state.delete_model(ids[0])
+        if not result["deleted"]:
+            raise AttaError("no_models", "model not found", path="model_id", fix="run atta models")
+        return result
+    if ids:
+        raise AttaError("bad_arguments", "a model ID requires delete")
+    if action == "stats":
+        return state.workspace_stats()
+    if args.limit is not None and args.limit < 1:
+        raise AttaError("bad_arguments", "--limit must be positive")
+    rows = state.model_summaries(limit=args.limit)
+    return {"models": rows, "count": len(rows)}
 
 
 def _dispatch(args, as_json: bool) -> int:
@@ -202,6 +265,12 @@ def _dispatch(args, as_json: bool) -> int:
         chosen = args.http_profile or init_profile
         if chosen:
             h_argv += ["--profile", str(chosen)]
+        for origin in args.cors_origin:
+            h_argv.append("--cors-origin=" + origin)
+        if args.auth_token is not None:
+            h_argv.append("--auth-token=" + args.auth_token)
+        if args.generate_token:
+            h_argv.append("--generate-token")
         return http_main(h_argv)
 
     if args.verb == "tool":
@@ -217,9 +286,22 @@ def _dispatch(args, as_json: bool) -> int:
 
         if args.verb == "doctor":
             data = kernel.doctor(deep=args.deep)
+        elif args.verb == "models":
+            data = _models(args)
+        elif args.verb == "gc":
+            from . import state
+
+            data = state.gc(keep_last=args.keep_last, max_age_days=args.max_age_days,
+                            clear_orphan_out=not args.keep_orphan_out,
+                            clear_mesh_cache=args.clear_mesh_cache, dry_run=args.dry_run)
         elif args.verb == "model":
+            spec = _read_json_arg(args.spec, args.spec_file, "spec")
+            if args.recipe:
+                if spec is not None or args.model_id:
+                    raise AttaError("bad_arguments", "choose one of --recipe, --spec or --model-id")
+                spec = {"schema": "atta.spec/v3", "model": {"kind": "recipe", "id": args.recipe}}
             data = kernel.model(
-                spec=_read_json_arg(args.spec, args.spec_file, "spec"),
+                spec=spec,
                 model_id=args.model_id,
                 patches=_read_json_arg(args.patches, args.patches_file, "patches"),
                 params=_read_json_arg(args.params, args.params_file, "params"),
@@ -229,12 +311,12 @@ def _dispatch(args, as_json: bool) -> int:
                 finish=_read_json_arg(args.finish, None, "finish"),
                 quality=args.quality,
             )
-        elif args.verb == "inspect":
+        elif args.verb in ("inspect", "describe"):
             modes = [m.strip() for m in str(args.preview_modes).split(",") if m.strip()]
             views = [v.strip() for v in str(args.views).split(",") if v.strip()] if args.views else None
             data = kernel.inspect(
                 model_id=args.model_id,
-                verify=not args.no_verify,
+                verify=args.verb == "inspect" and not args.no_verify,
                 level=args.level,
                 constraints=_read_json_arg(args.constraints, None, "constraints"),
                 compare_to=args.compare_to,
@@ -247,6 +329,19 @@ def _dispatch(args, as_json: bool) -> int:
                 res=args.res,
                 outdir=args.outdir,
             )
+        elif args.verb == "perceive":
+            data = kernel.module(action="call", module="perception", op="perceive", args={
+                "model_id": args.model_id, "views": args.views, "res": args.res,
+                "sections": args.sections,
+            })
+            if not as_json:
+                pack = data["perception"]
+                print(pack["text"])
+                for name, view in pack["views"].items():
+                    print(f"[{name}]", *view["ascii"], sep="\n")
+                for section in pack["sections"]:
+                    print(f"[Z = {section['at_mm']} mm]", *section["ascii"], sep="\n")
+                return 0
         elif args.verb == "verify":
             res = kernel.inspect(
                 model_id=args.model_id,
@@ -279,8 +374,10 @@ def _dispatch(args, as_json: bool) -> int:
                     res=args.res,
                     outdir=args.outdir,
                 )
-        elif args.verb == "deliver":
-            formats = [f.strip() for f in str(args.formats).split(",") if f.strip()]
+        elif args.verb in ("deliver", "viewer", "bundle"):
+            formats = [f.strip() for f in getattr(args, "formats", "").split(",") if f.strip()]
+            if args.verb != "deliver":
+                formats.append("viewer_html" if args.verb == "viewer" else "bundle")
             data = kernel.deliver(
                 model_id=args.model_id,
                 formats=formats,
@@ -288,8 +385,14 @@ def _dispatch(args, as_json: bool) -> int:
                 name=args.name,
                 allow_degraded=args.allow_degraded,
                 material=args.material,
-                studio_render=args.studio_render,
+                studio_render=getattr(args, "studio_render", False),
             )
+            if args.verb != "deliver":
+                target = next((f for f in data.get("files", []) if f["format"] == formats[-1]), None)
+                if target:
+                    data["path"] = target["path"]
+                elif data.get("status") == "partial":
+                    data["status"] = "failed"
         elif args.verb == "module":
             act = args.action
             mod_name = args.mod_name or (args.target if act in ("enable", "disable", "skill", "call") else None)

@@ -3,15 +3,14 @@
 
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 
 import pytest
 
 from atta import engine
+from atta.blender.runtime import available
 
-pytestmark = pytest.mark.skipif(shutil.which("blender") is None,
-                                reason="Blender is not installed")
+pytestmark = pytest.mark.skipif(not available(), reason="Blender is not installed")
 
 SPEC = {
     "schema": "atta.spec/v3", "name": "preview_assembly",

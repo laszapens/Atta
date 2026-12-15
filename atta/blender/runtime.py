@@ -44,7 +44,7 @@ __all__ = [
     "RENDER_ENGINES", "BAKE_TYPES", "texturelib",
 ]
 
-#: Engines the worker accepts on a ``render``/``render_parts``/``shoot`` request.
+#: Engines the worker accepts on a ``render``/``render_parts`` request.
 RENDER_ENGINES = ("auto", "cycles", "eevee", "workbench")
 
 #: Bake passes the worker implements.
@@ -393,7 +393,7 @@ class BlenderRuntime:
                         code="blender_start_failed",
                         fix="run `blender -b --factory-startup --python %s` "
                             "manually to see the error" % WORKER,
-                        details={"log": self._log_tail()})
+                        details={"log": self._log_tail()}) from None
                 continue
             if message.get("__ready__"):
                 return
@@ -494,7 +494,7 @@ class BlenderRuntime:
                     raise BlenderError(
                         "blender worker exited (code %s)" % code,
                         code="blender_crashed",
-                        details={"log": self._log_tail()})
+                        details={"log": self._log_tail()}) from None
                 continue
             if message.get("__eof__"):
                 self._force_close()
@@ -1079,7 +1079,7 @@ class BlenderRuntime:
             n_v_in = len(mesh.verts)
             for wname, raw_w in vertex_weights.items():
                 arr = np.ascontiguousarray(raw_w, dtype=np.float64).reshape(-1)
-                if len(arr) == n_v_in:
+                if len(arr) == n_v_in and wname != "atta_freeze_ports":
                     vw_clean[str(wname)] = np.clip(arr, 0.0, 1.0)
             if vw_clean:
                 np.savez_compressed(job / "vertex_weights.npz", **vw_clean)
@@ -1089,7 +1089,7 @@ class BlenderRuntime:
             "refine": dict(refine or {}),
             "exports": {str(k): str(v) for k, v in (exports or {}).items()
                         if v is not None},
-            "freeze_ports": list(freeze_ports or []),
+            "freeze_ports": list(freeze_ports) if freeze_ports is not None else None,
         }
         response = self.request(
             payload, timeout=max(float(timeout or self.timeout), 180.0))

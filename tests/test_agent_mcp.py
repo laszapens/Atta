@@ -85,7 +85,7 @@ def test_full_handshake_tools_list_and_doctor():
     init = responses[1]["result"]
     assert init["protocolVersion"] == "2025-06-18"
     assert init["serverInfo"]["name"] == "atta"
-    assert init["serverInfo"]["version"] == "1.3.6beta"
+    assert init["serverInfo"]["version"] == "1.4.0beta"
     assert "tools" in init["capabilities"]
     assert init["capabilities"]["tools"]["listChanged"] is True
 
@@ -96,8 +96,14 @@ def test_full_handshake_tools_list_and_doctor():
         assert tool["inputSchema"]["type"] == "object"
 
     assert responses[4]["result"] == {}
-    assert responses[5]["result"] == {"resources": []}
-    assert responses[6]["result"] == {"prompts": []}
+    resources = responses[5]["result"]["resources"]
+    assert isinstance(resources, list) and len(resources) >= 2
+    res_uris = {r["uri"] for r in resources}
+    assert {"atta://models", "atta://skills/core"} <= res_uris
+    prompts = responses[6]["result"]["prompts"]
+    assert isinstance(prompts, list) and len(prompts) >= 6
+    prompt_names = {p["name"] for p in prompts}
+    assert {"universal_asset", "scene_composition", "cad_hard_surface", "organic_sculpt", "se3_assembly", "dfm_review"} <= prompt_names
     assert responses[7]["result"] == {}
     assert responses[8]["error"]["code"] == -32601
 
@@ -110,7 +116,7 @@ def test_full_handshake_tools_list_and_doctor():
     assert call["isError"] is (not envelope["ok"])
     assert "Traceback" not in call["content"][0]["text"]
     assert envelope["ok"] is True
-    assert envelope["data"]["version"] == "1.3.6beta"
+    assert envelope["data"]["version"] == "1.4.0beta"
 
     # stderr is for humans; it must not leak into the protocol stream.
     assert "[atta.mcp]" in proc.stderr
