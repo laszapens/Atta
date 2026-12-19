@@ -223,11 +223,31 @@ def load_model_with_parts(
     from atta import features, spec as specmod, state
 
     rec = _require_record(model_id)
-    if rec.get("cached_mesh_key"):
-        cached = state.load_mesh(str(rec["cached_mesh_key"]))
-        if cached is not None:
-            finish = rec.get("finish") or normalize_finish(None, material=rec.get("material"))
-            return rec, cached, finish, None
+    key = rec.get("cached_mesh_key")
+    if rec.get("kind") == "sculpt_asset":
+        # The spec describes the parent, not the edits. Never rebuild it as this asset.
+        fix = ("restore the model's _atta/models.json entry and _atta/cache/<key>.npz "
+               "from backup, or reapply the edit to the parent model")
+        try:
+            cached = state.load_mesh(key) if isinstance(key, str) and key else None
+        except Exception:  # noqa: BLE001 - malformed NPZs can also raise ZIP and codec errors
+            cached = None
+        if cached is None:
+            raise AttaError(
+                "sculpt_mesh_unavailable", "edited mesh for model %r is missing or unreadable" % rec.get("model_id"),
+                path="cached_mesh_key", fix=fix, details={"cached_mesh_key": key},
+            )
+        actual = cached.hash()
+        if actual != rec.get("mesh_hash"):
+            raise AttaError(
+                "sculpt_mesh_mismatch", "edited mesh does not match model %r" % rec.get("model_id"),
+                path="mesh_hash", fix=fix, details={"expected": rec.get("mesh_hash"), "actual": actual},
+            )
+    else:
+        cached = state.load_mesh(str(key)) if key else None
+    if cached is not None:
+        finish = rec.get("finish") or normalize_finish(None, material=rec.get("material"))
+        return rec, cached, finish, None
 
     spec_obj = rec.get("spec")
     if not isinstance(spec_obj, dict):
