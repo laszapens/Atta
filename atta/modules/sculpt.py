@@ -126,7 +126,6 @@ def _commit_sculpt_asset(
 
     mesh_hash = mesh.hash()
     cache_k = state.cache_key("sculpt_asset", op_label, mesh_hash)
-    state.save_mesh(cache_k, mesh)
     metrics = metrology.measure(mesh, wall=False, dihedral=True, curvature=False)
     geom_meta = jsonable(dict(mesh.meta or {}))
     if extra_meta:
@@ -170,7 +169,7 @@ def _commit_sculpt_asset(
     rec_with_m["_metrics"] = metrics
     record["facts"] = jsonable(factsmod.facts(mesh, rec_with_m, wall=False, curvature=False))
     record = jsonable(record)
-    state.put(record)
+    state.put(record, mesh=mesh)
     return {
         "model_id": record["model_id"],
         "model": _summary(record),

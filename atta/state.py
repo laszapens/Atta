@@ -150,9 +150,12 @@ def save(data: dict, root=None) -> None:
                 pass
 
 
-def put(record: dict, root=None) -> dict:
+def put(record: dict, root=None, *, mesh: M.Mesh | None = None) -> dict:
     with _STATE_LOCK:
-        data = load(root)
+        data = load(root, strict=mesh is not None)
+        if mesh is not None:
+            # Cleanup must not see the only copy as an orphan before registration.
+            save_mesh(record["cached_mesh_key"], mesh, root)
         data["models"][str(record["model_id"])] = record
         save(data, root)
     return record
@@ -258,11 +261,28 @@ def load_mesh(key: str, root=None) -> M.Mesh | None:
         return None
 
 
+def _live_mesh_paths(cache: Path, models: dict) -> set[Path]:
+    # A damaged registry cannot tell us which meshes are safe to discard.
+    live = set()
+    for mid, record in models.items():
+        if not isinstance(record, dict) or record.get("model_id") != mid:
+            raise ValueError("invalid model in workspace registry")
+        key = record.get("cached_mesh_key")
+        if record.get("kind") == "sculpt_asset" and (not isinstance(key, str) or not key):
+            raise ValueError("missing sculpt mesh key in workspace registry")
+        if key:
+            live.add(safe_child(cache, "%s.npz" % str(key)[:64]))
+    return live
+
+
 def clear_cache(root=None) -> dict:
-    p = atta_dir(root) / "cache"
-    n = 0
-    if p.exists():
-        for f in p.iterdir():
+    with _STATE_LOCK:
+        p = atta_dir(root) / "cache"
+        live = _live_mesh_paths(p, load(root, strict=True)["models"])
+        n = 0
+        for f in _children(p):
+            if f in live or ".tmp-" in f.name:
+                continue
             try:
                 if f.is_file():
                     f.unlink()
@@ -327,9 +347,7 @@ def _prune(root, data, ids, *, orphans=False, mesh_cache=False, dry_run=False) -
                   if p.is_dir() and p not in kept and (orphans or p in removed))
     caches = []
     if mesh_cache:
-        # Retained sculpt assets can have geometry stored only in their .npz.
-        live = {cache / (str(m["cached_mesh_key"])[:64] + ".npz")
-                for m in models.values() if m.get("cached_mesh_key")}
+        live = _live_mesh_paths(cache, models)
         caches = sorted(p for p in _children(cache) if p.is_file() and p.suffix == ".npz"
                         and p not in live and ".tmp-" not in p.name)
 

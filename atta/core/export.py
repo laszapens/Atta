@@ -990,6 +990,8 @@ def export_deliverables(
         except AttaError:
             norm_parts = None
 
+    # A sculpt retains its parent's spec for provenance, not as geometry for STEP or HLR.
+    is_sculpt = (metadata or {}).get("kind") == "sculpt_asset"
     combined_mesh = mesh
     if combined_mesh is None and norm_parts:
         combined_mesh = mesh_mod.concat([p["mesh"] for p in norm_parts])
@@ -1030,6 +1032,13 @@ def export_deliverables(
                     material_map=material_map,
                 )
             elif fmt in BREP_FORMATS:
+                if is_sculpt:
+                    raise AttaError(
+                        "brep_unsupported",
+                        "sculpt_asset is mesh-only; STEP from the parent spec would omit the edits",
+                        path="formats.step",
+                        fix="deliver glb/3mf/stl/obj instead, or model the edits as an analytic feature graph",
+                    )
                 step_path = out / ("%s.step" % safe_stem)
                 res, step_warnings = _export_step(spec, norm_parts, step_path)
                 files[fmt] = res
@@ -1042,7 +1051,8 @@ def export_deliverables(
                         path="mesh",
                         fix="pass a non-empty mesh or parts list",
                     )
-                files[fmt] = _export_drawing(fmt, combined_mesh, spec, out, safe_stem)
+                drawing_spec = None if is_sculpt else spec
+                files[fmt] = _export_drawing(fmt, combined_mesh, drawing_spec, out, safe_stem)
             elif fmt == "viewer_html":
                 from .viewer import export_viewer
 
